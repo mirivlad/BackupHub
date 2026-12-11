@@ -75,7 +75,7 @@ func scanSnapshot(row interface{ Scan(...any) error }) (Snapshot, error) {
 	}
 	s.RestoreCheck = checkStatus(checkState, checkFinished, defaultCheckFreshness, time.Now())
 	s.CanTestRestore = supportsRestoreCheck(s.Kind) ||
-		(s.Kind == recoveredSourceKind && s.Consistency == "best_effort" &&
+		(s.Kind == recoveredSourceKind && (s.Consistency == "best_effort" || s.Consistency == metadataIncremental) &&
 			(s.Fidelity == "basic_metadata" || s.Fidelity == "content_and_timestamps"))
 	return s, nil
 }

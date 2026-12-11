@@ -1,0 +1,36 @@
+[Unit]
+Description=BackupHub restricted remote read-only mount helper
+Requires=backuphub-remote.socket
+After=backuphub-remote.socket
+PartOf=backuphub.service
+
+[Service]
+Type=simple
+User=root
+Group=backuphub
+UMask=0077
+ExecStart=/usr/bin/backuphub remote-mount-helper
+RuntimeDirectory=backuphub-remote
+RuntimeDirectoryMode=0710
+RuntimeDirectoryPreserve=yes
+# Mounts must be visible to the backup daemon's slave namespace.
+# Do not enable filesystem-namespace directives here. Only this narrow
+# helper has CAP_SYS_ADMIN; the web/scheduler process remains unprivileged.
+PrivateMounts=no
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@module @reboot @swap @raw-io @debug @obsolete
+DevicePolicy=closed
+DeviceAllow=/dev/fuse rw
+KillMode=mixed
+TimeoutStopSec=60s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+Also=backuphub-remote.socket

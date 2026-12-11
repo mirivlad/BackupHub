@@ -103,12 +103,39 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 		// Stage remote trees on the SELECTED backup volume, not on the OS disk.
 		staging = filepath.Join(filepath.Dir(destination.path), "staging")
 	}
-	if source.Kind != "local" {
+	useMount := mountedMode(settings.CaptureMode) && (source.Kind == "smb" || source.Kind == "sftp")
+	if source.Kind != "local" && !useMount {
 		if err = s.cleanInterruptedStaging(ctx, staging); err != nil {
 			return backupFailure(ctx, "snapshot_catalog_failed", err)
 		}
 	}
-	root, cleanup, err := s.capture(ctx, t.RunID, source.ID, source.Kind, settings, password, staging)
+	var root string
+	var cleanup func()
+	read := mountedRead{}
+	checkMount := func() error { return nil }
+	if useMount {
+		lease, e := s.mountRemote(ctx, source, settings, password, ref)
+		if e != nil {
+			return sourceFailure(ctx, e)
+		}
+		root, cleanup = lease.Path(), lease.Close
+		checkMount = func() error {
+			if e := lease.Check(); e != nil {
+				return fmt.Errorf("%w: %v", scheduler.ErrSourceUnavailable, e)
+			}
+			return nil
+		}
+		defer cleanup()
+		read, err = s.mountedReadOptions(ctx, source.ID, repoID, root, source.Kind, settings, time.Now())
+		if err != nil {
+			return backupFailure(ctx, "snapshot_catalog_failed", err)
+		}
+		if err = checkMount(); err != nil {
+			return err
+		}
+	} else {
+		root, cleanup, err = s.capture(ctx, t.RunID, source.ID, source.Kind, settings, password, staging)
+	}
 	password = ""
 	if err != nil {
 		var failure *scheduler.BackupFailure
@@ -117,12 +144,19 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 		}
 		return sourceFailure(ctx, err)
 	}
-	defer cleanup()
+	if !useMount {
+		defer cleanup()
+	}
 	if err = report(domain.JobCommitting); err != nil {
 		return err
 	}
-	native, err := destination.treeBackup(ctx, root, source.ID)
+	native, err := destination.treeBackupWithRead(ctx, root, source.ID, read)
 	if err != nil {
+		if useMount && ctx.Err() == nil {
+			if mountErr := checkMount(); mountErr != nil {
+				return mountErr
+			}
+		}
 		code := "restic_backup_failed"
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
@@ -143,6 +177,9 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 			return err
 		}
 	}
+	if err = checkMount(); err != nil {
+		return err
+	}
 	// Read back the new snapshot before publishing it in the catalog.
 	if err = report(domain.JobVerifying); err != nil {
 		return err
@@ -154,10 +191,16 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 		}
 		return s.resticFailure(ctx, t.RepositoryID, "restic_verification_failed", err)
 	}
+	if err = checkMount(); err != nil {
+		return err
+	}
 	captured := time.Now()
 	at := captured.UTC().Format(time.RFC3339Nano)
 	duration := max(int64(0), captured.Sub(started).Milliseconds())
 	consistency := "best_effort"
+	if useMount && !read.force {
+		consistency = metadataIncremental
+	}
 	fidelity := "basic_metadata"
 	if source.Kind == "postgres" {
 		consistency = "application_consistent"

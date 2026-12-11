@@ -11,6 +11,8 @@ cp -R web/dist/. "$BASE/usr/share/backuphub/web/"
 install -m 0644 packaging/debian/backuphub.service "$BASE/lib/systemd/system/backuphub.service"
 install -m 0644 packaging/debian/backuphub-storage.service "$BASE/lib/systemd/system/backuphub-storage.service"
 install -m 0644 packaging/debian/backuphub-storage.socket "$BASE/lib/systemd/system/backuphub-storage.socket"
+install -m 0644 packaging/debian/backuphub-remote.service "$BASE/lib/systemd/system/backuphub-remote.service"
+install -m 0644 packaging/debian/backuphub-remote.socket "$BASE/lib/systemd/system/backuphub-remote.socket"
 for name in postinst prerm postrm; do install -m 0755 "packaging/debian/$name" "$BASE/DEBIAN/$name"; done
 cat > "$BASE/DEBIAN/control" <<CONTROL
 Package: backuphub
@@ -20,7 +22,7 @@ Priority: optional
 Architecture: $ARCH
 Maintainer: BackupHub contributors <noreply@github.com>
 Depends: adduser, ca-certificates, openssl, restic, postgresql-client, systemd
-Recommends: putty-tools, smbclient
+Recommends: putty-tools, smbclient, cifs-utils, sshfs
 Description: Self-hosted backup, version history and restoration system
  BackupHub provides a Go daemon, Svelte web interface, SMB1/2/3, SFTP, PostgreSQL
  and Postgres Pro for 1C sources, scheduled Restic snapshots (password-protected or passwordless),

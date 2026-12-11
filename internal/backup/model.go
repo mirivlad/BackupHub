@@ -17,21 +17,25 @@ import (
 )
 
 type CreateSource struct {
-	Name          string `json:"name"`
-	Kind          string `json:"kind"`
-	Host          string `json:"host"`
-	Share         string `json:"share"`
-	Path          string `json:"path"`
-	Username      string `json:"username"`
-	Password      string `json:"password"`
-	AuthMethod    string `json:"auth_method,omitempty"`
-	PrivateKey    string `json:"private_key,omitempty"`
-	KeyPassphrase string `json:"key_passphrase,omitempty"`
-	Database      string `json:"database"`
+	Name             string `json:"name"`
+	Kind             string `json:"kind"`
+	Host             string `json:"host"`
+	Share            string `json:"share"`
+	Path             string `json:"path"`
+	Username         string `json:"username"`
+	Password         string `json:"password"`
+	AuthMethod       string `json:"auth_method,omitempty"`
+	PrivateKey       string `json:"private_key,omitempty"`
+	KeyPassphrase    string `json:"key_passphrase,omitempty"`
+	Database         string `json:"database"`
+	CaptureMode      string `json:"capture_mode,omitempty"`
+	FullIntervalDays int    `json:"full_interval_days,omitempty"`
 }
 type Settings struct {
 	Host, Share, Path, Username, Database, AuthMethod string
 	LocalMount                                        string `json:",omitempty"`
+	CaptureMode                                       string `json:",omitempty"`
+	FullIntervalDays                                  int    `json:",omitempty"`
 }
 type Source struct {
 	ID                 string `json:"id"`
@@ -46,6 +50,8 @@ type Source struct {
 	AccessHint         string `json:"access_hint,omitempty"`
 	AuthMethod         string `json:"auth_method,omitempty"`
 	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
+	CaptureMode        string `json:"capture_mode,omitempty"`
+	FullIntervalDays   int    `json:"full_interval_days,omitempty"`
 }
 type Snapshot struct {
 	RepositoryID   string      `json:"repository_id"`

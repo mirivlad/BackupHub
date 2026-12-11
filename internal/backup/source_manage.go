@@ -32,6 +32,11 @@ func (s *Service) ListSources(ctx context.Context) ([]Source, error) {
 		out.Username = settings.Username
 		out.Database = settings.Database
 		out.AuthMethod = settings.AuthMethod
+		out.CaptureMode = settings.CaptureMode
+		out.FullIntervalDays = settings.FullIntervalDays
+		if (out.Kind == "smb" || out.Kind == "sftp") && out.CaptureMode == "" {
+			out.CaptureMode = captureStaging
+		}
 		if out.Kind == "local" {
 			out.AccessStatus, out.AccessHint = assessLocalAccess(out.Path)
 		}
