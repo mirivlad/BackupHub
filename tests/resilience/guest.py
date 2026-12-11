@@ -145,7 +145,7 @@ if not phase.exists():
     print('BACKUPHUB_DEBIAN_INSTALL_HTTPS_AND_BACKUP_OK',flush=True)
     keys = {name: (state / name).read_bytes() for name in ('master.key','restic.key')}
     print(cmd('dpkg','-i','/opt/bh-lab/backuphub.deb'),flush=True)
-    await_value(lambda: api('/health').get('version') == '0.7.0')
+    await_value(lambda: api('/health').get('version') == '0.7.1')
     login()
     upgraded = next(j for j in api('/backup/jobs')['jobs'] if j['id']==job['id'])
     assert upgraded['retry_count']==3 and upgraded['retry_interval_minutes']==30

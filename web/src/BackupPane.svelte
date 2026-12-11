@@ -6,7 +6,7 @@
  import {formatDuration} from './duration';
  import {checkDate,restoreCheckLabel,checkTone,type CheckStatus} from './verification';
  type Section='overview'|'jobs'|'sources'|'storages'|'history'|'runs';
- type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;database:string;access_status?:string;access_hint?:string;auth_method?:string;host_key_fingerprint?:string;};
+ type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;database:string;access_status?:string;access_hint?:string;auth_method?:string;host_key_fingerprint?:string;capture_mode?:string;full_interval_days?:number;smb_dialect?:string;last_smb_dialect?:string;};
  type Storage={id:string;name:string;path:string;free_bytes:number;status:string;password_mode:string};
  type Profile={mode:'interval'|'daily'|'weekly'|'cron';interval_value:number;interval_unit:string;days_of_week:string;hour:number;minute:number;timezone:string;first_run:string;cron_expression?:string};
  type Job={id:string;name:string;source_id:string;source_name:string;repository_id:string;schedule:Profile;enabled:boolean;next_run:string;running:boolean;manual_queued:boolean;current_state?:string; retry_count:number; retry_interval_minutes:number; operation_id?:string; attempt?:number; next_retry?:string; wait_reason?:string; reconciling?:boolean};
@@ -32,7 +32,7 @@
  let previewTimes=$state<string[]>([]);
  let previewError=$state('');
 
- let sourceForm=$state({name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:''});
+ let sourceForm=$state({name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',capture_mode:'staging',full_interval_days:7,smb_dialect:'auto'});
  let jobForm=$state({name:'',source_id:'',repository_id:'',retry_count:3,retry_interval_minutes:30});
  let scheduleForm=$state({mode:'daily' as 'daily'|'weekly'|'interval'|'cron',time:'02:00',startDate:'',timezone:'UTC',interval:7,unit:'days',weekdays:[1,2,3,4,5] as number[]});
  const weekdays=[{id:1,label:'Пн'},{id:2,label:'Вт'},{id:3,label:'Ср'},{id:4,label:'Чт'},{id:5,label:'Пт'},{id:6,label:'Сб'},{id:0,label:'Вс'}];
@@ -101,6 +101,11 @@
    repository_integrity:'Нарушена целостность репозитория',
    source_authentication_failed:'Источник отклонил учётные данные',
    storage_authentication_failed:'Не удалось открыть репозиторий с сохранёнными ключами',
+   mount_protocol:'Сервер отклонил версию SMB или параметры протокола (errno 95)',
+   mount_configuration:'Не удалось подготовить монтирование. Проверьте CIFS/SSHFS и настройки',
+   mount_path:'Сетевая папка или подкаталог не найдены',
+   mount_identity:'Монтирование недоступно или не прошло проверку идентичности',
+   mount_failed:'Монтирование не удалось. Проверьте журнал backuphub-remote',
    source_configuration:'Проверьте настройки источника и наличие программ для копирования',
    storage_configuration:'Проверьте настройки хранилища и наличие Restic'
   };
@@ -127,7 +132,7 @@
   editing=true;previewTimes=[];previewError='';
   if(kind==='sources'){
    editingSourceID=null;
-   sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:''};
+   sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',capture_mode:'staging',full_interval_days:7,smb_dialect:'auto'};
   }else{
    editingJobID=null;jobForm={name:'',source_id:'',repository_id:'',retry_count:3,retry_interval_minutes:30};
    scheduleForm.mode='daily';scheduleForm.time='02:00';scheduleForm.interval=7;scheduleForm.unit='days';
@@ -136,7 +141,7 @@
  }
  function beginEditSource(s:Source){
   editing=true;editingSourceID=s.id;
-  sourceForm={name:s.name,kind:s.kind==='smb1'?'smb':s.kind,host:s.host,share:s.share,path:s.path,username:s.username,password:'',database:s.database,auth_method:s.auth_method||'password',private_key:'',key_passphrase:''};
+  sourceForm={name:s.name,kind:s.kind==='smb1'?'smb':s.kind,host:s.host,share:s.share,path:s.path,username:s.username,password:'',database:s.database,auth_method:s.auth_method||'password',private_key:'',key_passphrase:'',capture_mode:s.capture_mode||'staging',full_interval_days:s.full_interval_days||7,smb_dialect:s.smb_dialect||'auto'};
  }
  function beginEditJob(j:Job){
   editing=true;editingJobID=j.id;previewTimes=[];previewError='';
@@ -219,11 +224,11 @@
  }
  async function saveSource(){
   await runAction(async()=>{
-   const opts=jsonBody(sourceForm);
+   const opts=jsonBody({...sourceForm,smb_dialect:sourceForm.kind==='smb'?sourceForm.smb_dialect:'',capture_mode:['smb','sftp'].includes(sourceForm.kind)?sourceForm.capture_mode:'',full_interval_days:['smb','sftp'].includes(sourceForm.kind)&&sourceForm.capture_mode==='mount_incremental'?sourceForm.full_interval_days:0});
    const result=await api<Source>(editingSourceID?'/sources/'+encodeURIComponent(editingSourceID):'/sources',
     editingSourceID?{...opts,method:'PUT'}:opts);
    notice='Источник «'+result.name+'» сохранён';
-   editingSourceID=null;sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:''};
+   editingSourceID=null;sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',capture_mode:'staging',full_interval_days:7,smb_dialect:'auto'};
   });
  }
  async function saveJob(){
@@ -359,6 +364,37 @@
      {:else}
       <label class="full">Путь к каталогу<input bind:value={sourceForm.path} required placeholder="/home/user/.config"/></label>
      {/if}
+     {#if ['smb','sftp'].includes(sourceForm.kind)}
+      <label class="full">Метод резервного копирования
+       <select bind:value={sourceForm.capture_mode}>
+        <option value="staging">Классический · временная копия</option>
+        <option value="mount_full">Прямой · полное чтение</option>
+        <option value="mount_incremental">Прямой · инкрементальный по метаданным</option>
+       </select>
+      </label>
+      {#if sourceForm.capture_mode!=='staging'}
+       {#if sourceForm.kind==='smb'}
+        <label>Версия SMB (монтирование)
+         <select bind:value={sourceForm.smb_dialect}>
+          <option value="auto">Автоматически (запоминать успешную)</option>
+          <option value="3.1.1">SMB 3.1.1</option>
+          <option value="3.02">SMB 3.0.2</option>
+          <option value="3.0">SMB 3.0</option>
+          <option value="2.1">SMB 2.1</option>
+          <option value="2.0">SMB 2.0</option>
+         </select>
+        </label>
+        <p class="helper full">Авто: последняя успешная версия, затем согласование SMB 2.1/3 и при отказе протокола SMB 2.0. SMB1 доступен только в классическом режиме.</p>
+       {/if}
+       <p class="helper full">BackupHub автоматически монтирует прежний адрес и путь только для чтения. Не нужна локальная копия источника. На сервере BackupHub нужны {sourceForm.kind==='smb'?'cifs-utils (SMB2/3, без SMB1)':'sshfs и FUSE'} и служба монтирования.</p>
+       {#if sourceForm.capture_mode==='mount_incremental'}
+        <label>Полное перечитывание (дней)<input type="number" min="1" max="365" required bind:value={sourceForm.full_interval_days}/></label>
+        <p class="helper full">Важно: изменение содержимого с прежними размером и временем модификации может остаться незамеченным. Периодическое полное чтение обнаруживает текущую версию, но не восстанавливает пропущенные промежуточные изменения. Проверка целостности Restic не подтверждает свежесть источника.</p>
+       {:else}
+        <p class="helper full">При каждом запуске читаются все файлы. Сетевой трафик не сокращается, но staging не требуется.</p>
+       {/if}
+      {/if}
+     {/if}
      {#if sourceForm.kind==='local'}
       <p class="helper full">BackupHub работает от пользователя <strong>backuphub</strong> и должен иметь права на чтение источника. Для домашних каталогов может потребоваться настройка ACL.</p>
      {/if}
@@ -373,6 +409,8 @@
    {:else}<div class="table-scroll"><table><thead><tr><th>Название</th><th>Тип</th><th>Расположение</th><th>Доступ</th><th>Заданий</th><th></th></tr></thead><tbody>
     {#each sources as s(s.id)}<tr><td><strong>{s.name}</strong></td><td><span class="type-label">{sourceType(s.kind)}</span></td>
      <td class="wrap-cell">{sourcePath(s)}
+      {#if ['smb','sftp'].includes(s.kind)}<small class="subline">{s.capture_mode==='mount_full'?'Прямой · полное чтение':s.capture_mode==='mount_incremental'?'Прямой · инкрементальный':'Классический'}</small>{/if}
+      {#if s.kind==='smb' && s.capture_mode && s.capture_mode!=='staging'}<small class="subline">SMB: {s.smb_dialect==='auto'||!s.smb_dialect?'Авто':s.smb_dialect}{s.last_smb_dialect?' · последняя: '+s.last_smb_dialect:''}</small>{/if}
       {#if s.kind==='sftp'}<small class="subline">{s.host_key_fingerprint?'Ключ сервера: '+s.host_key_fingerprint:'Ключ сервера запомнится при первом подключении'}</small>{/if}
      </td>
      <td>{#if s.kind==='local'}
@@ -484,7 +522,7 @@
       <td>{runDuration(r)}</td>
       <td class="run-detail">
        {#if r.failure_code}
-        {failureText(r.failure_code)}
+        {r.failure_detail||failureText(r.failure_code)}
         {#if r.failure_stage}<small class="subline">{stateLabel(r.failure_stage)}</small>{/if}
        {/if}
        {#if r.operation_failure==='retry_exhausted'||r.operation_failure==='retry_cancelled'}
@@ -505,7 +543,7 @@
  {:else if section==='history'}
   <section class="detail-card"><div class="section-head"><h2>Снимки <span class="count">{snapshots.length}</span></h2></div>
    {#if snapshots.length===0}<div class="empty-state"><strong>Нет резервных копий</strong><p>После успешного выполнения задания здесь появится первый снимок.</p></div>
-   {:else}<div class="table-scroll"><table><thead><tr><th>Дата</th><th>Источник</th><th>Длительность</th><th>Целостность при записи</th><th>Пробное восстановление</th><th></th></tr></thead><tbody>{#each snapshots as s(s.id)}<tr><td>{fmt(s.created_at)}</td><td><strong>{s.source_name}</strong></td><td>{formatDuration(s.duration_ms)}</td><td><span class:good-state={s.verification==='data_sha256_verified'} class:warn-state={s.verification!=='data_sha256_verified'} class="status">{s.verification==='data_sha256_verified'?'Проверено':'Требует проверки'}</span></td><td>{#if s.can_test_restore}
+   {:else}<div class="table-scroll"><table><thead><tr><th>Дата</th><th>Источник</th><th>Длительность</th><th>Целостность при записи</th><th>Пробное восстановление</th><th></th></tr></thead><tbody>{#each snapshots as s(s.id)}<tr><td>{fmt(s.created_at)}</td><td><strong>{s.source_name}</strong>{#if s.consistency==='metadata_incremental'}<small class="subline">Инкрементальный по метаданным</small>{/if}</td><td>{formatDuration(s.duration_ms)}</td><td><span class:good-state={s.verification==='data_sha256_verified'} class:warn-state={s.verification!=='data_sha256_verified'} class="status">{s.verification==='data_sha256_verified'?'Проверено':'Требует проверки'}</span></td><td>{#if s.can_test_restore}
       <span class={'check-badge '+checkTone(s.restore_check.state)} title={s.restore_check.finished_at ? checkDate(s.restore_check.finished_at) : ''}>{restoreCheckLabel(s.restore_check.state)}</span>
      {:else}<span class="secondary">Для файловых источников</span>{/if}</td><td><button class="outline" disabled={busy} onclick={()=>void showSnapshot(s)}>Открыть снимок</button></td></tr>{/each}</tbody></table></div>{/if}
   </section>

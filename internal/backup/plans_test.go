@@ -26,7 +26,12 @@ func TestJobWithOwnedSchedule(t *testing.T) {
 	if err != nil || len(jobs) != 0 {
 		t.Fatalf("source implicitly created job: %v err=%v", jobs, err)
 	}
-	schedule := ScheduleProfile{Mode: "interval", IntervalValue: 7, IntervalUnit: "days", FirstRun: "2026-11-30T02:00", Timezone: "Europe/Berlin"}
+	loc, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Now().In(loc).AddDate(0, 0, 14).Format("2006-01-02") + "T12:00"
+	schedule := ScheduleProfile{Mode: "interval", IntervalValue: 7, IntervalUnit: "days", FirstRun: first, Timezone: "Europe/Berlin"}
 	job, err := svc.CreateJob(ctx, CreateBackupJob{Name: "Every 7 days", SourceID: src.ID, RepositoryID: "primary", Schedule: schedule})
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +41,7 @@ func TestJobWithOwnedSchedule(t *testing.T) {
 		t.Fatalf("bad job: %+v err=%v", jobs, err)
 	}
 	next, _ := time.Parse(time.RFC3339, job.NextRun)
-	if next.In(time.FixedZone("CET", 3600)).Format("2006-01-02T15:04") != "2026-11-30T02:00" {
+	if next.In(loc).Format("2006-01-02T15:04") != first {
 		t.Fatalf("incorrect first run %s", job.NextRun)
 	}
 	var count int

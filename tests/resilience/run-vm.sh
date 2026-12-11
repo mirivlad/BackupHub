@@ -11,8 +11,8 @@ printf 'Guest acceptance logs: %s\n' "$lab"
 mkdir "$lab/build"
 npm --prefix web run build
 CGO_ENABLED=0 go build -o "$lab/backuphub" ./cmd/backuphub
-sh packaging/debian/build.sh 0.7.0~rc1 "$lab"
-cp "$lab/backuphub_0.7.0~rc1_amd64.deb" "$lab/build/backuphub.deb"
+sh packaging/debian/build.sh 0.7.1~rc1 "$lab"
+cp "$lab/backuphub_0.7.1~rc1_amd64.deb" "$lab/build/backuphub.deb"
 cp "$baseline" "$lab/build/baseline.deb"
 cp tests/resilience/guest.py tests/resilience/backuphub-guest-acceptance.service "$lab/build/"
 docker build -t backuphub-resilience-fixtures tests/resilience

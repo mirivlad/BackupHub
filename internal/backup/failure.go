@@ -31,6 +31,10 @@ func backupFailure(ctx context.Context, code string, err error) *scheduler.Backu
 }
 
 func sourceFailure(ctx context.Context, err error) *scheduler.BackupFailure {
+	var selected *scheduler.BackupFailure
+	if errors.As(err, &selected) {
+		return selected
+	}
 	code := "source_configuration"
 	message := strings.ToLower(err.Error())
 	var netErr net.Error
@@ -59,7 +63,7 @@ func sourceFailure(ctx context.Context, err error) *scheduler.BackupFailure {
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ETIMEDOUT),
 		containsFailure(message, "timeout expired", "lock timeout", "connection timed out"):
 		code = "operation_timeout"
-	case errors.Is(err, fs.ErrNotExist), smbCode == 0xc00000cc, smbCode == 0xc0000034, smbCode == 0xc000003a, sftpCode == 2,
+	case errors.Is(err, scheduler.ErrSourceUnavailable), errors.Is(err, fs.ErrNotExist), smbCode == 0xc00000cc, smbCode == 0xc0000034, smbCode == 0xc000003a, sftpCode == 2,
 		containsFailure(message, "bad_network_name", "object_name_not_found", "object_path_not_found"):
 		code = "source_unavailable"
 	case errors.As(err, &netErr), errors.Is(err, net.ErrClosed), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),

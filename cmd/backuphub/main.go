@@ -21,6 +21,7 @@ import (
 	"github.com/mirivlad/BackupHub/internal/backup"
 	"github.com/mirivlad/BackupHub/internal/catalog"
 	"github.com/mirivlad/BackupHub/internal/httpapi"
+	"github.com/mirivlad/BackupHub/internal/remotemount"
 	"github.com/mirivlad/BackupHub/internal/servicejournal"
 	"github.com/mirivlad/BackupHub/internal/storagehelper"
 	"github.com/mirivlad/BackupHub/internal/vault"
@@ -40,6 +41,14 @@ func run(args []string) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return runRecovery(ctx, args[1:])
+	}
+	if len(args) > 0 && args[0] == "remote-mount-helper" {
+		if len(args) != 1 {
+			return fmt.Errorf("remote-mount-helper takes no arguments")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return remotemount.ServeActivated(ctx)
 	}
 	if len(args) > 0 && args[0] == "storage-helper" {
 		if len(args) != 1 {

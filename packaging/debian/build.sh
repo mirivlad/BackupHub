@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build an installable Debian/Ubuntu amd64 package from already-tested binaries.
 set -eu
-VERSION="${1:-0.7.0}"
+VERSION="${1:-0.7.1}"
 ROOT="${2:-dist}"
 ARCH="${3:-amd64}"
 BASE="$ROOT/backuphub_${VERSION}_${ARCH}"
@@ -11,6 +11,8 @@ cp -R web/dist/. "$BASE/usr/share/backuphub/web/"
 install -m 0644 packaging/debian/backuphub.service "$BASE/lib/systemd/system/backuphub.service"
 install -m 0644 packaging/debian/backuphub-storage.service "$BASE/lib/systemd/system/backuphub-storage.service"
 install -m 0644 packaging/debian/backuphub-storage.socket "$BASE/lib/systemd/system/backuphub-storage.socket"
+install -m 0644 packaging/debian/backuphub-remote.service "$BASE/lib/systemd/system/backuphub-remote.service"
+install -m 0644 packaging/debian/backuphub-remote.socket "$BASE/lib/systemd/system/backuphub-remote.socket"
 for name in postinst prerm postrm; do install -m 0755 "packaging/debian/$name" "$BASE/DEBIAN/$name"; done
 cat > "$BASE/DEBIAN/control" <<CONTROL
 Package: backuphub
@@ -19,7 +21,7 @@ Section: admin
 Priority: optional
 Architecture: $ARCH
 Maintainer: BackupHub contributors <noreply@github.com>
-Depends: adduser, ca-certificates, openssl, restic, postgresql-client, systemd
+Depends: adduser, ca-certificates, openssl, restic, postgresql-client, systemd, cifs-utils, sshfs
 Recommends: putty-tools, smbclient
 Description: Self-hosted backup, version history and restoration system
  BackupHub provides a Go daemon, Svelte web interface, SMB1/2/3, SFTP, PostgreSQL

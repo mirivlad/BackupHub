@@ -77,6 +77,13 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in CreateSource) 
 	if err != nil {
 		return empty, err
 	}
+	previous := oldSettings
+	if in.Kind != old.Kind {
+		previous = Settings{}
+	}
+	if err = normalizeCapture(&in, previous); err != nil {
+		return empty, err
+	}
 	sameAuthMethod := in.Kind != "sftp" || in.AuthMethod == oldSettings.AuthMethod ||
 		(in.AuthMethod == "password" && oldSettings.AuthMethod == "")
 	sameCredentials := in.Kind == old.Kind && sameAuthMethod
@@ -150,7 +157,10 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in CreateSource) 
 			_ = s.vault.Delete(context.Background(), newRef)
 		}
 	}
-	settings := Settings{Host: in.Host, Share: in.Share, Path: in.Path, Username: in.Username, Database: in.Database, AuthMethod: in.AuthMethod}
+	settings := Settings{Host: in.Host, Share: in.Share, Path: in.Path, Username: in.Username, Database: in.Database, AuthMethod: in.AuthMethod, CaptureMode: in.CaptureMode, FullIntervalDays: in.FullIntervalDays, SMBDialect: in.SMBDialect}
+	if in.Kind == "smb" && old.Kind == "smb" && selectedRef == oldRef && in.Host == oldSettings.Host && in.Share == oldSettings.Share && in.Path == oldSettings.Path && in.Username == oldSettings.Username && (in.SMBDialect == oldSettings.SMBDialect || (in.SMBDialect == "auto" && oldSettings.SMBDialect == "")) {
+		settings.LastSMBDialect = oldSettings.LastSMBDialect
+	}
 	if in.Kind == "local" {
 		if old.Kind == "local" && in.Path == oldSettings.Path && oldSettings.LocalMount != "" {
 			settings.LocalMount = oldSettings.LocalMount
@@ -207,7 +217,8 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in CreateSource) 
 	if oldRef != "" && oldRef != selectedRef {
 		_ = s.vault.Delete(context.Background(), oldRef)
 	}
-	out := Source{ID: id, Name: strings.TrimSpace(in.Name), Kind: in.Kind, Host: in.Host, Share: in.Share, Path: in.Path, Username: in.Username, Database: in.Database, AuthMethod: in.AuthMethod}
+	out := Source{ID: id, Name: strings.TrimSpace(in.Name), Kind: in.Kind, Host: in.Host, Share: in.Share, Path: in.Path, Username: in.Username, Database: in.Database, AuthMethod: in.AuthMethod, CaptureMode: in.CaptureMode, FullIntervalDays: in.FullIntervalDays, SMBDialect: in.SMBDialect}
+	out.LastSMBDialect = settings.LastSMBDialect
 	if in.Kind == "local" {
 		out.AccessStatus, out.AccessHint = assessLocalAccess(in.Path)
 	}

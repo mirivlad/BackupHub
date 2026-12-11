@@ -1,0 +1,12 @@
+[Unit]
+Description=BackupHub remote read-only mount control socket
+
+[Socket]
+ListenStream=/run/backuphub-remote.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=backuphub
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

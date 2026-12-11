@@ -1,0 +1,107 @@
+#!/bin/bash
+# Run only on a fresh CI VM after the DEB HTTPS smoke test created its admin.
+set -euo pipefail
+test "${GITHUB_ACTIONS:-}" = true
+api=https://127.0.0.1:8443/api/v1
+cookies=/tmp/backuphub-ci-cookies.txt
+csrf="$(awk '$6 == "backuphub_csrf" {print $7}' "$cookies")"
+test -n "$csrf"
+headers=(-H "X-BackupHub-CSRF: $csrf" -H 'Content-Type: application/json')
+call(){ curl -fksS --max-time 20 -b "$cookies" "${headers[@]}" "$@"; }
+id_of(){ python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])'; }
+sudo systemctl is-active --quiet backuphub-remote.socket
+test "$(systemctl show backuphub -p User --value)" = backuphub
+lab=/opt/backuphub-mount-ci
+sudo useradd -m -s /bin/sh bhmountci
+printf 'bhmountci:lab-only-test-password\n' | sudo chpasswd
+sudo install -d -m 0755 "$lab/share/target dir" "$lab/smb"/{pid,lock,state,cache,private}
+printf 'outside source\n' | sudo tee "$lab/share/outside" >/dev/null
+sudo tee "$lab/smb.conf" >/dev/null <<CONF
+[global]
+ workgroup = WORKGROUP
+ security = user
+ interfaces = lo
+ bind interfaces only = yes
+ smb ports = 14466
+ server min protocol = SMB3_11
+ server max protocol = SMB3_11
+ server signing = mandatory
+ pid directory = $lab/smb/pid
+ lock directory = $lab/smb/lock
+ state directory = $lab/smb/state
+ cache directory = $lab/smb/cache
+ private dir = $lab/smb/private
+ ncalrpc dir = $lab/smb/lock
+ log file = $lab/smb/log.%m
+[fixture]
+ path = $lab/share
+ valid users = bhmountci
+ read only = yes
+CONF
+printf 'lab-only-test-password\nlab-only-test-password\n' | sudo smbpasswd -s -a -c "$lab/smb.conf" bhmountci
+sudo smbd -D -s "$lab/smb.conf"
+sudo ssh-keygen -A
+sudo install -d /run/sshd
+sudo tee "$lab/sshd.conf" >/dev/null <<CONF
+Port 22222
+ListenAddress 127.0.0.1
+HostKey /etc/ssh/ssh_host_ed25519_key
+PidFile $lab/sshd.pid
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+UsePAM no
+PermitRootLogin no
+AllowUsers bhmountci
+Subsystem sftp internal-sftp
+CONF
+sudo /usr/sbin/sshd -f "$lab/sshd.conf"
+cleanup(){
+ for file in "$lab/smb/pid/smbd.pid" "$lab/sshd.pid"; do
+  if sudo test -f "$file"; then sudo kill "$(sudo cat "$file")" 2>/dev/null || true; fi
+ done
+}
+trap cleanup EXIT
+sleep 1
+await_snapshot(){
+ local source_id="$1" job_id="$2" count="$3" consistency="$4" snapshots snap
+ call -X POST "$api/backup/jobs/$job_id/run" >/dev/null
+ for i in $(seq 1 90); do
+  snapshots="$(call "$api/backup/snapshots?source_id=$source_id")"
+  snap="$(printf '%s' "$snapshots" | python3 -c 'import json,sys;s=json.load(sys.stdin)["snapshots"];print(s[0]["id"] if len(s)==int(sys.argv[1]) and s[0]["consistency"]==sys.argv[2] else "")' "$count" "$consistency")"
+  if [ -n "$snap" ] && call "$api/backup/runs" | python3 -c 'import json,sys;assert any(r["state"]=="completed" and r.get("snapshot_id")==sys.argv[1] for r in json.load(sys.stdin)["runs"])' "$snap" 2>/dev/null; then
+   printf '%s\n' "$snap";return
+  fi
+  sleep 2
+ done
+ sudo journalctl -u backuphub -u backuphub-remote.service -n 100 --no-pager >&2
+ return 1
+}
+for kind in smb sftp; do
+ if [ "$kind" = smb ]; then host=127.0.0.1:14466; share=fixture; path='target dir'
+ else host=127.0.0.1:22222; share=''; path="$lab/share/target dir"; fi
+ printf 'first version\n' | sudo tee "$lab/share/target dir/payload" >/dev/null
+ data="$(python3 -c 'import json,sys;kind,host,share,path=sys.argv[1:];print(json.dumps(dict(name="CI mount "+kind,kind=kind,host=host,share=share,path=path,username="bhmountci",password="lab-only-test-password")))' "$kind" "$host" "$share" "$path")"
+ source_id="$(call -d "$data" "$api/backup/sources" | id_of)"
+ update="$(printf '%s' "$data" | python3 -c 'import json,sys;s=json.load(sys.stdin);s.update(password="",capture_mode="mount_incremental",full_interval_days=7);print(json.dumps(s))')"
+ call -X PUT -d "$update" "$api/backup/sources/$source_id" |
+  python3 -c 'import json,sys;s=json.load(sys.stdin);assert s["id"]==sys.argv[1] and s["path"]==sys.argv[2] and s["capture_mode"]=="mount_incremental"' "$source_id" "$path"
+ job="$(python3 -c 'import json,sys;print(json.dumps(dict(name="CI mounted backup",source_id=sys.argv[1],repository_id="primary",schedule=dict(mode="interval",interval_unit="days",interval_value=7,timezone="UTC",first_run="2099-01-01T02:00"))))' "$source_id")"
+ job_id="$(call -d "$job" "$api/backup/jobs" | id_of)"
+ first="$(await_snapshot "$source_id" "$job_id" 1 best_effort)"
+ call "$api/backup/snapshots/$first/download?mode=single&path=payload" | grep -Fx 'first version'
+ call "$api/backup/snapshots/$first/files?dir=.&limit=20" |
+  python3 -c 'import json,sys;assert [f["path"] for f in json.load(sys.stdin)["files"]]==["payload"]'
+ sleep 2
+ printf 'second version\n' | sudo tee "$lab/share/target dir/payload" >/dev/null
+ second="$(await_snapshot "$source_id" "$job_id" 2 metadata_incremental)"
+ call "$api/backup/snapshots/$second/download?mode=single&path=payload" | grep -Fx 'second version'
+ call "$api/backup/snapshots/$first/download?mode=single&path=payload" | grep -Fx 'first version'
+ # The helper's lease is released after publication, so allow a short
+ # scheduling gap between "completed" status and the final close.
+ for i in $(seq 1 30); do
+  if [ -z "$(sudo find /run/backuphub-remote -mindepth 1 -maxdepth 1 -print -quit)" ]; then break; fi
+  sleep 1
+ done
+ test -z "$(sudo find /run/backuphub-remote -mindepth 1 -maxdepth 1 -print -quit)"
+ echo "Packaged systemd mount: $kind PASS"
+done
