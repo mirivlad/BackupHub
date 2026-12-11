@@ -1,6 +1,6 @@
-# BackupHub Debian package (v0.7.0)
+# BackupHub Debian package (v0.7.1)
 
-`sudo apt install ./backuphub_0.7.0_amd64.deb` creates the
+`sudo apt install ./backuphub_0.7.1_amd64.deb` creates the
 dedicated unprivileged system user `backuphub`, initializes state under
 `/var/lib/backuphub`, installs the Go daemon, Svelte UI, an HTTPS service and
 a **separate** root-owned socket-activated `backuphub-storage` helper. Neither
@@ -19,6 +19,13 @@ Alternatively, use `backuphub bootstrap` and create the first administrator
 in the browser. Then browse `https://backup-host:8443/`. The initial
 certificate is self-signed; replace it with trusted TLS or a well-configured
 Nginx reverse proxy.
+
+## Upgrade from v0.7.0
+
+Export an offline recovery kit, finish active jobs, and install the new package
+with apt. CIFS and SSHFS are mandatory package dependencies. Existing sources
+retain their classic capture mode, paths and credentials; see the
+[direct-mount guide](../../docs/remote-mount.md).
 
 ## Upgrade from v0.6.1
 
@@ -85,8 +92,10 @@ state and importing snapshots written after the catalog checkpoint.
 
 ## Source limitations
 
-SMB and SFTP captures stage the **entire remote dataset** on the **selected backup volume** (under its private `staging/` folder) before Restic can deduplicate and encrypt it. The legacy `primary` storage stages under `/var/lib/backuphub/staging`.
-Ensure enough temporary space. Do not select BackupHub's own state/repository
+Classic SMB and SFTP captures stage the **entire remote dataset** on the **selected backup volume** (under its private `staging/` folder) before Restic can deduplicate and encrypt it. The legacy `primary` storage stages under `/var/lib/backuphub/staging`.
+Ensure enough temporary space for classic mode. Direct read-only mount modes
+for SMB2/3 and SFTP avoid staging; see the direct-mount guide for metadata
+limitations and the separate remote mount helper. Do not select BackupHub's own state/repository
 as a source. SSH/SFTP accepts password authentication and private keys in
 OpenSSH or PuTTY PPK v2/v3 format. A passphrase can be supplied in the web interface.
 The first SSH server public key is pinned automatically (TOFU) in SQLite and
