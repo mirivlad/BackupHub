@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
@@ -108,7 +109,23 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 			return backupFailure(ctx, "snapshot_catalog_failed", err)
 		}
 	}
-	root, cleanup, err := s.capture(ctx, t.RunID, source.ID, source.Kind, settings, password, staging)
+	captureCtx := ctx
+	var mirror *remoteMirror
+	if mirrorEnabled(source.ID, source.Kind) {
+		if err = validateRealParents(staging); err != nil {
+			return storageFailure(ctx, err)
+		}
+		if err = os.Mkdir(staging, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return storageFailure(ctx, err)
+		}
+		mirror, err = openRemoteMirror(ctx, staging, source.ID, source.Kind, ref, settings)
+		if err != nil {
+			return storageFailure(ctx, err)
+		}
+		defer mirror.close()
+		captureCtx = context.WithValue(ctx, mirrorContextKey{}, mirror)
+	}
+	root, cleanup, err := s.capture(captureCtx, t.RunID, source.ID, source.Kind, settings, password, staging)
 	password = ""
 	if err != nil {
 		var failure *scheduler.BackupFailure
@@ -118,6 +135,20 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 		return sourceFailure(ctx, err)
 	}
 	defer cleanup()
+	if mirror != nil && len(mirror.next.Digests) > 0 {
+		if err = mirror.promote(ctx, root, staging); err != nil {
+			return storageFailure(ctx, err)
+		}
+		root = mirror.tree
+	} else if mirror != nil {
+		// SMB1 fallback remains a full capture. Force a fresh mirror on return to SMB2/3.
+		if err = mirror.checkBase(staging); err != nil {
+			return storageFailure(ctx, err)
+		}
+		if err = os.Remove(filepath.Join(mirror.dir, "state.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return storageFailure(ctx, err)
+		}
+	}
 	if err = report(domain.JobCommitting); err != nil {
 		return err
 	}
@@ -143,6 +174,11 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 			return err
 		}
 	}
+	if mirror != nil {
+		if err = mirror.checkBase(staging); err != nil {
+			return storageFailure(ctx, err)
+		}
+	}
 	// Read back the new snapshot before publishing it in the catalog.
 	if err = report(domain.JobVerifying); err != nil {
 		return err
@@ -153,6 +189,11 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 				"job_id", t.ID, "repository_id", repoID, "detail", err)
 		}
 		return s.resticFailure(ctx, t.RepositoryID, "restic_verification_failed", err)
+	}
+	if mirror != nil {
+		if err = mirror.checkBase(staging); err != nil {
+			return storageFailure(ctx, err)
+		}
 	}
 	captured := time.Now()
 	at := captured.UTC().Format(time.RFC3339Nano)

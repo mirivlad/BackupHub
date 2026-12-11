@@ -138,7 +138,9 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 		return errors.New("SMB source must be a directory")
 	}
 	files := 0
-	err = fs.WalkDir(fsys, remote, func(full string, entry fs.DirEntry, walkErr error) error {
+	mirror, _ := ctx.Value(mirrorContextKey{}).(*remoteMirror)
+	validating := false
+	walk := func(full string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -149,6 +151,20 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 		rel := strings.TrimPrefix(full, remote+"/")
 		if full == remote {
 			rel = "."
+		}
+		if mirror != nil {
+			stat, e := entry.Info()
+			if e != nil {
+				return e
+			}
+			if validating {
+				return mirror.validateObservation(rel, stat)
+			}
+			if entry.IsDir() {
+				if e = mirror.observe(rel, stat); e != nil {
+					return e
+				}
+			}
 		}
 		local, err := safeLocal(target, rel)
 		if err != nil {
@@ -163,34 +179,34 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 		case entry.Type()&fs.ModeSymlink != 0:
 			return errors.New("SMB contains a symbolic link/reparse point: use a capable connector; refusing incomplete snapshot")
 		case entry.Type().IsRegular():
-			source, err := fsys.Open(full)
-			if err != nil {
-				return err
-			}
 			stat, err := entry.Info()
 			if err != nil {
-				_ = source.Close()
 				return err
 			}
-			err = copyFile(ctx, local, source, stat.Mode(), stat.ModTime())
-			closeErr := source.Close()
+			err = captureRemoteFile(ctx, local, rel, stat, func() (io.ReadCloser, error) { return fsys.Open(full) }, func() (fs.FileInfo, error) { return fs.Stat(fsys, full) })
 			if err != nil {
 				return err
-			}
-			if closeErr != nil {
-				return closeErr
 			}
 			files++
 			return nil
 		default:
 			return errors.New("SMB contains an unsupported special object; refusing incomplete snapshot")
 		}
-	})
-	if err != nil {
+	}
+	if err = fs.WalkDir(fsys, remote, walk); err != nil {
 		return err
 	}
 	if files == 0 {
 		return errors.New("SMB source contains no regular files (refusing empty success)")
+	}
+	if mirror != nil {
+		validating = true
+		if err = fs.WalkDir(fsys, remote, walk); err != nil {
+			return err
+		}
+		if err = mirror.validateComplete(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -201,6 +217,14 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 		return err
 	}
 	defer client.Close()
+	mirror, _ := ctx.Value(mirrorContextKey{}).(*remoteMirror)
+	if mirror != nil {
+		var fingerprint string
+		if err = s.catalog.DB.QueryRowContext(ctx, "SELECT fingerprint FROM ssh_trusted_hosts WHERE source_id=?", sourceID).Scan(&fingerprint); err != nil {
+			return err
+		}
+		mirror.bindIdentity(fingerprint)
+	}
 	noteProgress(ctx)
 	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
 	defer stop()
@@ -238,6 +262,12 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 		return errors.New("SFTP source must be a directory")
 	}
 	files := 0
+	if mirror != nil {
+		if err = mirror.observe(".", stat); err != nil {
+			return err
+		}
+	}
+	validating := false
 	var visit func(string, string) error
 	visit = func(src, rel string) error {
 		if err := ctx.Err(); err != nil {
@@ -255,6 +285,24 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 			}
 			remotePath := path.Join(src, name)
 			nextRel := path.Join(rel, name)
+			if mirror != nil {
+				if validating {
+					if err = mirror.validateObservation(nextRel, info); err != nil {
+						return err
+					}
+					if info.IsDir() {
+						if err = visit(remotePath, nextRel); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+				if info.IsDir() {
+					if err = mirror.observe(nextRel, info); err != nil {
+						return err
+					}
+				}
+			}
 			localPath, err := safeLocal(target, nextRel)
 			if err != nil {
 				return err
@@ -276,17 +324,9 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 					return err
 				}
 			case info.Mode().IsRegular():
-				f, openErr := remote.Open(remotePath)
-				if openErr != nil {
-					return openErr
-				}
-				err = copyFile(ctx, localPath, f, info.Mode(), info.ModTime())
-				closeErr := f.Close()
+				err = captureRemoteFile(ctx, localPath, nextRel, info, func() (io.ReadCloser, error) { return remote.Open(remotePath) }, func() (fs.FileInfo, error) { return remote.Lstat(remotePath) })
 				if err != nil {
 					return err
-				}
-				if closeErr != nil {
-					return closeErr
 				}
 				files++
 			default:
@@ -300,6 +340,22 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 	}
 	if files == 0 {
 		return errors.New("SFTP source contains no regular files (refusing empty success)")
+	}
+	if mirror != nil {
+		validating = true
+		rootInfo, e := remote.Lstat(base)
+		if e != nil {
+			return e
+		}
+		if e = mirror.validateObservation(".", rootInfo); e != nil {
+			return e
+		}
+		if e = visit(base, "."); e != nil {
+			return e
+		}
+		if e = mirror.validateComplete(); e != nil {
+			return e
+		}
 	}
 	return nil
 }

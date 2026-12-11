@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -126,6 +127,19 @@ func removeOwnedStaging(runID, dir, token string) error {
 	raw, err := root.ReadFile(stagingOwnerFile)
 	if err != nil || string(raw) != token {
 		return errors.New("staging ownership proof did not match")
+	}
+	// Source directory permissions may be read-only. Only change owned
+	// staging directories (never files, which can be hardlinked to a mirror).
+	if err = fs.WalkDir(root.FS(), "tree", func(name string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return root.Chmod(name, 0700)
+		}
+		return nil
+	}); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	if err = root.RemoveAll("tree"); err != nil {
 		return err

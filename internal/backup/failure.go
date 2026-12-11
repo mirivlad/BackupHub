@@ -59,7 +59,7 @@ func sourceFailure(ctx context.Context, err error) *scheduler.BackupFailure {
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ETIMEDOUT),
 		containsFailure(message, "timeout expired", "lock timeout", "connection timed out"):
 		code = "operation_timeout"
-	case errors.Is(err, fs.ErrNotExist), smbCode == 0xc00000cc, smbCode == 0xc0000034, smbCode == 0xc000003a, sftpCode == 2,
+	case errors.Is(err, errRemoteTreeChanged), errors.Is(err, fs.ErrNotExist), smbCode == 0xc00000cc, smbCode == 0xc0000034, smbCode == 0xc000003a, sftpCode == 2,
 		containsFailure(message, "bad_network_name", "object_name_not_found", "object_path_not_found"):
 		code = "source_unavailable"
 	case errors.As(err, &netErr), errors.Is(err, net.ErrClosed), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
@@ -75,6 +75,8 @@ func sourceFailure(ctx context.Context, err error) *scheduler.BackupFailure {
 func storageFailure(ctx context.Context, err error) *scheduler.BackupFailure {
 	code := "storage_configuration"
 	switch {
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		code = "storage_full"
 	case errors.Is(err, errStorageCredentials), errors.Is(err, fs.ErrPermission):
 		code = "storage_authentication_failed"
 	case errors.Is(err, errRepositoryIntegrity):

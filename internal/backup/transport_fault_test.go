@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -90,6 +91,8 @@ func TestRealTransportLossAndNoProgress(t *testing.T) {
 		{"SMB3 blackhole", "BACKUPHUB_TEST_SMB_DUAL_HOST", "BACKUPHUB_TEST_SMB1_USER", "BACKUPHUB_TEST_SMB1_PASSWORD", CreateSource{Kind: "smb", Share: "fixture", Path: "subfolder"}, true},
 		{"SFTP TCP drop", "BACKUPHUB_TEST_SFTP_HOST", "BACKUPHUB_TEST_SFTP_USER", "BACKUPHUB_TEST_SFTP_PASSWORD", CreateSource{Kind: "sftp", Path: "/home/bhfixture/capture"}, false},
 		{"SFTP blackhole", "BACKUPHUB_TEST_SFTP_HOST", "BACKUPHUB_TEST_SFTP_USER", "BACKUPHUB_TEST_SFTP_PASSWORD", CreateSource{Kind: "sftp", Path: "/home/bhfixture/capture"}, true},
+		{"SMB3 mirror TCP drop", "BACKUPHUB_TEST_SMB_DUAL_HOST", "BACKUPHUB_TEST_SMB1_USER", "BACKUPHUB_TEST_SMB1_PASSWORD", CreateSource{Kind: "smb", Share: "fixture", Path: "subfolder"}, false},
+		{"SFTP mirror blackhole", "BACKUPHUB_TEST_SFTP_HOST", "BACKUPHUB_TEST_SFTP_USER", "BACKUPHUB_TEST_SFTP_PASSWORD", CreateSource{Kind: "sftp", Path: "/home/bhfixture/capture"}, true},
 		{"PostgreSQL TCP drop", "BACKUPHUB_TEST_PG1C_HOST", "BACKUPHUB_TEST_PG1C_USER", "BACKUPHUB_TEST_PG1C_PASSWORD", CreateSource{Kind: "postgres", Database: "backuphub_faults"}, false},
 		{"PostgreSQL blackhole", "BACKUPHUB_TEST_PG1C_HOST", "BACKUPHUB_TEST_PG1C_USER", "BACKUPHUB_TEST_PG1C_PASSWORD", CreateSource{Kind: "postgres", Database: "backuphub_faults"}, true},
 		{"PostgreSQL 1C TCP drop", "BACKUPHUB_TEST_PG1C_HOST", "BACKUPHUB_TEST_PG1C_USER", "BACKUPHUB_TEST_PG1C_PASSWORD", CreateSource{Kind: postgres1CKind, Database: "backuphub_faults"}, false},
@@ -124,6 +127,9 @@ func TestRealTransportLossAndNoProgress(t *testing.T) {
 			source, err := s.Create(ctx, tc.source)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if strings.Contains(tc.name, "mirror") {
+				t.Setenv("BACKUPHUB_INCREMENTAL_REMOTE_SOURCES", source.ID)
 			}
 			job := createTestBackupJob(t, s, ctx, source, PrimaryStorageID)
 			s.timeouts = operationTimeouts{connect: 6 * time.Second, idle: 2 * time.Second}
