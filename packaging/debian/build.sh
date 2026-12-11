@@ -21,8 +21,8 @@ Section: admin
 Priority: optional
 Architecture: $ARCH
 Maintainer: BackupHub contributors <noreply@github.com>
-Depends: adduser, ca-certificates, openssl, restic, postgresql-client, systemd
-Recommends: putty-tools, smbclient, cifs-utils, sshfs
+Depends: adduser, ca-certificates, openssl, restic, postgresql-client, systemd, cifs-utils, sshfs
+Recommends: putty-tools, smbclient
 Description: Self-hosted backup, version history and restoration system
  BackupHub provides a Go daemon, Svelte web interface, SMB1/2/3, SFTP, PostgreSQL
  and Postgres Pro for 1C sources, scheduled Restic snapshots (password-protected or passwordless),
