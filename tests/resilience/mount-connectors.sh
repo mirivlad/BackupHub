@@ -10,13 +10,13 @@ printf 'bhfixture:lab-only-test-password\n' | chpasswd
 mkdir -p /run/samba /run/sshd /run/backuphub-remote
 chgrp backuphub /run/backuphub-remote
 chmod 0710 /run/backuphub-remote
-for name in smb3 smb2 sftp; do
+for name in smb3 smb2 smb20 sftp; do
  dir="/tmp/bh-mount-$name"
  install -d -m 0755 "$dir"
  install -d -o backuphub -g backuphub -m 0755 "$dir/target dir"
  printf 'not part of source\n' > "$dir/outside"
 done
-for spec in '1446 smb3 SMB3_11 SMB3_11' '1447 smb2 SMB2_02 SMB2_10'; do
+for spec in '1446 smb3 SMB3_11 SMB3_11' '1447 smb2 SMB2_02 SMB2_10' '1448 smb20 SMB2_02 SMB2_02'; do
  read -r port name min max <<< "$spec"
  dir=/tmp/samba-$port
  install -d "$dir"/{pid,lock,state,cache,private}
@@ -42,6 +42,10 @@ for spec in '1446 smb3 SMB3_11 SMB3_11' '1447 smb2 SMB2_02 SMB2_10'; do
  valid users = bhfixture
  read only = yes
 CONF
+ if [ "$name" = smb20 ]; then
+  install -d -o backuphub -g backuphub -m 0755 "/tmp/bh-mount-$name/Документы"
+  sed -i "s/\[fixture\]/[общ]/" "$dir/smb.conf"
+ fi
  printf 'lab-only-test-password\nlab-only-test-password\n' | smbpasswd -s -a -c "$dir/smb.conf" bhfixture
  smbd -D -s "$dir/smb.conf"
 done

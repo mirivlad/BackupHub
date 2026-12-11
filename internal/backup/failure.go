@@ -31,6 +31,10 @@ func backupFailure(ctx context.Context, code string, err error) *scheduler.Backu
 }
 
 func sourceFailure(ctx context.Context, err error) *scheduler.BackupFailure {
+	var selected *scheduler.BackupFailure
+	if errors.As(err, &selected) {
+		return selected
+	}
 	code := "source_configuration"
 	message := strings.ToLower(err.Error())
 	var netErr net.Error

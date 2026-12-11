@@ -66,7 +66,7 @@ func (s *Service) Create(ctx context.Context, input CreateSource) (Source, error
 	if err != nil {
 		return empty, err
 	}
-	settings := Settings{Host: input.Host, Share: input.Share, Path: input.Path, Username: input.Username, Database: input.Database, AuthMethod: input.AuthMethod, CaptureMode: input.CaptureMode, FullIntervalDays: input.FullIntervalDays}
+	settings := Settings{Host: input.Host, Share: input.Share, Path: input.Path, Username: input.Username, Database: input.Database, AuthMethod: input.AuthMethod, CaptureMode: input.CaptureMode, FullIntervalDays: input.FullIntervalDays, SMBDialect: input.SMBDialect}
 	if input.Kind == "local" {
 		// An unavailable source can be configured before its first mount.
 		settings.LocalMount, _ = localSourceMount(input.Path)
@@ -109,7 +109,7 @@ func (s *Service) Create(ctx context.Context, input CreateSource) (Source, error
 		}
 		return empty, err
 	}
-	return Source{ID: id, Name: input.Name, Kind: input.Kind, Host: input.Host, Share: input.Share, Path: input.Path, Username: input.Username, Database: input.Database, AuthMethod: input.AuthMethod, CaptureMode: input.CaptureMode, FullIntervalDays: input.FullIntervalDays}, nil
+	return Source{ID: id, Name: input.Name, Kind: input.Kind, Host: input.Host, Share: input.Share, Path: input.Path, Username: input.Username, Database: input.Database, AuthMethod: input.AuthMethod, CaptureMode: input.CaptureMode, FullIntervalDays: input.FullIntervalDays, SMBDialect: input.SMBDialect}, nil
 }
 func nullable(s string) any {
 	if s == "" {

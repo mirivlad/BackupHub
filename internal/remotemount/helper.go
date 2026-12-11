@@ -60,6 +60,9 @@ func validate(r Request) error {
 	}
 	switch r.Kind {
 	case "smb":
+		if r.SMBDialect != "" && r.SMBDialect != "auto" && !ValidSMBDialect(r.SMBDialect) || r.LastSMBDialect != "" && !ValidSMBDialect(r.LastSMBDialect) {
+			return errors.New("invalid SMB dialect")
+		}
 		if _, _, e := endpoint(r.Host, "445"); e != nil {
 			return e
 		}
@@ -72,6 +75,9 @@ func validate(r Request) error {
 		_, e := cleanSMBPath(r.Path)
 		return e
 	case "sftp":
+		if r.SMBDialect != "" || r.LastSMBDialect != "" {
+			return errors.New("SMB dialect is not applicable to SFTP")
+		}
 		if _, _, e := endpoint(r.Host, "22"); e != nil {
 			return e
 		}
@@ -209,7 +215,11 @@ func mountCommand(ctx context.Context, r Request, target, uid, gid, secretDir st
 		if e = os.WriteFile(name, []byte(cred), 0600); e != nil {
 			return nil, e
 		}
-		opts := "ro,nosuid,nodev,noexec,vers=default,sec=ntlmsspi,cache=none,actimeo=0,nolease,nohandlecache,serverino,soft,nosharesock,uid=" + uid + ",gid=" + gid + ",forceuid,forcegid,file_mode=0400,dir_mode=0500,port=" + port + ",credentials=" + name
+		vers := r.SMBDialect
+		if vers == "" || vers == "auto" {
+			vers = "default"
+		}
+		opts := "ro,nosuid,nodev,noexec,vers=" + vers + ",iocharset=utf8,sec=ntlmsspi,cache=none,actimeo=0,nolease,nohandlecache,serverino,soft,nosharesock,uid=" + uid + ",gid=" + gid + ",forceuid,forcegid,file_mode=0400,dir_mode=0500,port=" + port + ",credentials=" + name
 		p, e := cleanSMBPath(r.Path)
 		if e != nil {
 			return nil, e
@@ -264,6 +274,11 @@ func (h *helper) serveConn(ctx context.Context, c *net.UnixConn) {
 		res := response{}
 		if e != nil {
 			res.Error = e.Error()
+			var me *MountError
+			if errors.As(e, &me) {
+				res.Code = me.Code
+			}
+			slog.Warn("remote mount request failed", "reason", res.Error)
 		}
 		return json.NewEncoder(c).Encode(res)
 	}
@@ -312,14 +327,52 @@ func (h *helper) serveConn(ctx context.Context, c *net.UnixConn) {
 	go func() { var b [1]byte; _, _ = c.Read(b[:]); cancel() }()
 	mountCtx, stop := context.WithTimeout(leaseCtx, 45*time.Second)
 	defer stop()
-	cmd, e := mountCommand(mountCtx, req, target, h.uid, h.gid, secretDir)
-	if e == nil {
-		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LANG=C"}
+	versions := []string{""}
+	if req.Kind == "smb" {
+		versions = smbAttempts(req.SMBDialect, req.LastSMBDialect)
+	}
+	for i, vers := range versions {
+		attempt := req
+		attempt.SMBDialect = vers
+		if req.Kind == "smb" {
+			slog.Info("SMB mount attempt", "source_key", req.Key, "version", vers)
+		}
+		cmd, buildErr := mountCommand(mountCtx, attempt, target, h.uid, h.gid, secretDir)
+		if buildErr != nil {
+			e = &MountError{"mount_configuration", "cannot prepare remote mount"}
+			break
+		}
+		stderr, stderrErr := os.CreateTemp(secretDir, "mount-stderr-")
+		if stderrErr != nil {
+			e = &MountError{"mount_configuration", "cannot prepare private diagnostic file"}
+			break
+		}
+		cmd.Stderr = stderr
+		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "LANG=C.UTF-8", "LC_ALL=C.UTF-8"}
 		cmd.WaitDelay = 3 * time.Second
 		e = cmd.Run()
+		// Use a private file rather than a pipe so a daemonized SSHFS child
+		// cannot delay Cmd.Wait by inheriting stderr. Never expose raw output.
+		_, _ = stderr.Seek(0, io.SeekStart)
+		diagnostic, _ := io.ReadAll(io.LimitReader(stderr, 16384))
+		_ = stderr.Close()
+		_ = os.Remove(stderr.Name())
+		if e == nil {
+			break
+		}
+		e = classifyMountFailure(mountCtx, req.Kind, string(diagnostic), e)
+		var me *MountError
+		if !errors.As(e, &me) || me.Code != "mount_protocol" || i+1 == len(versions) || mountCtx.Err() != nil {
+			break
+		}
+		if anyMount(target) {
+			e = &MountError{"mount_identity", "failed attempt left a mount; refusing fallback"}
+			break
+		}
+		slog.Info("SMB dialect unsupported; trying next version", "source_key", req.Key, "version", vers, "next", versions[i+1])
 	}
 	if e != nil {
-		_ = send(errors.New("remote mount failed: check connector packages, server availability, protocol and credentials"))
+		_ = send(e)
 		return
 	}
 	identity, e := Current(target, req.Kind)
@@ -331,6 +384,13 @@ func (h *helper) serveConn(ctx context.Context, c *net.UnixConn) {
 	if e != nil || identity.Source != expected {
 		_ = send(errors.New("mounted source differs from requested remote path"))
 		return
+	}
+	if req.Kind == "smb" {
+		if ValidSMBDialect(req.SMBDialect) && identity.Dialect != req.SMBDialect {
+			_ = send(&MountError{"mount_identity", "mounted SMB version differs from fixed version"})
+			return
+		}
+		slog.Info("SMB mount established", "source_key", req.Key, "version", identity.Dialect)
 	}
 	// No reconnect option: authentication material is no longer needed.
 	if e = os.RemoveAll(secretDir); e != nil {

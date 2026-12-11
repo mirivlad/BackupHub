@@ -21,9 +21,14 @@ const Root = "/run/backuphub-remote"
 
 type Request struct {
 	Key, Kind, Host, Share, Path, Username, Password, PrivateKey, HostKey string
+	SMBDialect, LastSMBDialect                                            string
 }
-type response struct{ Error string }
-type Identity struct{ ID, Device, Root, Source, FS, Options string }
+type response struct{ Error, Code string }
+type MountError struct{ Code, Message string }
+
+func (e *MountError) Error() string { return e.Message }
+
+type Identity struct{ ID, Device, Root, Source, FS, Options, Dialect string }
 
 func validKey(key string) bool {
 	if len(key) != 64 {
@@ -56,6 +61,13 @@ func readIdentity(data, target, kind string) (Identity, error) {
 			return Identity{}, errors.New("ambiguous stacked source mounts")
 		}
 		result = Identity{ID: left[0], Device: left[2], Root: decodePath(left[3]), Source: decodePath(right[1]), FS: right[0], Options: left[5]}
+		if result.FS == "cifs" {
+			for _, opt := range strings.Split(right[2], ",") {
+				if v, ok := strings.CutPrefix(opt, "vers="); ok && ValidSMBDialect(v) {
+					result.Dialect = v
+				}
+			}
+		}
 	}
 	fs := "cifs"
 	if kind == "sftp" {
@@ -114,6 +126,9 @@ func Open(ctx context.Context, req Request) (*Lease, error) {
 		return nil, err
 	}
 	if res.Error != "" {
+		if res.Code != "" {
+			return nil, &MountError{Code: res.Code, Message: res.Error}
+		}
 		return nil, errors.New(res.Error)
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -142,7 +157,8 @@ func Open(ctx context.Context, req Request) (*Lease, error) {
 	ok = true
 	return l, nil
 }
-func (l *Lease) Path() string { return l.root }
+func (l *Lease) Path() string       { return l.root }
+func (l *Lease) SMBDialect() string { return l.identity.Dialect }
 func (l *Lease) Check() error {
 	if l.lost.Load() {
 		return errors.New("remote mount lease lost")

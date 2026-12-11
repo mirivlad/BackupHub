@@ -8,12 +8,11 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/mirivlad/BackupHub/internal/remotemount"
-	"github.com/mirivlad/BackupHub/internal/scheduler"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -26,6 +25,20 @@ const (
 )
 
 func normalizeCapture(in *CreateSource, previous Settings) error {
+	if in.Kind == "smb" {
+		if in.SMBDialect == "" {
+			in.SMBDialect = previous.SMBDialect
+		}
+		if in.SMBDialect == "" {
+			in.SMBDialect = "auto"
+		}
+		if in.SMBDialect != "auto" && !remotemount.ValidSMBDialect(in.SMBDialect) {
+			return errors.New("invalid SMB mount dialect")
+		}
+	} else {
+		in.SMBDialect = ""
+	}
+
 	if in.Kind != "smb" && in.Kind != "sftp" {
 		if in.CaptureMode != "" && in.CaptureMode != captureStaging {
 			return errors.New("mount mode is supported only for SMB and SFTP")
@@ -71,6 +84,10 @@ func mountedKey(sourceID string, c Settings, ref string) string {
 }
 func (s *Service) mountRemote(ctx context.Context, source Source, c Settings, secret, ref string) (*remotemount.Lease, error) {
 	req := remotemount.Request{Key: mountedKey(source.ID, c, ref), Kind: source.Kind, Host: c.Host, Share: c.Share, Path: c.Path, Username: c.Username, Password: secret}
+	if source.Kind == "smb" {
+		req.SMBDialect = c.SMBDialect
+		req.LastSMBDialect = c.LastSMBDialect
+	}
 	if source.Kind == "sftp" {
 		req.Share = ""
 		// Reuse the already implemented TOFU/pinned host key verification. Do
@@ -113,7 +130,24 @@ func (s *Service) mountRemote(ctx context.Context, source Source, c Settings, se
 	}
 	lease, e := remotemount.Open(ctx, req)
 	if e != nil {
-		return nil, fmt.Errorf("%w: %v", scheduler.ErrSourceUnavailable, e)
+		var me *remotemount.MountError
+		if errors.As(e, &me) {
+			slog.Warn("remote mount failed", "source_id", source.ID, "code", me.Code, "reason", me.Message)
+			return nil, backupFailure(ctx, me.Code, e)
+		}
+		slog.Warn("remote mount lease unavailable", "source_id", source.ID, "reason", e.Error())
+		return nil, backupFailure(ctx, "mount_identity", e)
+	}
+	if source.Kind == "smb" && remotemount.ValidSMBDialect(lease.SMBDialect()) {
+		v := lease.SMBDialect()
+		if v != c.LastSMBDialect {
+			// Update only the learned field, never overwrite a concurrent configuration.
+			e = s.rememberSMBDialect(ctx, source.ID, c, ref, v)
+			if e != nil {
+				slog.Warn("could not remember SMB dialect", "source_id", source.ID)
+			}
+		}
+		slog.Info("SMB dialect selected", "source_id", source.ID, "version", v)
 	}
 	noteProgress(ctx)
 	return lease, nil
@@ -164,4 +198,12 @@ func (s *Service) mountedReadOptions(ctx context.Context, sourceID, repoID, root
 		return full, errors.New("invalid committed parent snapshot")
 	}
 	return mountedRead{parent: parent, ignoreInode: kind == "sftp"}, nil
+}
+
+func (s *Service) rememberSMBDialect(ctx context.Context, sourceID string, c Settings, ref, v string) error {
+	if !remotemount.ValidSMBDialect(v) {
+		return errors.New("invalid learned SMB dialect")
+	}
+	_, e := s.catalog.DB.ExecContext(ctx, `UPDATE sources SET settings_json=json_set(settings_json,'$.LastSMBDialect',?) WHERE id=? AND kind='smb' AND COALESCE(secret_ref,'')=? AND json_extract(settings_json,'$.Host')=? AND json_extract(settings_json,'$.Share')=? AND json_extract(settings_json,'$.Path')=? AND json_extract(settings_json,'$.Username')=? AND COALESCE(json_extract(settings_json,'$.SMBDialect'),'')=?`, v, sourceID, ref, c.Host, c.Share, c.Path, c.Username, c.SMBDialect)
+	return e
 }

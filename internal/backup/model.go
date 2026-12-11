@@ -30,12 +30,14 @@ type CreateSource struct {
 	Database         string `json:"database"`
 	CaptureMode      string `json:"capture_mode,omitempty"`
 	FullIntervalDays int    `json:"full_interval_days,omitempty"`
+	SMBDialect       string `json:"smb_dialect,omitempty"`
 }
 type Settings struct {
 	Host, Share, Path, Username, Database, AuthMethod string
 	LocalMount                                        string `json:",omitempty"`
 	CaptureMode                                       string `json:",omitempty"`
 	FullIntervalDays                                  int    `json:",omitempty"`
+	SMBDialect, LastSMBDialect                        string `json:",omitempty"`
 }
 type Source struct {
 	ID                 string `json:"id"`
@@ -52,6 +54,8 @@ type Source struct {
 	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
 	CaptureMode        string `json:"capture_mode,omitempty"`
 	FullIntervalDays   int    `json:"full_interval_days,omitempty"`
+	SMBDialect         string `json:"smb_dialect,omitempty"`
+	LastSMBDialect     string `json:"last_smb_dialect,omitempty"`
 }
 type Snapshot struct {
 	RepositoryID   string      `json:"repository_id"`

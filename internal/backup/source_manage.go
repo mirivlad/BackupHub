@@ -34,6 +34,11 @@ func (s *Service) ListSources(ctx context.Context) ([]Source, error) {
 		out.AuthMethod = settings.AuthMethod
 		out.CaptureMode = settings.CaptureMode
 		out.FullIntervalDays = settings.FullIntervalDays
+		out.SMBDialect = settings.SMBDialect
+		out.LastSMBDialect = settings.LastSMBDialect
+		if out.Kind == "smb" && out.SMBDialect == "" {
+			out.SMBDialect = "auto"
+		}
 		if (out.Kind == "smb" || out.Kind == "sftp") && out.CaptureMode == "" {
 			out.CaptureMode = captureStaging
 		}

@@ -9,8 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mirivlad/BackupHub/internal/catalog"
 	"github.com/mirivlad/BackupHub/internal/remotemount"
 	"github.com/mirivlad/BackupHub/internal/scheduler"
+	"github.com/mirivlad/BackupHub/internal/vault"
 )
 
 func TestRemoteMountModeCompatibility(t *testing.T) {
@@ -54,6 +56,7 @@ func TestRealMountedBackupHubSources(t *testing.T) {
 	for _, spec := range []struct{ kind, host, share, path, fixture string }{
 		{"smb", "127.0.0.1:1446", "fixture", `target dir`, "/tmp/bh-mount-smb3/target dir"},
 		{"smb", "127.0.0.1:1447", "fixture", `target dir`, "/tmp/bh-mount-smb2/target dir"},
+		{"smb", "127.0.0.1:1448", "общ", "Документы", "/tmp/bh-mount-smb20/Документы"},
 		{"sftp", "127.0.0.1:2222", "", "/tmp/bh-mount-sftp/target dir", "/tmp/bh-mount-sftp/target dir"},
 	} {
 		t.Run(spec.kind+"-"+spec.host, func(t *testing.T) {
@@ -114,6 +117,12 @@ func TestRealMountedBackupHubSources(t *testing.T) {
 				t.Fatalf("source changed unexpectedly: %+v, %v", updated, e)
 			}
 			full := run(2)
+			if spec.host == "127.0.0.1:1448" {
+				_, learned, _, le := svc.source(ctx, src.ID)
+				if le != nil || learned.LastSMBDialect != "2.0" {
+					t.Fatalf("SMB2.0 not remembered: %+v %v", learned, le)
+				}
+			}
 			restore(full, "version one")
 			if full.Consistency != "best_effort" || !strings.HasPrefix(full.Root, remotemount.Root+"/") {
 				t.Fatalf("expected full mounted snapshot: %+v", full)
@@ -257,4 +266,76 @@ func TestRealRemoteMountLeaseAndKey(t *testing.T) {
 		t.Fatalf("pin mismatch not rejected: %+v %v", runs, e)
 	}
 	t.Log("encrypted key reused, read-only verified, duplicate lease rejected, cancellation cleaned mount, changed pin blocked")
+}
+
+func TestRememberSMBDialect(t *testing.T) {
+	ctx := context.Background()
+	c, e := catalog.Open(privateDir(t))
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	if e = vault.Initialize(c); e != nil {
+		t.Fatal(e)
+	}
+	v, e := vault.Open(c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	svc := &Service{catalog: c, vault: v, repo: &repository{path: filepath.Join(c.DataDir, "repository")}, stageDir: filepath.Join(c.DataDir, "staging"), wake: make(chan struct{}, 1)}
+	in := CreateSource{Name: "legacy", Kind: "smb", Host: "files.local", Share: "общ", Path: "Документы", Username: "user", Password: "fixture-only", CaptureMode: captureMountIncremental}
+	src, e := svc.Create(ctx, in)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, settings, ref, e := svc.source(ctx, src.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if settings.SMBDialect != "auto" {
+		t.Fatal(settings.SMBDialect)
+	}
+	// Simulate the rc1 settings JSON without the new mode field.
+	if _, e = svc.catalog.DB.ExecContext(ctx, "UPDATE sources SET settings_json=json_remove(settings_json,'$.SMBDialect') WHERE id=?", src.ID); e != nil {
+		t.Fatal(e)
+	}
+	_, settings, ref, e = svc.source(ctx, src.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = svc.rememberSMBDialect(ctx, src.ID, settings, ref, "2.0"); e != nil {
+		t.Fatal(e)
+	}
+	list, e := svc.ListSources(ctx)
+	if e != nil || len(list) != 1 || list[0].LastSMBDialect != "2.0" || list[0].SMBDialect != "auto" {
+		t.Fatalf("%+v %v", list, e)
+	}
+	in.Password = ""
+	updated, e := svc.UpdateSource(ctx, src.ID, in)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if updated.LastSMBDialect != "2.0" {
+		t.Fatal("lost cache after editing legacy source", updated)
+	}
+	_, before, ref, e := svc.source(ctx, src.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	in.SMBDialect = "3.1.1"
+	updated, e = svc.UpdateSource(ctx, src.ID, in)
+	if e != nil || updated.LastSMBDialect != "" || updated.SMBDialect != "3.1.1" {
+		t.Fatalf("%+v %v", updated, e)
+	}
+	if e = svc.rememberSMBDialect(ctx, src.ID, before, ref, "2.0"); e != nil {
+		t.Fatal(e)
+	}
+	_, after, _, e := svc.source(ctx, src.ID)
+	if e != nil || after.LastSMBDialect != "" || after.SMBDialect != "3.1.1" {
+		t.Fatalf("stale config overwrote current: %+v %v", after, e)
+	}
+	in.SMBDialect = "1.0"
+	if _, e = svc.UpdateSource(ctx, src.ID, in); e == nil {
+		t.Fatal("SMB1 accepted")
+	}
 }
