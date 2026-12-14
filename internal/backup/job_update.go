@@ -25,9 +25,11 @@ func (s *Service) UpdateJob(ctx context.Context, id string, in CreateBackupJob) 
 	if err != nil {
 		return empty, err
 	}
-	if _, err = s.repositoryFor(ctx, in.RepositoryID); err != nil {
-		return empty, errors.New("destination storage unavailable")
-	}
+	// An unchanged destination may temporarily be offline. Editing the
+	// schedule must not require opening the existing Restic repository.
+	// Still require availability for any destination change; check the
+	// original ID in the transaction below to avoid racing another edit.
+	_, destinationErr := s.repositoryFor(ctx, in.RepositoryID)
 	var sourceName string
 	if err = s.catalog.DB.QueryRowContext(ctx, "SELECT display_name FROM sources WHERE id=? AND kind<>?", in.SourceID, recoveredSourceKind).Scan(&sourceName); err != nil {
 		return empty, errors.New("source not found or available only for restore")
@@ -50,11 +52,15 @@ func (s *Service) UpdateJob(ctx context.Context, id string, in CreateBackupJob) 
 	var operationActive bool
 	var active, oldProfile sql.NullString
 	var oldNext int64
+	var oldRepository string
 	err = tx.QueryRowContext(ctx, `SELECT enabled,active_run_id,profile_id,next_run_unix,manual_pending,retry_count,retry_interval_minutes,
-		EXISTS(SELECT 1 FROM backup_operations WHERE schedule_id=e.id AND state IN ('running','waiting'))
-		FROM schedule_entries e WHERE id=?`, id).Scan(&enabled, &active, &oldProfile, &oldNext, &manualPending, &retries, &step, &operationActive)
+		EXISTS(SELECT 1 FROM backup_operations WHERE schedule_id=e.id AND state IN ('running','waiting')),COALESCE((SELECT repository_id FROM schedule_repositories WHERE schedule_id=e.id),'primary')
+		FROM schedule_entries e WHERE id=?`, id).Scan(&enabled, &active, &oldProfile, &oldNext, &manualPending, &retries, &step, &operationActive, &oldRepository)
 	if err != nil {
 		return empty, err
+	}
+	if destinationErr != nil && oldRepository != in.RepositoryID {
+		return empty, errors.New("destination storage unavailable")
 	}
 	if active.Valid {
 		return empty, errors.New("cannot edit a running backup job")

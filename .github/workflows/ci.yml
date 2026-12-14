@@ -58,6 +58,10 @@ jobs:
         run: npm run check
       - name: Build production UI
         run: npm run build
+      - name: Install Chromium for browser regression tests
+        run: npx playwright install --with-deps chromium
+      - name: Browser navigation and editor acceptance
+        run: npm run test:browser
 
   resilience:
     name: Backup fault recovery in isolated containers

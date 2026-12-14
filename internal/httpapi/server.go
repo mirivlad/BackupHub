@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -20,6 +21,19 @@ import (
 )
 
 const Version = "0.7.1"
+
+// BuildCommit is resolved from the actual executable, not from web assets.
+func BuildCommit() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" {
+				return setting.Value
+			}
+		}
+	}
+	return ""
+}
+
 const sessionCookie = "backuphub_session"
 const csrfCookie = "backuphub_csrf"
 
@@ -156,9 +170,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, struct {
 		Service          string `json:"service"`
 		Version          string `json:"version"`
+		BuildCommit      string `json:"build_commit,omitempty"`
 		BackupsAvailable bool   `json:"backups_available"`
 		Timestamp        string `json:"timestamp"`
-	}{"running", Version, s.backup != nil, time.Now().UTC().Format(time.RFC3339)})
+	}{"running", Version, BuildCommit(), s.backup != nil, time.Now().UTC().Format(time.RFC3339)})
 }
 func (s *Server) setupStatus(w http.ResponseWriter, r *http.Request) {
 	if !method(w, r, http.MethodGet) {
