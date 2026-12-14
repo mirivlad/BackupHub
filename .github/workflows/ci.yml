@@ -2,7 +2,7 @@ name: Go CI
 on:
   push:
     branches: [main]
-    tags: [v0.7.0.1]
+    tags: [v0.7.0.2]
   pull_request:
 permissions:
   contents: read
@@ -96,12 +96,12 @@ jobs:
           if file dist/backuphub | grep -q 'dynamically linked'; then echo 'DEB binary must not depend on the CI runner glibc'; exit 1; fi
       - name: Create and inspect .deb
         run: |
-          sh packaging/debian/build.sh 0.7.0.1
-          dpkg-deb -c dist/backuphub_0.7.0.1_amd64.deb | grep '/usr/share/backuphub/web/index.html'
-          dpkg-deb -c dist/backuphub_0.7.0.1_amd64.deb | grep '/lib/systemd/system/backuphub.service'
+          sh packaging/debian/build.sh 0.7.0.2
+          dpkg-deb -c dist/backuphub_0.7.0.2_amd64.deb | grep '/usr/share/backuphub/web/index.html'
+          dpkg-deb -c dist/backuphub_0.7.0.2_amd64.deb | grep '/lib/systemd/system/backuphub.service'
       - name: Install Debian package and test HTTPS service
         run: |
-          sudo apt-get install -y ./dist/backuphub_0.7.0.1_amd64.deb
+          sudo apt-get install -y ./dist/backuphub_0.7.0.2_amd64.deb
           # postinst starts the daemon and initializes Restic; do not interrupt it.
           ready=false
           for i in $(seq 1 30); do
@@ -360,7 +360,7 @@ jobs:
 
   publish:
     name: Publish GitHub release after acceptance checks
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.7.0.1'
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.7.0.2'
     needs: [deb]
     permissions:
       contents: write
@@ -374,15 +374,15 @@ jobs:
       - name: Verify SHA256 of built Debian artifact
         run: |
           cd release
-          sha256sum -c backuphub_0.7.0.1_amd64.deb.sha256
+          sha256sum -c backuphub_0.7.0.2_amd64.deb.sha256
       - name: Publish immutable release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.7.0.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "v0.7.0.1 already published; refusing to overwrite release artifacts"
+          if gh release view v0.7.0.2 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v0.7.0.2 already published; refusing to overwrite release artifacts"
             exit 0
           fi
-          gh release create v0.7.0.1 release/backuphub_0.7.0.1_amd64.deb release/backuphub_0.7.0.1_amd64.deb.sha256 \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "BackupHub v0.7.0.1" \
-            --notes-file docs/releases/v0.7.0.1.md
+          gh release create v0.7.0.2 release/backuphub_0.7.0.2_amd64.deb release/backuphub_0.7.0.2_amd64.deb.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "BackupHub v0.7.0.2" \
+            --notes-file docs/releases/v0.7.0.2.md
