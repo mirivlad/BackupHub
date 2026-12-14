@@ -120,13 +120,23 @@ func boolInt(v bool) int {
 }
 
 func (s *Scheduler) RecentRuns(ctx context.Context, limit int) ([]Run, error) {
+	return s.RecentSourceRuns(ctx, "", limit)
+}
+
+func (s *Scheduler) RecentSourceRuns(ctx context.Context, sourceID string, limit int) ([]Run, error) {
 	if limit < 1 || limit > 100 {
 		return nil, errors.New("limit must be 1 to 100")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.schedule_id,r.state,r.started_at,r.finished_at,r.failure_code,COALESCE(f.snapshot_id,''),COALESCE(r.operation_id,''),r.attempt,r.failure_stage,r.failure_detail,
+	query := `SELECT r.id,r.schedule_id,r.state,r.started_at,r.finished_at,r.failure_code,COALESCE(f.snapshot_id,''),COALESCE(r.operation_id,''),r.attempt,r.failure_stage,r.failure_detail,
  COALESCE(o.state,''),CASE WHEN o.last_run_id=r.id THEN o.failure_code ELSE '' END,r.next_retry_unix,COALESCE(o.trigger,''),o.requested_unix,o.planned_unix
  FROM schedule_runs r LEFT JOIN backup_operations o ON o.id=r.operation_id
- LEFT JOIN file_snapshots f ON f.run_id=r.id ORDER BY r.started_at DESC,r.id DESC LIMIT ?`, limit)
+ LEFT JOIN file_snapshots f ON f.run_id=r.id`
+	args := []any{}
+	if sourceID != "" {
+		query += " WHERE (f.source_id=? OR (f.snapshot_id IS NULL AND EXISTS (SELECT 1 FROM schedule_entries e JOIN datasets ds ON ds.id=e.dataset_id WHERE e.id=r.schedule_id AND e.kind='backup' AND ds.source_id=?)))"
+		args = append(args, sourceID, sourceID)
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY r.started_at DESC,r.id DESC LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

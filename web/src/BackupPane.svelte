@@ -1,5 +1,5 @@
 <script lang="ts">
- import {onMount,tick} from 'svelte';
+ import {onMount,tick,untrack} from 'svelte';
  import StoragePane from './StoragePane.svelte';
  import CronRuleEditor from './CronRuleEditor.svelte';
  import SnapshotBrowser from './SnapshotBrowser.svelte';
@@ -9,18 +9,44 @@
  type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;database:string;access_status?:string;access_hint?:string;auth_method?:string;host_key_fingerprint?:string;};
  type Storage={id:string;name:string;path:string;free_bytes:number;status:string;password_mode:string};
  type Profile={mode:'interval'|'daily'|'weekly'|'cron';interval_value:number;interval_unit:string;days_of_week:string;hour:number;minute:number;timezone:string;first_run:string;cron_expression?:string};
- type Job={id:string;name:string;source_id:string;source_name:string;repository_id:string;schedule:Profile;enabled:boolean;next_run:string;running:boolean;manual_queued:boolean;current_state?:string; retry_count:number; retry_interval_minutes:number; operation_id?:string; attempt?:number; next_retry?:string; wait_reason?:string; reconciling?:boolean};
- type Snapshot={id:string;source_id:string;source_name:string;kind:string;created_at:string;verification:string;fidelity:string;consistency:string;duration_ms?:number;restore_check:CheckStatus;can_test_restore:boolean};
+ type Job={id:string;name:string;source_id:string;source_name:string;repository_id:string;schedule:Profile;enabled:boolean;next_run:string;last_copy?:string;copy_due?:string;copy_status?:string;running:boolean;manual_queued:boolean;current_state?:string; retry_count:number; retry_interval_minutes:number; operation_id?:string; attempt?:number; next_retry?:string; wait_reason?:string; reconciling?:boolean};
+ type Snapshot={id:string;source_id:string;source_name:string;repository_id:string;kind:string;created_at:string;verification:string;fidelity:string;consistency:string;duration_ms?:number;restore_check:CheckStatus;can_test_restore:boolean};
  type Run={id:string;task_id:string;state:string;started_at:string;finished_at?:string;failure_code?:string;snapshot_id?:string; operation_id?:string; attempt:number; failure_stage?:string; failure_detail?:string; operation_state?:string; operation_failure?:string; next_retry?:string};
  let {section,role,jobToEdit='',onNavigate}:{section:Section;role:string;jobToEdit?:string;onNavigate:(section:Section)=>void}=$props();
  let sources=$state<Source[]>([]);
  let storages=$state<Storage[]>([]);
  let jobs=$state<Job[]>([]);
+ type Summary={source_id:string;count:number;latest:Snapshot};
+ type SnapshotPage={snapshots:Snapshot[];total:number};
+ let summaries=$state<Summary[]>([]);
+ let summaryReady=$state(false);
  let snapshots=$state<Snapshot[]>([]);
+ let snapshotTotal=$state(0);
+ let sourceID=$state('');
+ let sourceTab=$state<'copies'|'jobs'|'runs'|'properties'>('copies');
+ let selectedSource=$derived(sources.find(s=>s.id===sourceID));
+ let sourceRuns=$state<Run[]>([]);
+ let sourceRunsReady=$state(false);
+ let sourceRunRequest=0;
+ let historySource=$state('');
+ let repositoryFilter=$state('');
+ let verificationFilter=$state('');
+ let dateFrom=$state('');
+ let dateTo=$state('');
+ let sortOrder=$state('desc');
+ let groupSources=$state(false);
+ let page=$state(0);
+ const pageSize=50;
+ let snapshotRequest=0;
+ let snapshotLoading=$state(false);
+ let snapshotError=$state('');
+ let sourceJobs=$derived(jobs.filter(j=>j.source_id===sourceID));
+ let totalCopies=$derived(summaries.reduce((n,s)=>n+s.count,0));
  let runs=$state<Run[]>([]);
  let activeSnapshot=$state<Snapshot|null>(null);
  let snapshotPanel=$state<HTMLElement>();
  let busy=$state(false);
+ let runtimePolling=false;
  let loaded=$state(false);
  let error=$state('');
  let notice=$state('');
@@ -169,22 +195,25 @@
     api<{sources:Source[]}>('/sources'),
     api<{storages:Storage[]}>('/storages'),
     api<{jobs:Job[]}>('/jobs'),
-    api<{snapshots:Snapshot[]}>('/snapshots'),
+    api<{sources:Summary[]}>('/snapshot-summary'),
     api<{runs:Run[]}>('/runs')
    ]);
    if(responses[0].status==='fulfilled')sources=responses[0].value.sources;
    if(responses[1].status==='fulfilled')storages=responses[1].value.storages;
    if(responses[2].status==='fulfilled')jobs=responses[2].value.jobs;
-   if(responses[3].status==='fulfilled')snapshots=responses[3].value.snapshots;
+   if(responses[3].status==='fulfilled'){summaries=responses[3].value.sources;summaryReady=true;}else{summaryReady=false;}
    if(responses[4].status==='fulfilled')runs=responses[4].value.runs;
    const names=['Источники','Хранилища','Задания','История копий','Журнал выполнения'];
    const failures=responses.flatMap((r,i)=>r.status==='rejected'?[names[i]+': '+(r.reason instanceof Error?r.reason.message:'ошибка запроса')]:[]);
    if(failures.length>0)error=failures.join('; ');
    loaded=true;
+   if(section==='history'||(section==='sources'&&sourceID))await refreshSnapshots();
+   if(section==='sources'&&sourceID)await refreshSourceRuns();
   }catch(e){error=e instanceof Error?e.message:'Данные недоступны';}
   finally{busy=false;}
  }
  async function refreshRuntime(){
+  if(runtimePolling)return;runtimePolling=true;
   // Poll only the lightweight SQLite endpoints; never force restic list/
   // storage discovery while a backup is running.
   try{
@@ -194,12 +223,71 @@
    ]);
    const hasNewSnapshot=r.runs.some(next=>next.snapshot_id&&!runs.some(previous=>previous.id===next.id&&previous.snapshot_id===next.snapshot_id));
    jobs=j.jobs;runs=r.runs;
-   if(section==='history'||hasNewSnapshot)await refreshSnapshots();
-  }catch{ /* Keep the last known state; manual Refresh gives diagnostics. */ }
+   if(hasNewSnapshot||section==='sources'||section==='history'){
+    await refreshSummary();
+    if(section==='history'||(section==='sources'&&sourceID&&sourceTab==='copies'))await refreshSnapshots();
+   }
+   if(section==='sources'&&sourceID)await refreshSourceRuns();
+  }catch{ /* Keep the last known state; manual Refresh gives diagnostics. */ }finally{runtimePolling=false;}
  }
+ async function refreshSummary(){
+  const result=await api<{sources:Summary[]}>('/snapshot-summary');
+  summaries=result.sources;summaryReady=true;
+ }
+ function summaryFor(id:string){return summaries.find(s=>s.source_id===id);}
+ function storageName(id:string){return storages.find(s=>s.id===id)?.name??id;}
+ function sourceFreshness(id:string){
+  const active=jobs.filter(j=>j.source_id===id&&j.enabled);
+  if(!active.length)return 'none';
+  const states=active.map(j=>j.copy_status??'unknown');
+  for(const value of ['missing','overdue','unknown','pending'])if(states.includes(value))return value;
+  return states.every(v=>v==='current')?'current':'unknown';
+ }
+ function freshnessLabel(status:string){return ({none:'Нет активных заданий',missing:'Нет копии по заданию',overdue:'Просрочена',unknown:'Не определена',pending:'Ожидается копия',current:'По расписанию',paused:'Пауза'} as Record<string,string>)[status]??'Не определена';}
+ function freshnessTone(status:string){return status==='current'?'good-state':status==='missing'||status==='overdue'?'error-state':status==='pending'||status==='unknown'?'warn-state':'muted';}
+ function nextSourceRun(id:string){
+  return jobs.filter(j=>j.source_id===id&&j.enabled&&j.next_run).map(j=>j.next_run).sort()[0]??'';
+ }
+ async function refreshSourceRuns(){
+  const id=sourceID;if(!id)return;
+  const request=++sourceRunRequest;
+  try{
+   const result=await api<{runs:Run[]}>('/runs?source_id='+encodeURIComponent(id));
+   if(request===sourceRunRequest&&id===sourceID){sourceRuns=result.runs;sourceRunsReady=true;}
+  }catch(e){if(request===sourceRunRequest&&id===sourceID){sourceRunsReady=false;error=e instanceof Error?e.message:'Журнал недоступен';}}
+ }
+ function resetFilters(){
+  page=0;repositoryFilter='';verificationFilter='';dateFrom='';dateTo='';sortOrder='desc';groupSources=false;snapshotError='';activeSnapshot=null;
+ }
+ function openSource(id:string){
+  sourceID=id;sourceTab='copies';editing=false;sourceRuns=[];sourceRunsReady=false;resetFilters();
+  snapshots=[];snapshotTotal=0;
+  void refreshSnapshots();void refreshSourceRuns();
+ }
+ function closeSource(){
+  sourceID='';sourceRunRequest++;snapshotRequest++;snapshotLoading=false;sourceRuns=[];resetFilters();
+ }
+ function applyFilters(){page=0;activeSnapshot=null;snapshots=[];snapshotTotal=0;void refreshSnapshots();}
+ function movePage(n:number){page=n;activeSnapshot=null;void refreshSnapshots();}
  async function refreshSnapshots(){
-  snapshots=(await api<{snapshots:Snapshot[]}>('/snapshots')).snapshots;
-  if(activeSnapshot)activeSnapshot=snapshots.find(snapshot=>snapshot.id===activeSnapshot?.id)??activeSnapshot;
+  const request=++snapshotRequest;
+  const q=new URLSearchParams({limit:String(pageSize),offset:String(page*pageSize),order:sortOrder});
+  const id=section==='sources'?sourceID:historySource;
+  if(id)q.set('source_id',id);
+  if(section==='history'&&groupSources)q.set('group','source');
+  if(repositoryFilter)q.set('repository_id',repositoryFilter);
+  if(verificationFilter)q.set('verification',verificationFilter);
+  if(dateFrom)q.set('from',new Date(dateFrom+'T00:00:00').toISOString());
+  if(dateTo){const end=new Date(dateTo+'T00:00:00');end.setDate(end.getDate()+1);q.set('to',end.toISOString());}
+  snapshotLoading=true;
+  try{
+   const result=await api<SnapshotPage>('/snapshots?'+q);
+   if(request!==snapshotRequest)return;
+   snapshots=result.snapshots;snapshotTotal=result.total;snapshotError='';
+   if(page>0&&page*pageSize>=snapshotTotal){page=Math.max(0,Math.ceil(snapshotTotal/pageSize)-1);void refreshSnapshots();return;}
+   if(activeSnapshot)activeSnapshot=snapshots.find(snapshot=>snapshot.id===activeSnapshot?.id)??activeSnapshot;
+  }catch(e){if(request===snapshotRequest){snapshotError=e instanceof Error?e.message:'Копии недоступны';snapshots=[];snapshotTotal=0;}}
+  finally{if(request===snapshotRequest)snapshotLoading=false;}
  }
  async function showSnapshot(snapshot:Snapshot){
   activeSnapshot=snapshot;
@@ -209,8 +297,8 @@
  async function openRunSnapshot(id:string){
   error='';
   try{
-   await showSnapshot(await api<Snapshot>('/snapshots/'+encodeURIComponent(id)));
-   onNavigate('history');
+   const snapshot=await api<Snapshot>('/snapshots/'+encodeURIComponent(id));
+   onNavigate('history');await tick();await showSnapshot(snapshot);
   }catch(e){error=e instanceof Error?e.message:'Снимок недоступен';}
  }
  async function runAction(fn:()=>Promise<void>){busy=true;error='';notice='';
@@ -271,7 +359,11 @@
  $effect(()=>{
   editing=false;
   notice='';
-  if(section==='history')void refreshSnapshots().catch(e=>{error=e instanceof Error?e.message:'История недоступна';});
+  const current=section;
+  untrack(()=>{
+   closeSource();historySource='';resetFilters();snapshots=[];snapshotTotal=0;
+   if(current==='history')void refreshSnapshots();
+  });
  });
 </script>
 
@@ -292,7 +384,7 @@
   <div class="metrics">
    <div class="metric"><span>Активные задания</span><strong>{activeJobs.length}</strong><small>Всего заданий: {jobs.length}</small></div>
    <div class="metric"><span>Источники</span><strong>{sources.length}</strong><small>Зарегистрировано в системе</small></div>
-   <div class="metric"><span>Снимки</span><strong>{snapshots.length}</strong><small>Доступны в истории</small></div>
+   <div class="metric"><span>Снимки</span><strong>{summaryReady?totalCopies:"—"}</strong><small>В каталоге копий</small></div>
    <div class="metric"><span>Ошибки в журнале</span><strong class:danger-text={failedRuns.length>0}>{failedRuns.length}</strong><small>Среди последних {runs.length} запусков</small></div>
   </div>
   <div class="two-column">
@@ -367,11 +459,47 @@
     </form>
    </section>
   {/if}
+  {#if selectedSource}
+   <section class="detail-card">
+    <div class="section-head"><h2>{selectedSource.name}</h2><button class="outline" onclick={closeSource}>← Все источники</button></div>
+    <p class="secondary">{sourceType(selectedSource.kind)} · {sourcePath(selectedSource)}</p>
+    <div class="metrics source-metrics">
+     <div class="metric"><span>Копий в каталоге</span><strong>{summaryReady?(summaryFor(sourceID)?.count??0):'—'}</strong></div>
+     <div class="metric"><span>Последняя копия</span><strong>{fmt(summaryFor(sourceID)?.latest.created_at??'')}</strong><small><span class={'status '+freshnessTone(sourceFreshness(sourceID))}>{freshnessLabel(sourceFreshness(sourceID))}</span></small></div>
+     <div class="metric"><span>Следующее копирование</span><strong>{fmt(nextSourceRun(sourceID))}</strong><small>{sourceJobs.filter(j=>j.enabled).length} активных заданий</small></div>
+     <div class="metric"><span>Последний запуск</span><strong>{sourceRunsReady?(sourceRuns[0]?stateLabel(sourceRuns[0].state):'Нет запусков'):'—'}</strong><small>{fmt(sourceRuns[0]?.started_at??'')}</small></div>
+    </div>
+    <div class="heading-actions source-tabs">
+     <button class={sourceTab==='copies'?'primary':'outline'} onclick={()=>{sourceTab='copies';void refreshSnapshots();}}>Копии</button>
+     <button class={sourceTab==='jobs'?'primary':'outline'} onclick={()=>sourceTab='jobs'}>Задания</button>
+     <button class={sourceTab==='runs'?'primary':'outline'} onclick={()=>{sourceTab='runs';void refreshSourceRuns();}}>Журнал</button>
+     <button class={sourceTab==='properties'?'primary':'outline'} onclick={()=>sourceTab='properties'}>Свойства</button>
+    </div>
+   </section>
+   {#if sourceTab==='copies'}{@render snapshotList(false)}
+   {:else if sourceTab==='jobs'}
+    <section class="detail-card"><div class="section-head"><h2>Задания источника</h2></div>
+     {#if !sourceJobs.length}<p>Нет заданий.</p>{:else}
+     <div class="table-scroll"><table><thead><tr><th>Название</th><th>Хранилище</th><th>Расписание</th><th>Следующий запуск</th><th>Состояние</th><th>Актуальность копии</th></tr></thead><tbody>
+      {#each sourceJobs as j(j.id)}<tr><td>{j.name}</td><td>{storageName(j.repository_id)}</td><td>{scheduleText(j.schedule)}</td><td>{j.enabled?fmt(j.next_run):'—'}</td><td>{jobState(j)}</td><td><span class={'status '+freshnessTone(j.copy_status??'unknown')}>{freshnessLabel(j.copy_status??'unknown')}</span><small class="subline">Копия: {fmt(j.last_copy??'')}</small>{#if j.copy_due}<small class="subline">Ожидалась к: {fmt(j.copy_due)}</small>{/if}</td></tr>{/each}
+     </tbody></table></div>{/if}
+    </section>
+   {:else if sourceTab==='runs'}
+    <section class="detail-card"><div class="section-head"><h2>Последние запуски источника (до 100)</h2></div>
+     {#if !sourceRunsReady}<p>Журнал пока недоступен.</p>{:else if !sourceRuns.length}<p>Нет запусков.</p>{:else}
+      <div class="table-scroll"><table><thead><tr><th>Начало</th><th>Задание</th><th>Результат</th><th>Длительность</th><th>Подробности</th></tr></thead><tbody>
+       {#each sourceRuns as r(r.id)}<tr><td>{fmt(r.started_at)}</td><td>{jobs.find(j=>j.id===r.task_id)?.name??r.task_id}</td><td><span class={'status '+runTone(r.state)}>{stateLabel(r.state)}</span></td><td>{runDuration(r)}</td><td>{r.failure_code?failureText(r.failure_code):''}{#if r.snapshot_id}<button class="text-button" onclick={async()=>{try{const snap=await api<Snapshot>('/snapshots/'+encodeURIComponent(r.snapshot_id!));sourceTab='copies';await tick();await showSnapshot(snap);}catch(e){error=e instanceof Error?e.message:'Снимок недоступен';}}}>Открыть снимок</button>{/if}</td></tr>{/each}
+      </tbody></table></div>{/if}
+    </section>
+   {:else}
+    <section class="detail-card"><h2>Свойства источника</h2><p>{sourceType(selectedSource.kind)} · {sourcePath(selectedSource)}</p><p>Пользователь: {selectedSource.username||'—'}</p><p>Доступ: {selectedSource.access_status==='ok'?'Доступен':selectedSource.access_status==='denied'?'Нет прав':selectedSource.access_status==='missing'?'Не найден':selectedSource.access_status?'Ошибка доступа':'Не проверялся'}</p>{#if canConfigure}<button class="outline" onclick={async()=>{beginEditSource(selectedSource!);await tick();document.querySelector(".editor-card")?.scrollIntoView({block:"start"});}}>Изменить</button>{/if}</section>
+   {/if}
+  {:else}
   <section class="detail-card">
    <div class="section-head"><h2>Источники <span class="count">{sources.length}</span></h2></div>
    {#if sources.length===0}<div class="empty-state"><strong>Источников пока нет</strong><p>Добавьте каталог, файловый сервер или базу данных.</p></div>
-   {:else}<div class="table-scroll"><table><thead><tr><th>Название</th><th>Тип</th><th>Расположение</th><th>Доступ</th><th>Заданий</th><th></th></tr></thead><tbody>
-    {#each sources as s(s.id)}<tr><td><strong>{s.name}</strong></td><td><span class="type-label">{sourceType(s.kind)}</span></td>
+   {:else}<div class="table-scroll"><table><thead><tr><th>Название</th><th>Тип</th><th>Расположение</th><th>Доступ</th><th>Заданий</th><th>Копий</th><th>Последняя копия</th><th>Целостность при записи</th><th>Актуальность</th><th>Следующий запуск</th><th></th></tr></thead><tbody>
+    {#each sources as s(s.id)}<tr><td><button class="text-button" onclick={()=>openSource(s.id)}>{s.name}</button></td><td><span class="type-label">{sourceType(s.kind)}</span></td>
      <td class="wrap-cell">{sourcePath(s)}
       {#if s.kind==='sftp'}<small class="subline">{s.host_key_fingerprint?'Ключ сервера: '+s.host_key_fingerprint:'Ключ сервера запомнится при первом подключении'}</small>{/if}
      </td>
@@ -380,10 +508,15 @@
         {:else}<span class="status error-state" title={s.access_hint||'Проверьте доступ к источнику'}>{s.access_status==='denied'?'Нет прав':s.access_status==='missing'?'Не найден':'Ошибка доступа'}</span><small class="subline">{s.access_hint}</small>{/if}
       {:else}<span class="secondary">Не проверялся</span>{/if}</td>
      <td>{jobs.filter(j=>j.source_id===s.id).length}</td>
+     <td><button class="text-button" onclick={()=>openSource(s.id)}>{summaryReady?(summaryFor(s.id)?.count??0):'—'}</button></td>
+     <td>{fmt(summaryFor(s.id)?.latest.created_at??'')}</td>
+     <td>{#if !summaryReady}—{:else if !summaryFor(s.id)}<span class="status warn-state">Нет копий</span>{:else if summaryFor(s.id)?.latest.verification==='data_sha256_verified'}<span class="status good-state">Проверено</span>{:else}<span class="status warn-state">Требует проверки</span>{/if}</td>
+     <td><span class={'status '+freshnessTone(sourceFreshness(s.id))}>{freshnessLabel(sourceFreshness(s.id))}</span></td><td>{fmt(nextSourceRun(s.id))}</td>
      <td class="action-cell">{#if canConfigure}<button class="text-button" onclick={()=>beginEditSource(s)}>Изменить</button>{/if}</td>
     </tr>{/each}
    </tbody></table></div>{/if}
   </section>
+  {/if}
  {:else if section==='jobs'}
   {#if editing&&canConfigure}
    <section class="detail-card editor-card" bind:this={jobEditor}>
@@ -503,19 +636,7 @@
    </tbody></table></div>{/if}
   </section>
  {:else if section==='history'}
-  <section class="detail-card"><div class="section-head"><h2>Снимки <span class="count">{snapshots.length}</span></h2></div>
-   {#if snapshots.length===0}<div class="empty-state"><strong>Нет резервных копий</strong><p>После успешного выполнения задания здесь появится первый снимок.</p></div>
-   {:else}<div class="table-scroll"><table><thead><tr><th>Дата</th><th>Источник</th><th>Длительность</th><th>Целостность при записи</th><th>Пробное восстановление</th><th></th></tr></thead><tbody>{#each snapshots as s(s.id)}<tr><td>{fmt(s.created_at)}</td><td><strong>{s.source_name}</strong></td><td>{formatDuration(s.duration_ms)}</td><td><span class:good-state={s.verification==='data_sha256_verified'} class:warn-state={s.verification!=='data_sha256_verified'} class="status">{s.verification==='data_sha256_verified'?'Проверено':'Требует проверки'}</span></td><td>{#if s.can_test_restore}
-      <span class={'check-badge '+checkTone(s.restore_check.state)} title={s.restore_check.finished_at ? checkDate(s.restore_check.finished_at) : ''}>{restoreCheckLabel(s.restore_check.state)}</span>
-     {:else}<span class="secondary">Для файловых источников</span>{/if}</td><td><button class="outline" disabled={busy} onclick={()=>void showSnapshot(s)}>Открыть снимок</button></td></tr>{/each}</tbody></table></div>{/if}
-  </section>
-  {#if activeSnapshot}
-   <section class="detail-card" bind:this={snapshotPanel}>
-    {#key activeSnapshot.id}
-     <SnapshotBrowser snapshot={activeSnapshot} {canExport} onClose={()=>activeSnapshot=null}/>
-    {/key}
-   </section>
-  {/if}
+  {@render snapshotList(true)}
  {/if}
 </section>
 
@@ -572,4 +693,41 @@
  .danger-text{color:#a22230}
  @media(max-width:1100px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.two-column{grid-template-columns:1fr}}
  @media(max-width:700px){.workspace-header{align-items:flex-start;flex-direction:column}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.form-grid{grid-template-columns:1fr}.metric{padding:15px}}
+
+ .snapshot-filters{display:flex;flex-wrap:wrap;gap:.8rem;align-items:end;margin-bottom:1rem}
+ .snapshot-filters label{min-width:8rem;flex:1}
+ .source-tabs{flex-wrap:wrap;margin-top:1rem}
+ .source-metrics .metric strong{font-size:clamp(16px,2vw,24px);overflow-wrap:anywhere}
+ .source-metrics .metric small .status{color:#fff;font-size:11px;white-space:normal}
 </style>
+
+
+{#snippet snapshotList(global:boolean)}
+ <section class="detail-card">
+  <div class="section-head"><h2>Снимки <span class="count">{snapshotTotal}</span></h2></div>
+  <div class="snapshot-filters">
+   {#if global}<label>Источник<select value={historySource} onchange={(e)=>{historySource=e.currentTarget.value;applyFilters();}}><option value="">Все источники</option>{#each sources as s(s.id)}<option value={s.id}>{s.name}</option>{/each}</select></label>{/if}
+   <label>Хранилище<select value={repositoryFilter} onchange={(e)=>{repositoryFilter=e.currentTarget.value;applyFilters();}}><option value="">Все хранилища</option>{#each storages as st(st.id)}<option value={st.id}>{st.name}</option>{/each}</select></label>
+   <label>Целостность<select value={verificationFilter} onchange={(e)=>{verificationFilter=e.currentTarget.value;applyFilters();}}><option value="">Все</option><option value="verified">Проверено</option><option value="unverified">Требует проверки</option></select></label>
+   <label>С даты<input type="date" value={dateFrom} onchange={(e)=>{dateFrom=e.currentTarget.value;applyFilters();}}/></label>
+   <label>По дату<input type="date" value={dateTo} onchange={(e)=>{dateTo=e.currentTarget.value;applyFilters();}}/></label>
+   <label>Сортировка<select value={sortOrder} onchange={(e)=>{sortOrder=e.currentTarget.value;applyFilters();}}><option value="desc">Сначала новые</option><option value="asc">Сначала старые</option></select></label>
+   {#if global}<label>Группировка<select value={groupSources?"source":""} onchange={(e)=>{groupSources=e.currentTarget.value==="source";applyFilters();}}><option value="">Нет</option><option value="source">По источникам</option></select></label>{/if}
+   <button class="outline" onclick={()=>{historySource='';resetFilters();snapshots=[];snapshotTotal=0;void refreshSnapshots();}}>Сбросить</button>
+  </div>
+  {#if snapshotError}<div class="error" role="alert">{snapshotError}</div>
+  {:else if snapshotLoading&&snapshots.length===0}<p>Загрузка копий…</p>
+  {:else if !snapshots.length}<div class="empty-state"><strong>Нет резервных копий по выбранным условиям</strong></div>
+  {:else}
+   <div class="table-scroll"><table><thead><tr><th>Дата</th>{#if global}<th>Источник</th>{/if}<th>Хранилище</th><th>Длительность</th><th>Целостность при записи</th><th>Пробное восстановление</th><th></th></tr></thead><tbody>
+   {#each snapshots as s(s.id)}<tr><td>{fmt(s.created_at)}</td>{#if global}<td><strong>{s.source_name}</strong></td>{/if}<td>{storageName(s.repository_id)}<small class="subline">{storages.find(st=>st.id===s.repository_id)?.status==='available'?'Доступно при последней проверке':storages.find(st=>st.id===s.repository_id)?'Недоступно или не проверено':'Состояние неизвестно'}</small></td><td>{formatDuration(s.duration_ms)}</td><td><span class:good-state={s.verification==='data_sha256_verified'} class:warn-state={s.verification!=='data_sha256_verified'} class="status">{s.verification==='data_sha256_verified'?'Проверено':'Требует проверки'}</span></td><td>{#if s.can_test_restore}<span class={'check-badge '+checkTone(s.restore_check.state)} title={s.restore_check.finished_at?checkDate(s.restore_check.finished_at):''}>{restoreCheckLabel(s.restore_check.state)}</span>{:else}<span class="secondary">Для файловых источников</span>{/if}</td><td><button class="outline" disabled={busy||snapshotLoading} onclick={()=>void showSnapshot(s)}>Открыть снимок</button></td></tr>{/each}
+   </tbody></table></div>
+   <div class="heading-actions"><button class="outline" disabled={page===0||snapshotLoading} onclick={()=>movePage(page-1)}>Назад</button><span>{page*pageSize+1}–{Math.min((page+1)*pageSize,snapshotTotal)} из {snapshotTotal}</span><button class="outline" disabled={(page+1)*pageSize>=snapshotTotal||snapshotLoading} onclick={()=>movePage(page+1)}>Далее</button></div>
+  {/if}
+ </section>
+ {#if activeSnapshot}
+  <section class="detail-card" bind:this={snapshotPanel}>
+   {#key activeSnapshot.id}<SnapshotBrowser snapshot={activeSnapshot} {canExport} onClose={()=>activeSnapshot=null}/>{/key}
+  </section>
+ {/if}
+{/snippet}

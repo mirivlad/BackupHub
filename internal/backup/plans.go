@@ -37,6 +37,9 @@ type BackupJob struct {
 	Running              bool            `json:"running"`
 	ManualQueued         bool            `json:"manual_queued"`
 	CurrentState         string          `json:"current_state,omitempty"`
+	LastCopy             string          `json:"last_copy,omitempty"`
+	CopyDue              string          `json:"copy_due,omitempty"`
+	CopyStatus           string          `json:"copy_status"`
 	NextRun              string          `json:"next_run"`
 	RetryCount           int             `json:"retry_count"`
 	RetryIntervalMinutes int             `json:"retry_interval_minutes"`
@@ -254,7 +257,10 @@ func (s *Service) ListJobs(ctx context.Context) ([]BackupJob, error) {
  COALESCE(p.timezone,'UTC'),COALESCE(p.start_at_unix,0),
  COALESCE(p.interval_unit,'minutes'),COALESCE(p.interval_value,e.interval_seconds/60),COALESCE(p.cron_expression,''),
  COALESCE(e.active_run_id,''),e.manual_pending,COALESCE(active.state,''),
- e.retry_count,e.retry_interval_minutes,COALESCE(o.id,''),COALESCE(o.attempt,0),o.ready_unix,COALESCE(o.failure_code,''),o.recover_run_id IS NOT NULL
+ e.retry_count,e.retry_interval_minutes,COALESCE(o.id,''),COALESCE(o.attempt,0),o.ready_unix,COALESCE(o.failure_code,''),o.recover_run_id IS NOT NULL,
+ COALESCE((SELECT f.committed_at FROM file_snapshots f JOIN snapshots sp ON sp.id=f.snapshot_id
+ JOIN schedule_runs r ON r.id=f.run_id WHERE r.schedule_id=e.id AND sp.state='committed'
+ AND f.source_id=src.id AND sp.repository_id=COALESCE(sr.repository_id,'primary') ORDER BY f.committed_at DESC,f.snapshot_id DESC LIMIT 1),'')
  FROM schedule_entries e JOIN sources src ON src.id=e.dataset_id
  LEFT JOIN schedule_runs active ON active.id=e.active_run_id
  LEFT JOIN backup_operations o ON o.schedule_id=e.id AND o.state IN ('running','waiting')
@@ -276,7 +282,7 @@ func (s *Service) ListJobs(ctx context.Context) ([]BackupJob, error) {
 		var p ScheduleProfile
 		if err = rows.Scan(&j.ID, &j.Name, &j.SourceID, &j.SourceName, &j.RepositoryID, &enabled, &next,
 			&p.Mode, &minutes, &p.DaysOfWeek, &p.Hour, &p.Minute, &p.Timezone, &anchor, &p.IntervalUnit, &p.IntervalValue, &p.CronExpression, &activeID, &pending, &activeState,
-			&j.RetryCount, &j.RetryIntervalMinutes, &j.OperationID, &j.Attempt, &ready, &j.WaitReason, &j.Reconciling); err != nil {
+			&j.RetryCount, &j.RetryIntervalMinutes, &j.OperationID, &j.Attempt, &ready, &j.WaitReason, &j.Reconciling, &j.LastCopy); err != nil {
 			return nil, err
 		}
 		if anchor > 0 {
@@ -300,9 +306,47 @@ func (s *Service) ListJobs(ctx context.Context) ([]BackupJob, error) {
 		}
 		j.ManualQueued = pending != 0
 		j.NextRun = time.Unix(next, 0).UTC().Format(time.RFC3339)
+		j.CopyStatus, j.CopyDue = jobCopyStatus(j, time.Now().UTC())
 		out = append(out, j)
 	}
 	return out, rows.Err()
+}
+
+// Copy freshness follows the actual schedule of each active job, not a global age threshold.
+func jobCopyStatus(j BackupJob, now time.Time) (string, string) {
+	if !j.Enabled {
+		return "paused", ""
+	}
+	if j.LastCopy == "" {
+		return "missing", ""
+	}
+	last, err := time.Parse(time.RFC3339Nano, j.LastCopy)
+	if err != nil {
+		return "unknown", ""
+	}
+	p, anchor, _, err := validateSchedule(j.Schedule)
+	var due time.Time
+	if err != nil && j.Schedule.FirstRun == "" && j.Schedule.Mode == "interval" && j.Schedule.IntervalValue > 0 && j.Schedule.IntervalUnit == "minutes" {
+		due = last.Add(time.Duration(j.Schedule.IntervalValue) * time.Minute)
+	} else if err == nil {
+		due, err = nextSchedule(p, anchor, last.Add(time.Nanosecond))
+	} else {
+		return "unknown", ""
+	}
+	if !due.IsZero() {
+		err = nil
+	}
+	if err != nil {
+		return "unknown", ""
+	}
+	dueText := due.Format(time.RFC3339)
+	if now.Before(due) {
+		return "current", dueText
+	}
+	if j.Running || j.OperationID != "" || j.ManualQueued {
+		return "pending", dueText
+	}
+	return "overdue", dueText
 }
 func (s *Service) DeleteJob(ctx context.Context, id string) error {
 	if !safeID(id) {

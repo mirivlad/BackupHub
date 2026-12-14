@@ -26,7 +26,14 @@ func TestJobWithOwnedSchedule(t *testing.T) {
 	if err != nil || len(jobs) != 0 {
 		t.Fatalf("source implicitly created job: %v err=%v", jobs, err)
 	}
-	schedule := ScheduleProfile{Mode: "interval", IntervalValue: 7, IntervalUnit: "days", FirstRun: "2026-11-30T02:00", Timezone: "Europe/Berlin"}
+	zone, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Always test a future first run, independent of the CI date and DST.
+	day := time.Now().In(zone).AddDate(0, 0, 7)
+	firstRun := time.Date(day.Year(), day.Month(), day.Day(), 12, 0, 0, 0, zone)
+	schedule := ScheduleProfile{Mode: "interval", IntervalValue: 7, IntervalUnit: "days", FirstRun: firstRun.Format("2006-01-02T15:04"), Timezone: zone.String()}
 	job, err := svc.CreateJob(ctx, CreateBackupJob{Name: "Every 7 days", SourceID: src.ID, RepositoryID: "primary", Schedule: schedule})
 	if err != nil {
 		t.Fatal(err)
@@ -35,8 +42,8 @@ func TestJobWithOwnedSchedule(t *testing.T) {
 	if err != nil || len(jobs) != 1 || jobs[0].SourceID != src.ID || jobs[0].Schedule.IntervalValue != 7 || jobs[0].Schedule.FirstRun != schedule.FirstRun {
 		t.Fatalf("bad job: %+v err=%v", jobs, err)
 	}
-	next, _ := time.Parse(time.RFC3339, job.NextRun)
-	if next.In(time.FixedZone("CET", 3600)).Format("2006-01-02T15:04") != "2026-11-30T02:00" {
+	next, err := time.Parse(time.RFC3339, job.NextRun)
+	if err != nil || !next.Equal(firstRun) {
 		t.Fatalf("incorrect first run %s", job.NextRun)
 	}
 	var count int
