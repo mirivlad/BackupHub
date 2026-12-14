@@ -1,0 +1,159 @@
+import {test,expect} from '@playwright/test';
+const source={id:'fixture-source',name:'Тестовый источник',kind:'sftp',host:'fixture.invalid',share:'',path:'/data',username:'fixture',database:'',capture_mode:'mount_incremental',full_interval_days:7,access_status:'ok'};
+const job={id:'fixture-job',name:'Тестовое задание',source_id:source.id,source_name:source.name,repository_id:'primary',schedule:{mode:'daily',hour:2,minute:0,timezone:'UTC',first_run:'2099-01-01T02:00',days_of_week:'',interval_value:0,interval_unit:''},enabled:true,next_run:'2099-01-01T02:00:00Z',running:false,manual_queued:false,retry_count:3,retry_interval_minutes:30};
+const snapshot={id:'fixture-snapshot',source_id:source.id,source_name:source.name,repository_id:'primary',kind:'sftp',created_at:'2026-12-11T12:00:00Z',verification:'data_sha256_verified',fidelity:'basic_metadata',consistency:'metadata_incremental',can_test_restore:false,restore_check:{state:'not_run'}};
+const storage={id:'primary',name:'Тестовое хранилище',path:'/backup/test',status:'available',free_bytes:1000000000,password_mode:'password',metadata_check:{state:'not_run'},data_check:{state:'not_run'}};
+async function fixture(page,{role='administrator',offline=false,failCheck=false}={}){
+ let sources=[{...source}],jobs=[{...job}],created=0,restored=[];
+ const routes={
+ '/setup/status':{setup_required:false},'/auth/me':{id:'fixture',username:'fixture',role},
+ '/health':{service:'running',version:'0.7.1',build_commit:'fixture-build',backups_available:true,timestamp:'2026-12-14T12:00:00Z'},
+ '/system/identity':{instance_uuid:'fixture',schema_version:16,production_ready:false},'/audit':{events:[]},
+ '/backup/storages':{storages:[{...storage,status:offline?'unavailable':'available'}]},
+ '/backup/snapshot-summary':{sources:[{source_id:source.id,count:1,latest:snapshot}]},
+ '/backup/runs':{runs:[]},'/backup/snapshots':{snapshots:[snapshot],total:1},'/backup/snapshots/fixture-snapshot':snapshot,
+ '/backup/snapshots/fixture-snapshot/files':{files:[{path:'report.txt',name:'report.txt',type:'file',size:10,modified:'2026-12-11T12:00:00Z'}],directory:'.',has_more:false,offset:0,limit:120},
+ '/backup/workload':{timezone:'UTC',days:Array.from({length:7},(_,i)=>({date:'2099-01-0'+(i+1),weekday:i,hours:Array.from({length:24},(_,h)=>({planned:i===0&&h===0?1:0,overlap:false,unknown:false,past:false,observed_seconds:0,busy_seconds:0,items:i===0&&h===0?[{job_id:job.id,job_name:job.name,start:'2099-01-01T00:00:00Z'}]:[]}))})),planned_runs:1,overlap_hours:0,unmeasured_jobs:1,active_job:false,truncated:false,busy_seconds:0,observed_seconds:0,history_days:7},
+ '/backup/storages/mounts':{mounts:[{path:'/mnt/test',filesystem:'ext4',free_bytes:1000000000}]},
+ '/backup/storages/browse':{entries:[]},'/system/settings':{default_repository_password_mode:'password'}
+ };
+ await page.route('**/api/v1/**',async route=>{
+  const req=route.request(),p=new URL(req.url()).pathname.slice(7),m=req.method();
+  let body=routes[p];
+  if(p==='/backup/sources')body={sources};
+  if(p==='/backup/jobs')body={jobs};
+  if(p==='/backup/sources'&&m==='POST'){
+   created++;const data=req.postDataJSON();body={...source,...data,id:'new-source'};sources.push(body);
+  }
+  if(p==='/backup/jobs/fixture-job'&&m==='PUT'){body={...jobs[0],...req.postDataJSON()};jobs[0]=body;}
+  if(p==='/backup/snapshots/fixture-snapshot/restore'&&m==='POST'){restored=req.postDataJSON().paths;body={directory:'/test-only/restores/fixture'};}
+  if(p.endsWith('/check')&&m==='POST')body={access_status:failCheck?'auth_failed':'ok',access_hint:failCheck?'Неверный пароль':'Проверено',access_checked_at:'2026-12-14T12:00:00Z'};
+  await route.fulfill({status:body===undefined?404:200,json:body??{error:'fixture endpoint unavailable'}});
+ });
+ return {created:()=>created,restored:()=>restored};
+}
+test('jobs editor, URL, Back/Forward, breadcrumbs and filter state',async({page})=>{
+ await fixture(page);
+ await page.goto('/#/jobs');
+ await expect(page.getByText(job.name,{exact:true})).toBeVisible();
+ await page.getByPlaceholder('Имя задания или источника').fill('Тестовое');
+ await page.getByRole('button',{name:'Изменить',exact:true}).click();
+ await expect(page).toHaveURL(/#\/jobs\/fixture-job\/edit$/);
+ await expect(page.getByRole('heading',{name:'Редактирование задания',exact:true}).first()).toBeVisible();
+ await expect(page.getByRole('heading',{name:/Задания резервного копирования/})).toHaveCount(0);
+ await page.getByLabel('Название задания').fill('Изменённое');
+ page.once('dialog',d=>d.dismiss());
+ await page.goBack();
+ await expect(page).toHaveURL(/#\/jobs\/fixture-job\/edit$/);
+ await expect(page.getByLabel('Название задания')).toHaveValue('Изменённое');
+ page.once('dialog',d=>d.accept());
+ await page.getByRole('button',{name:'Отмена',exact:true}).click();
+ await expect(page).toHaveURL(/#\/jobs$/);
+ await expect(page.getByPlaceholder('Имя задания или источника')).toHaveValue('Тестовое');
+ await page.goForward();
+ await expect(page.getByLabel('Название задания')).toHaveValue(job.name);
+ await page.reload();
+ await expect(page.getByLabel('Название задания')).toHaveValue(job.name);
+ await page.getByRole('navigation',{name:'Хлебные крошки'}).getByRole('link',{name:'Задания'}).click();
+ await expect(page).toHaveURL(/#\/jobs$/);
+});
+test('existing job retains an offline repository and saves back to list',async({page})=>{
+ await fixture(page,{offline:true});
+ await page.goto('/#/jobs/fixture-job/edit');
+ await expect(page.getByRole('combobox',{name:'Хранилище',exact:true})).toHaveValue('primary');
+ await expect(page.getByRole('combobox',{name:'Хранилище',exact:true}).locator('option:checked')).toContainText('недоступно');
+ await page.getByLabel('Название задания').fill('Сохранённое задание');
+ await page.getByRole('button',{name:'Сохранить изменения',exact:true}).click();
+ await expect(page).toHaveURL(/#\/jobs$/);
+ await expect(page.getByText('Сохранённое задание',{exact:true})).toBeVisible();
+});
+test('source copies, dedicated snapshot, reload, back and saved filters',async({page})=>{
+ await fixture(page);
+ await page.goto('/#/jobs');
+ await page.getByRole('button',{name:'Резервные копии (1)'}).click();
+ await expect(page).toHaveURL(/#\/sources\/fixture-source\/copies$/);
+ await page.getByLabel('Сортировка').selectOption('asc');
+ await page.getByRole('button',{name:'Открыть снимок'}).click();
+ await expect(page).toHaveURL(/#\/sources\/fixture-source\/copies\/snapshot\/fixture-snapshot$/);
+ await expect(page.locator('.snapshot-browser')).toBeVisible();
+ await expect(page.locator('.snapshot-filters')).toHaveCount(0);
+ await page.goBack();
+ await expect(page.getByLabel('Сортировка')).toHaveValue('asc');
+ await page.goForward();
+ await expect(page.locator('.snapshot-browser')).toBeVisible();
+ await page.reload();
+ await expect(page.locator('.snapshot-browser')).toBeVisible();
+ await page.getByRole('navigation',{name:'Хлебные крошки'}).getByRole('link',{name:'Копии источника'}).click();
+ await expect(page.getByRole('button',{name:'Открыть снимок'})).toBeVisible();
+});
+test('source saved with failed check becomes an edit route, no duplicate',async({page})=>{
+ const state=await fixture(page,{failCheck:true});
+ await page.goto('/#/sources/new');
+ await page.getByLabel('Название источника').fill('Новый источник');
+ // Local source requires only name and path.
+ await page.getByRole('combobox',{name:'Тип источника'}).selectOption('local');
+ await page.getByRole('textbox',{name:'Путь к каталогу'}).fill('/tmp/fixture');
+ await page.getByRole('button',{name:'Добавить и проверить'}).click();
+ await expect(page).toHaveURL(/#\/sources\/new-source\/edit$/);
+ await expect(page.getByRole('alert')).toContainText('Неверный пароль');
+ await expect(page.getByLabel('Название источника')).toHaveValue('Новый источник');
+ expect(state.created()).toBe(1);
+});
+test('storage creation has its own page, mobile navigation and footer',async({page})=>{
+ await fixture(page);
+ await page.setViewportSize({width:390,height:844});
+ await page.goto('/#/storages');
+ await page.getByRole('button',{name:'＋ Хранилище'}).click();
+ await expect(page).toHaveURL(/#\/storages\/new$/);
+ await expect(page.getByRole('heading',{name:'Новое хранилище'})).toBeVisible();
+ await expect(page.locator('.storage-grid')).toHaveCount(0);
+ await page.getByRole('button',{name:'← Назад',exact:true}).click();
+ await expect(page).toHaveURL(/#\/storages$/);
+ await page.getByRole('link',{name:'Источники',exact:true}).click();
+ await expect(page.getByRole('button',{name:source.name,exact:true})).toBeVisible();
+ expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
+ await expect(page.locator('link[rel=icon]')).toHaveAttribute('href','/logo.svg');
+ await expect(page.locator('.app-footer')).toContainText('v0.7.1');
+ await expect(page.locator('.app-footer')).toContainText('fixture-buil');
+ await expect(page.locator('.app-footer').getByRole('link',{name:'GitHub'})).toHaveAttribute('href','https://github.com/mirivlad/BackupHub');
+});
+test('viewer cannot open direct admin routes',async({page})=>{
+ await fixture(page,{role:'viewer'});
+ await page.goto('/#/jobs/fixture-job/edit');
+ await expect(page.getByRole('heading',{name:'Нет доступа'})).toBeVisible();
+ await expect(page.locator('.editor-card')).toHaveCount(0);
+ await page.goto('/#/storages/new');
+ await expect(page.getByRole('heading',{name:'Нет доступа'})).toBeVisible();
+});
+
+test('editor opened from workload returns to the workload',async({page})=>{
+ await fixture(page);
+ await page.goto('/#/workload');
+ await page.getByRole('button',{name:'Редактировать задание «Тестовое задание»'}).click();
+ await expect(page).toHaveURL(/#\/jobs\/fixture-job\/edit$/);
+ await page.getByRole('button',{name:'Отмена',exact:true}).click();
+ await expect(page).toHaveURL(/#\/workload$/);
+ await expect(page.getByRole('button',{name:'Редактировать задание «Тестовое задание»'})).toBeVisible();
+});
+
+test('snapshot selection and explicit restore confirmation retain API contract',async({page})=>{
+ const state=await fixture(page,{role:'restore_operator'});
+ await page.goto('/#/snapshots/fixture-snapshot');
+ await page.getByRole('checkbox',{name:'Выбрать report.txt'}).check();
+ await expect(page.getByRole('button',{name:'Восстановить выбранное'})).toBeEnabled();
+ page.once('dialog',d=>d.dismiss());
+ await page.getByRole('button',{name:'Восстановить выбранное'}).click();
+ expect(state.restored()).toEqual([]);
+ page.once('dialog',d=>d.accept());
+ await page.getByRole('button',{name:'Восстановить выбранное'}).click();
+ await expect(page.getByRole('status').filter({hasText:'Восстановлено на сервере'})).toBeVisible();
+ expect(state.restored()).toEqual(['report.txt']);
+});
+test('secondary actions remain accessible in the top-layer menu',async({page})=>{
+ await fixture(page);
+ await page.goto('/#/jobs');
+ await page.getByRole('button',{name:'Другие действия · Тестовое задание'}).click();
+ await expect(page.getByRole('button',{name:'Пауза',exact:true})).toBeVisible();
+ await page.keyboard.press('Escape');
+ await expect(page.getByRole('button',{name:'Пауза',exact:true})).not.toBeVisible();
+});

@@ -1,5 +1,6 @@
 <script lang="ts">
  import {onMount,tick} from 'svelte';
+ import {workloadState} from './navigation';
  import {formatDuration} from './duration';
 
  type Item={job_id:string;job_name:string;start:string;end?:string};
@@ -17,12 +18,13 @@
  const clock=(h:number)=>String(h%24).padStart(2,'0')+':00';
  const fmt=(value:string)=>dateTime.format(new Date(value));
  const percent=(busy:number,observed:number)=>observed?Math.round(busy/observed*100):null;
- let mode=$state<'plan'|'actual'>('plan');
+ let mode=$state<'plan'|'actual'>(workloadState.mode);
  let data=$state<Overview|null>(null);
  let loading=$state(false);
  let error=$state('');
- let day=$state(0);
- let hour=$state(0);
+ let day=$state(workloadState.day);
+ let hour=$state(workloadState.hour);
+ $effect(()=>{Object.assign(workloadState,{mode,day,hour});});
  let grid=$state<HTMLDivElement>();
  const slot=$derived(data?.days[day]?.hours[hour]);
  const profileComplete=$derived(data&&!data.truncated&&!data.unmeasured_jobs&&!data.active_job);
@@ -35,11 +37,11 @@
    const response=await fetch('/api/v1/backup/workload?'+params,{credentials:'same-origin'});
    const body=await response.json();
    if(!response.ok)throw new Error(body.error??'Не удалось загрузить расписание');
-   const first=data===null;
+   const first=data===null&&!workloadState.initialized;
    data=body as Overview;
    if(first){
     const next=data.days[0].hours.findIndex(h=>!h.past);
-    hour=Math.max(0,next);
+    hour=Math.max(0,next);workloadState.initialized=true;
    }
   }catch(err){
    error=err instanceof Error?err.message:'Не удалось загрузить расписание';

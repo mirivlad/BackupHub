@@ -1,5 +1,6 @@
 <script lang="ts">
  import {onMount} from 'svelte';
+ let {registerGuard}:{registerGuard:(guard:()=>boolean,dirty:()=>boolean)=>()=>void}=$props();
  type Mode='password'|'no_password';
  let saved=$state<Mode>('password');
  let selected=$state<Mode>('password');
@@ -34,7 +35,7 @@
   }catch(e){error=e instanceof Error?e.message:'Ошибка сохранения';}
   finally{busy=false;}
  }
- onMount(()=>{void load();});
+ onMount(()=>{const dirty=()=>ready&&selected!==saved;const unregister=registerGuard(()=>!busy&&(!dirty()||window.confirm('Есть несохранённые изменения. Покинуть страницу без сохранения?')),dirty);void load();return unregister;});
 </script>
 <section class="settings-workspace">
  <div class="heading"><div><span class="eyebrow">НАСТРОЙКИ СИСТЕМЫ</span><h1>Настройки BackupHub</h1><p class="secondary">Параметры этого экземпляра сервера.</p></div></div>
@@ -56,7 +57,7 @@
      <p class="secondary">BackupHub создаёт отдельный секретный ключ для каждого репозитория. Для восстановления после гибели сервера нужно заранее сохранить его копию.</p>
     {/if}
     <p class="secondary">Изменение касается только <strong>новых хранилищ</strong>. Режим уже созданных архивов не меняется. При создании нового хранилища можно выбрать другой режим.</p>
-    <button type="submit" disabled={busy||saved===selected}>{busy?'Сохранение…':'Сохранить'}</button>
+    <button class="primary" type="submit" disabled={busy||saved===selected}>{busy?'Сохранение…':'Сохранить'}</button>
    </form>
   {:else}
    <button class="outline" onclick={()=>void load()} disabled={busy}>Повторить загрузку</button>

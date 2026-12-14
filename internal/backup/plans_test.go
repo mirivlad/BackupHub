@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -70,5 +71,39 @@ func TestScheduleValidation(t *testing.T) {
 		if _, _, _, err := validateSchedule(p); err == nil {
 			t.Errorf("accepted invalid schedule: %+v", p)
 		}
+	}
+}
+
+func TestEditJobKeepsUnavailableRepository(t *testing.T) {
+	requireIntegrationRestic(t)
+	svc := serviceFixture(t)
+	ctx := context.Background()
+	path := filepath.Join(privateDir(t), "repo")
+	alt, err := svc.RegisterStorage(ctx, "External", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := svc.Create(ctx, CreateSource{Name: "Local", Kind: "local", Path: privateDir(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := createTestBackupJob(t, svc, ctx, source, alt.ID)
+	other := createTestBackupJob(t, svc, ctx, source, PrimaryStorageID)
+	if err = os.Rename(path, path+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.repositoryFor(ctx, alt.ID); err == nil {
+		t.Fatal("fixture is still available")
+	}
+	request := CreateBackupJob{Name: "Updated while offline", SourceID: source.ID, RepositoryID: alt.ID, Schedule: job.Schedule}
+	updated, err := svc.UpdateJob(ctx, job.ID, request)
+	if err != nil || updated.ID != job.ID || updated.RepositoryID != alt.ID {
+		t.Fatalf("update retained repository: %+v %v", updated, err)
+	}
+	if _, err = svc.UpdateJob(ctx, other.ID, request); err == nil {
+		t.Fatal("new unavailable destination accepted")
+	}
+	if _, err = svc.CreateJob(ctx, request); err == nil {
+		t.Fatal("new job with unavailable destination accepted")
 	}
 }
