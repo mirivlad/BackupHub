@@ -39,7 +39,7 @@ func failureCode(err error) string {
 
 func retryable(code string) bool {
 	switch code {
-	case "source_unavailable", "storage_unavailable", "storage_full", "network_unavailable",
+	case "mount_failed", "mount_identity", "source_unavailable", "storage_unavailable", "storage_full", "network_unavailable",
 		"operation_timeout", "process_restart", "snapshot_catalog_failed", "restic_interrupted":
 		return true
 	default:
@@ -51,6 +51,16 @@ func retryable(code string) bool {
 // connector diagnostics can contain credentials or sensitive paths.
 func FailureDetail(code string) string {
 	switch code {
+	case "mount_protocol":
+		return "Сервер отклонил версию SMB или параметры протокола (errno 95). Проверьте версию SMB в настройках источника."
+	case "mount_configuration":
+		return "Не удалось подготовить монтирование. Проверьте наличие CIFS/SSHFS и настройки."
+	case "mount_path":
+		return "Сетевая папка или подкаталог не найдены."
+	case "mount_identity":
+		return "Монтирование недоступно или не прошло проверку идентичности. Проверьте журнал backuphub-remote."
+	case "mount_failed":
+		return "Монтирование не удалось. Проверьте сервер, параметры подключения и журнал backuphub-remote."
 	case "source_unavailable":
 		return "Источник временно недоступен."
 	case "storage_unavailable":

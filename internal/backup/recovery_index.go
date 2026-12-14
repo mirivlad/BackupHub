@@ -141,9 +141,13 @@ func validRecoveryTree(id string, rec portableRecord, native resticRecoverySnaps
 		return rec.Consistency == "application_consistent" && rec.Fidelity == "logical_dump"
 	case postgres1CKind:
 		return rec.Consistency == "application_consistent" && rec.Fidelity == "logical_dump_split_config"
-	case "smb", smb1Kind:
+	case "smb":
+		return (rec.Consistency == "best_effort" || rec.Consistency == metadataIncremental) && rec.Fidelity == "content_and_timestamps"
+	case smb1Kind:
 		return rec.Consistency == "best_effort" && rec.Fidelity == "content_and_timestamps"
-	case "local", "sftp":
+	case "sftp":
+		return (rec.Consistency == "best_effort" || rec.Consistency == metadataIncremental) && rec.Fidelity == "basic_metadata"
+	case "local":
 		return rec.Consistency == "best_effort" && rec.Fidelity == "basic_metadata"
 	default:
 		return false

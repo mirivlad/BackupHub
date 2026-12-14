@@ -1,6 +1,6 @@
-# BackupHub Debian package (v0.7.0.2)
+# BackupHub Debian package (v0.7.1)
 
-`sudo apt install ./backuphub_0.7.0.2_amd64.deb` creates the
+`sudo apt install ./backuphub_0.7.1_amd64.deb` creates the
 dedicated unprivileged system user `backuphub`, initializes state under
 `/var/lib/backuphub`, installs the Go daemon, Svelte UI, an HTTPS service and
 a **separate** root-owned socket-activated `backuphub-storage` helper. Neither
@@ -20,12 +20,19 @@ in the browser. Then browse `https://backup-host:8443/`. The initial
 certificate is self-signed; replace it with trusted TLS or a well-configured
 Nginx reverse proxy.
 
-## Upgrade from v0.6.1 or v0.7.0.x
+## Upgrade from v0.7.0.x or v0.7.1 previews
+
+Export an offline recovery kit, finish active jobs, and install the new package
+with apt. CIFS and SSHFS are mandatory package dependencies. Existing sources
+retain their selected capture mode (classic if unset), paths and credentials; see the
+[direct-mount guide](../../docs/remote-mount.md).
+
+## Upgrade from v0.6.1
 
 Export an [offline recovery kit](../../docs/recovery.md) and copy the kit to a
 separate system. Verify the new package checksum and install it with
-`sudo apt install ./backuphub_0.7.0.2_amd64.deb`. BackupHub migrates the existing
-catalog to schema v16 and uses the configured storage paths and keys. Existing
+`sudo apt install ./backuphub_0.7.1_amd64.deb`. BackupHub migrates the existing
+catalog to schema v16 if necessary and uses the configured storage paths and keys. Existing
 file-tree snapshots are eligible for restore checks.
 
 After the service restarts, sign in, confirm that the expected volumes are
@@ -85,8 +92,10 @@ state and importing snapshots written after the catalog checkpoint.
 
 ## Source limitations
 
-SMB and SFTP captures stage the **entire remote dataset** on the **selected backup volume** (under its private `staging/` folder) before Restic can deduplicate and encrypt it. The legacy `primary` storage stages under `/var/lib/backuphub/staging`.
-Ensure enough temporary space. Do not select BackupHub's own state/repository
+Classic SMB and SFTP captures stage the **entire remote dataset** on the **selected backup volume** (under its private `staging/` folder) before Restic can deduplicate and encrypt it. The legacy `primary` storage stages under `/var/lib/backuphub/staging`.
+Ensure enough temporary space for classic mode. Direct read-only mount modes
+for SMB2/3 and SFTP avoid staging; see the direct-mount guide for metadata
+limitations and the separate remote mount helper. Do not select BackupHub's own state/repository
 as a source. SSH/SFTP accepts password authentication and private keys in
 OpenSSH or PuTTY PPK v2/v3 format. A passphrase can be supplied in the web interface.
 The first SSH server public key is pinned automatically (TOFU) in SQLite and

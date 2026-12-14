@@ -5,7 +5,7 @@
  import SnapshotVerification from './SnapshotVerification.svelte';
  import type {CheckStatus} from './verification';
 
- type Snapshot={id:string;source_name:string;created_at:string;restore_check:CheckStatus;can_test_restore:boolean};
+ type Snapshot={id:string;source_name:string;created_at:string;consistency?:string;restore_check:CheckStatus;can_test_restore:boolean};
  type FileEntry={path:string;name:string;type:'file'|'dir'|'other';size:number;modified:string};
  type BrowsePage={files:FileEntry[];directory:string;search?:string;offset:number;limit:number;has_more:boolean};
  let {snapshot,canExport,onClose}:{snapshot:Snapshot;canExport:boolean;onClose:()=>void}=$props();
@@ -146,6 +146,7 @@
    <div class="browser-kicker">СОДЕРЖИМОЕ СНИМКА</div>
    <h2>{snapshot.source_name}</h2>
    <p class="browser-subtitle">{formatDate(snapshot.created_at)} · Можно открывать папки и скачивать файлы без восстановления всего снимка</p>
+   {#if snapshot.consistency==='metadata_incremental'}<p class="browser-subtitle">Инкрементальный по метаданным: проверка целостности не гарантирует обнаружение всех изменений источника.</p>{/if}
   </div>
   <button class="close-browser" type="button" onclick={onClose} title="Закрыть просмотр">Закрыть <span aria-hidden="true">×</span></button>
  </div>
