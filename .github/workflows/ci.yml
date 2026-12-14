@@ -2,7 +2,7 @@ name: Go CI
 on:
   push:
     branches: [main]
-    tags: [v0.7.0.2]
+    tags: [v0.7.1]
   pull_request:
 permissions:
   contents: read
@@ -71,9 +71,26 @@ jobs:
       - name: Restic, TCP faults and exhausted volume
         run: tests/resilience/run-connectors.sh
 
+  mount-resilience:
+    name: Direct SMB/SFTP mount and restore acceptance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Enable kernel connectors
+        run: |
+          sudo modprobe cifs
+          sudo modprobe fuse
+          test -c /dev/fuse
+      - name: Isolated mount, incremental read, access checks and restore
+        run: sh tests/resilience/run-mount-connectors.sh
+
   deb:
     name: Debian package and install smoke test
-    needs: [go, restic, web, resilience]
+    needs: [go, restic, web, resilience, mount-resilience]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -96,12 +113,12 @@ jobs:
           if file dist/backuphub | grep -q 'dynamically linked'; then echo 'DEB binary must not depend on the CI runner glibc'; exit 1; fi
       - name: Create and inspect .deb
         run: |
-          sh packaging/debian/build.sh 0.7.0.2
-          dpkg-deb -c dist/backuphub_0.7.0.2_amd64.deb | grep '/usr/share/backuphub/web/index.html'
-          dpkg-deb -c dist/backuphub_0.7.0.2_amd64.deb | grep '/lib/systemd/system/backuphub.service'
+          sh packaging/debian/build.sh 0.7.1
+          dpkg-deb -c dist/backuphub_0.7.1_amd64.deb | grep '/usr/share/backuphub/web/index.html'
+          dpkg-deb -c dist/backuphub_0.7.1_amd64.deb | grep '/lib/systemd/system/backuphub.service'
       - name: Install Debian package and test HTTPS service
         run: |
-          sudo apt-get install -y ./dist/backuphub_0.7.0.2_amd64.deb
+          sudo apt-get install -y ./dist/backuphub_0.7.1_amd64.deb
           # postinst starts the daemon and initializes Restic; do not interrupt it.
           ready=false
           for i in $(seq 1 30); do
@@ -350,6 +367,12 @@ jobs:
           else
             echo "Optional second-volume CI smoke skipped: bind mounts unavailable"
           fi
+      - name: Verify direct mounts through packaged systemd services
+        run: |
+          sudo apt-get install -y samba openssh-server
+          sudo modprobe cifs
+          sudo modprobe fuse
+          bash tests/resilience/package-mount-smoke.sh
       - uses: actions/upload-artifact@v4
         with:
           name: backuphub-debian-amd64
@@ -360,7 +383,7 @@ jobs:
 
   publish:
     name: Publish GitHub release after acceptance checks
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.7.0.2'
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.7.1'
     needs: [deb]
     permissions:
       contents: write
@@ -374,15 +397,15 @@ jobs:
       - name: Verify SHA256 of built Debian artifact
         run: |
           cd release
-          sha256sum -c backuphub_0.7.0.2_amd64.deb.sha256
+          sha256sum -c backuphub_0.7.1_amd64.deb.sha256
       - name: Publish immutable release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.7.0.2 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "v0.7.0.2 already published; refusing to overwrite release artifacts"
+          if gh release view v0.7.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v0.7.1 already published; refusing to overwrite release artifacts"
             exit 0
           fi
-          gh release create v0.7.0.2 release/backuphub_0.7.0.2_amd64.deb release/backuphub_0.7.0.2_amd64.deb.sha256 \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "BackupHub v0.7.0.2" \
-            --notes-file docs/releases/v0.7.0.2.md
+          gh release create v0.7.1 release/backuphub_0.7.1_amd64.deb release/backuphub_0.7.1_amd64.deb.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "BackupHub v0.7.1" \
+            --notes-file docs/releases/v0.7.1.md

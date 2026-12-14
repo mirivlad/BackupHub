@@ -2,10 +2,13 @@ package backup
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -19,12 +22,61 @@ func waitForResticLock(t *testing.T, repo *repository) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(entries) != 0 {
-			return
+		for _, entry := range entries {
+			if !entry.IsDir() && validResticID(entry.Name()) {
+				return
+			}
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("Restic did not acquire a test lock")
+}
+
+// A published lock file is not proof that Restic has completed the lock
+// acquisition handshake. Wait until check starts loading indexes.
+type checkLockReady struct {
+	once   sync.Once
+	output boundedOutput
+	ready  chan struct{}
+}
+
+func (w *checkLockReady) Write(p []byte) (int, error) {
+	n, err := w.output.Write(p)
+	if strings.Contains(w.output.String(), "load indexes") {
+		w.once.Do(func() { close(w.ready) })
+	}
+	return n, err
+}
+func observeCheckLock(t *testing.T, cmd *exec.Cmd) *checkLockReady {
+	t.Helper()
+	w := &checkLockReady{output: boundedOutput{max: 8192}, ready: make(chan struct{})}
+	cmd.Stdout = w
+	return w
+}
+func waitCheckReady(t *testing.T, w *checkLockReady) {
+	t.Helper()
+	select {
+	case <-w.ready:
+	case <-time.After(15 * time.Second):
+		t.Fatal("Restic did not finish acquiring exclusive lock")
+	}
+}
+
+// A tiny empty repository may finish check before the test can stop its
+// process. Seed a disposable native snapshot and throttle actual pack reads.
+func seedLockFixture(t *testing.T, ctx context.Context, repo *repository) {
+	t.Helper()
+	dir := privateDir(t)
+	data := make([]byte, 4<<20)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "seed"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.run(ctx, nil, "backup", "--tag", "lock-fixture", dir); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestScheduledBackupPreservesActiveAndStaleResticLocks(t *testing.T) {
@@ -41,7 +93,9 @@ func TestScheduledBackupPreservesActiveAndStaleResticLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := createTestBackupJob(t, service, ctx, source, PrimaryStorageID)
-	holder := service.repo.command(ctx, nil, "check", "--read-data")
+	seedLockFixture(t, ctx, service.repo)
+	holder := service.repo.command(ctx, nil, "check", "--read-data", "--limit-download", "256")
+	ready := observeCheckLock(t, holder)
 	if err = holder.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +105,7 @@ func TestScheduledBackupPreservesActiveAndStaleResticLocks(t *testing.T) {
 			_ = holder.Wait()
 		}
 	}()
+	waitCheckReady(t, ready)
 	waitForResticLock(t, service.repo)
 	if err = holder.Process.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
@@ -114,7 +169,9 @@ func TestResticCancellationReleasesLock(t *testing.T) {
 	service := serviceFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	check := service.repo.command(ctx, nil, "check", "--read-data")
+	seedLockFixture(t, ctx, service.repo)
+	check := service.repo.command(ctx, nil, "check", "--read-data", "--limit-download", "256")
+	ready := observeCheckLock(t, check)
 	if err := check.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +181,7 @@ func TestResticCancellationReleasesLock(t *testing.T) {
 			_ = check.Wait()
 		}
 	}()
+	waitCheckReady(t, ready)
 	waitForResticLock(t, service.repo)
 	cancel()
 	if err := check.Wait(); err == nil {

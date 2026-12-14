@@ -53,7 +53,7 @@ func (s *Service) CheckSource(ctx context.Context, id string) (SourceAccessCheck
 		secret = string(data)
 		clear(data)
 	}
-	result.Status, result.Hint = s.probeSource(check, src, settings, secret)
+	result.Status, result.Hint = s.probeSource(check, src, settings, secret, ref)
 	secret = ""
 	result.CheckedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	// A canceled client does not get to overwrite a previously known result.
@@ -65,43 +65,70 @@ func (s *Service) CheckSource(ctx context.Context, id string) (SourceAccessCheck
 	return result, err
 }
 
-func (s *Service) probeSource(ctx context.Context, src Source, c Settings, secret string) (string, string) {
+func (s *Service) probeSource(ctx context.Context, src Source, c Settings, secret, ref string) (string, string) {
 	var err error
-	switch src.Kind {
-	case "local":
-		state, hint := assessLocalAccess(filepath.Clean(c.Path))
-		if state != "ok" {
-			return state, hint
+	if mountedMode(c.CaptureMode) {
+		// The mount helper deliberately requires a password or an SSH private key.
+		if secret == "" {
+			return "error", "Для прямого режима нужен пароль или SSH-ключ. Для входа без пароля используйте классический режим."
 		}
-		if c.LocalMount != "" {
-			err = checkLocalMount(ctx, c)
+		lease, e := s.mountRemote(ctx, src, c, secret, ref)
+		if e != nil {
+			err = e
+		} else {
+			defer lease.Close()
+			if err = lease.Check(); err == nil {
+				f, openErr := os.Open(lease.Path())
+				err = openErr
+				if err == nil {
+					_, err = f.Readdirnames(1)
+					_ = f.Close()
+					if errors.Is(err, io.EOF) {
+						err = nil
+					}
+				}
+				if err == nil {
+					err = lease.Check()
+				}
+			}
 		}
-	case "smb", smb1Kind:
-		err = withSMBDirectory(ctx, c, secret, func() error { return probeSMB1(ctx, c, secret) }, func(fsys fs.FS, base string) error {
-			f, e := fsys.Open(base)
-			if e != nil {
+	} else {
+		switch src.Kind {
+		case "local":
+			state, hint := assessLocalAccess(filepath.Clean(c.Path))
+			if state != "ok" {
+				return state, hint
+			}
+			if c.LocalMount != "" {
+				err = checkLocalMount(ctx, c)
+			}
+		case "smb", smb1Kind:
+			err = withSMBDirectory(ctx, c, secret, func() error { return probeSMB1(ctx, c, secret) }, func(fsys fs.FS, base string) error {
+				f, e := fsys.Open(base)
+				if e != nil {
+					return e
+				}
+				defer f.Close()
+				dir, ok := f.(fs.ReadDirFile)
+				if !ok {
+					return errors.New("directory enumeration unsupported")
+				}
+				_, e = dir.ReadDir(1)
+				if errors.Is(e, io.EOF) {
+					return nil
+				}
 				return e
-			}
-			defer f.Close()
-			dir, ok := f.(fs.ReadDirFile)
-			if !ok {
-				return errors.New("directory enumeration unsupported")
-			}
-			_, e = dir.ReadDir(1)
-			if errors.Is(e, io.EOF) {
-				return nil
-			}
-			return e
-		})
-	case "sftp":
-		err = s.withSFTPDirectory(ctx, src.ID, c, secret, func(client *sftp.Client, base string) error {
-			_, e := client.ReadDirContext(ctx, base)
-			return e
-		})
-	case "postgres", postgres1CKind:
-		err = probePostgres(ctx, c, secret, src.Kind == postgres1CKind)
-	default:
-		return "unsupported", "Для этого типа источника проверка подключения недоступна."
+			})
+		case "sftp":
+			err = s.withSFTPDirectory(ctx, src.ID, c, secret, func(client *sftp.Client, base string) error {
+				_, e := client.ReadDirContext(ctx, base)
+				return e
+			})
+		case "postgres", postgres1CKind:
+			err = probePostgres(ctx, c, secret, src.Kind == postgres1CKind)
+		default:
+			return "unsupported", "Для этого типа источника проверка подключения недоступна."
+		}
 	}
 	if err == nil {
 		return "ok", "Подключение и базовый доступ проверены. Полнота резервного копирования не проверялась."
@@ -124,7 +151,19 @@ func (s *Service) probeSource(ctx context.Context, src Source, c Settings, secre
 	if strings.Contains(strings.ToLower(err.Error()), "nt_status_wrong_password") {
 		return "auth_failed", "Ошибка входа. Проверьте имя пользователя, пароль или SSH-ключ."
 	}
-	switch sourceFailure(ctx, err).Code {
+	code := sourceFailure(ctx, err).Code
+
+	switch code {
+	case "mount_protocol":
+		return "error", "Сервер отклонил выбранную версию SMB или параметры протокола."
+	case "mount_configuration":
+		return "error", "Не удалось подготовить монтирование. Проверьте настройки, CIFS/SSHFS и службу backuphub-remote."
+	case "mount_path":
+		return "missing", "Сетевая папка или каталог не найдены."
+	case "mount_identity":
+		return "error", "Не удалось подтвердить безопасное монтирование. Проверьте службу backuphub-remote."
+	case "mount_busy":
+		return "error", "Источник занят другой операцией монтирования. Повторите проверку позже."
 	case "source_authentication_failed":
 		return "auth_failed", "Ошибка входа. Проверьте имя пользователя, пароль или SSH-ключ."
 	case "source_permission_denied":

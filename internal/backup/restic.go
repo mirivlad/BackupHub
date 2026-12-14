@@ -393,10 +393,23 @@ func randomID() (string, error) {
 
 // treeBackup rejects every nonzero restic exit status, including partial exit 3.
 func (r *repository) treeBackup(ctx context.Context, root, sourceID string) (string, error) {
+	return r.treeBackupWithRead(ctx, root, sourceID, mountedRead{})
+}
+
+func (r *repository) treeBackupWithRead(ctx context.Context, root, sourceID string, read mountedRead) (string, error) {
 	if !safeID(sourceID) {
 		return "", errors.New("invalid source id")
 	}
-	cmd := r.command(ctx, nil, "backup", "--json", "--tag", "bh-pending", "--tag", "bh-source-"+sourceID, "--host", "backuphub", root)
+	args := []string{"backup", "--json", "--tag", "bh-pending", "--tag", "bh-source-" + sourceID, "--host", "backuphub"}
+	if read.force {
+		args = append(args, "--force")
+	} else if read.parent != "" {
+		args = append(args, "--parent", read.parent)
+	}
+	if read.ignoreInode {
+		args = append(args, "--ignore-inode")
+	}
+	cmd := r.command(ctx, nil, append(args, root)...)
 	cmd.Env = append(cmd.Env, "RESTIC_PROGRESS_FPS=4")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
