@@ -36,6 +36,9 @@ func parseSSHKey(pem, passphrase string) (ssh.Signer, error) {
 	return signer, nil
 }
 func sshStoredSecret(in CreateSource) (string, error) {
+	if in.Kind == "local" {
+		return "", nil
+	}
 	if in.Kind != "sftp" || in.AuthMethod != "key" {
 		return in.Password, nil
 	}
@@ -47,9 +50,6 @@ func sshStoredSecret(in CreateSource) (string, error) {
 }
 func sshAuthentication(settings Settings, secret string) ([]ssh.AuthMethod, error) {
 	if settings.AuthMethod == "" || settings.AuthMethod == "password" {
-		if secret == "" {
-			return nil, errors.New("SSH password is missing")
-		}
 		return []ssh.AuthMethod{ssh.Password(secret)}, nil
 	}
 	if settings.AuthMethod != "key" {

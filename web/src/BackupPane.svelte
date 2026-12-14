@@ -6,7 +6,7 @@
  import {formatDuration} from './duration';
  import {checkDate,restoreCheckLabel,checkTone,type CheckStatus} from './verification';
  type Section='overview'|'jobs'|'sources'|'storages'|'history'|'runs';
- type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;database:string;access_status?:string;access_hint?:string;auth_method?:string;host_key_fingerprint?:string;};
+ type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;database:string;access_status?:string;access_hint?:string;access_checked_at?:string;auth_method?:string;host_key_fingerprint?:string;};
  type Storage={id:string;name:string;path:string;free_bytes:number;status:string;password_mode:string};
  type Profile={mode:'interval'|'daily'|'weekly'|'cron';interval_value:number;interval_unit:string;days_of_week:string;hour:number;minute:number;timezone:string;first_run:string;cron_expression?:string};
  type Job={id:string;name:string;source_id:string;source_name:string;repository_id:string;schedule:Profile;enabled:boolean;next_run:string;last_copy?:string;copy_due?:string;copy_status?:string;running:boolean;manual_queued:boolean;current_state?:string; retry_count:number; retry_interval_minutes:number; operation_id?:string; attempt?:number; next_retry?:string; wait_reason?:string; reconciling?:boolean};
@@ -58,7 +58,8 @@
  let previewTimes=$state<string[]>([]);
  let previewError=$state('');
 
- let sourceForm=$state({name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:''});
+ let checkingSource=$state(false);
+ let sourceForm=$state({name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',clear_password:false});
  let jobForm=$state({name:'',source_id:'',repository_id:'',retry_count:3,retry_interval_minutes:30});
  let scheduleForm=$state({mode:'daily' as 'daily'|'weekly'|'interval'|'cron',time:'02:00',startDate:'',timezone:'UTC',interval:7,unit:'days',weekdays:[1,2,3,4,5] as number[]});
  const weekdays=[{id:1,label:'Пн'},{id:2,label:'Вт'},{id:3,label:'Ср'},{id:4,label:'Чт'},{id:5,label:'Пт'},{id:6,label:'Сб'},{id:0,label:'Вс'}];
@@ -153,7 +154,7 @@
   editing=true;previewTimes=[];previewError='';
   if(kind==='sources'){
    editingSourceID=null;
-   sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:''};
+   sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',clear_password:false};
   }else{
    editingJobID=null;jobForm={name:'',source_id:'',repository_id:'',retry_count:3,retry_interval_minutes:30};
    scheduleForm.mode='daily';scheduleForm.time='02:00';scheduleForm.interval=7;scheduleForm.unit='days';
@@ -162,7 +163,7 @@
  }
  function beginEditSource(s:Source){
   editing=true;editingSourceID=s.id;
-  sourceForm={name:s.name,kind:s.kind==='smb1'?'smb':s.kind,host:s.host,share:s.share,path:s.path,username:s.username,password:'',database:s.database,auth_method:s.auth_method||'password',private_key:'',key_passphrase:''};
+  sourceForm={name:s.name,kind:s.kind==='smb1'?'smb':s.kind,host:s.host,share:s.share,path:s.path,username:s.username,password:'',database:s.database,auth_method:s.auth_method||'password',private_key:'',key_passphrase:'',clear_password:false};
  }
  function beginEditJob(j:Job){
   editing=true;editingJobID=j.id;previewTimes=[];previewError='';
@@ -259,6 +260,15 @@
  function resetFilters(){
   page=0;repositoryFilter='';verificationFilter='';dateFrom='';dateTo='';sortOrder='desc';groupSources=false;snapshotError='';activeSnapshot=null;
  }
+ async function goToSource(id:string){
+  if(section!=='sources'){onNavigate('sources');await tick();}
+  openSource(id);
+ }
+ function accessLabel(status?:string){
+  return ({ok:'Доступен',denied:'Нет прав',missing:'Не найден',auth_failed:'Ошибка входа',timeout:'Тайм-аут',network:'Нет связи',host_key:'Ключ SSH изменился',unsupported:'Не поддерживается',invalid:'Неверный путь',error:'Ошибка доступа'} as Record<string,string>)[status??'']??'Не проверялся';
+ }
+ function accessTone(status?:string){return status==='ok'?'good-state':status?'error-state':'muted';}
+ function copyButtonLabel(id:string){return 'Резервные копии ('+(summaryReady?(summaryFor(id)?.count??0):'—')+')';}
  function openSource(id:string){
   sourceID=id;sourceTab='copies';editing=false;sourceRuns=[];sourceRunsReady=false;resetFilters();
   snapshots=[];snapshotTotal=0;
@@ -305,14 +315,55 @@
   try{await fn();editing=false;await refresh();}catch(e){error=e instanceof Error?e.message:'Операция не выполнена';}
   finally{busy=false;}
  }
+ type AccessCheck={access_status:string;access_hint:string;access_checked_at:string};
+ async function requestSourceCheck(id:string){
+  return api<AccessCheck>('/sources/'+encodeURIComponent(id)+'/check',actionBody());
+ }
+ async function verifySavedSource(s:Source){
+  busy=true;checkingSource=true;error='';notice='';
+  try{
+   const result=await requestSourceCheck(s.id);
+   await refresh();
+   if(result.access_status==='ok')notice='Источник «'+s.name+'»: подключение проверено.';
+   else error='Источник «'+s.name+'»: '+result.access_hint;
+  }catch(e){error=e instanceof Error?e.message:'Проверка недоступна';}
+  finally{busy=false;checkingSource=false;}
+ }
  async function saveSource(){
-  await runAction(async()=>{
-   const opts=jsonBody(sourceForm);
-   const result=await api<Source>(editingSourceID?'/sources/'+encodeURIComponent(editingSourceID):'/sources',
-    editingSourceID?{...opts,method:'PUT'}:opts);
-   notice='Источник «'+result.name+'» сохранён';
-   editingSourceID=null;sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:''};
-  });
+  busy=true;error='';notice='';
+  let saved:Source|undefined;
+  const editingID=editingSourceID;
+  try{
+   const payload={...sourceForm};
+   if(payload.kind==='local'){
+    payload.host='';payload.username='';payload.password='';payload.private_key='';payload.key_passphrase='';payload.clear_password=false;payload.auth_method='';
+   }else if(payload.kind==='sftp'&&payload.auth_method==='key'){
+    payload.password='';payload.clear_password=false;
+   }else{
+    payload.private_key='';payload.key_passphrase='';if(payload.kind!=='sftp')payload.auth_method='';
+    if(payload.clear_password)payload.password='';
+   }
+   const opts=jsonBody(payload);
+   saved=await api<Source>(editingID?'/sources/'+encodeURIComponent(editingID):'/sources',editingID?{...opts,method:'PUT'}:opts);
+   // Save remains possible for offline sources. On failure keep the editor
+   // open using the newly saved ID, so a retry cannot create a duplicate.
+   checkingSource=true;
+   const check=await requestSourceCheck(saved.id);
+   await refresh();
+   if(section!=='sources')return;
+   if(check.access_status==='ok'){
+    editing=false;editingSourceID=null;
+    sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',clear_password:false};
+    notice='Источник «'+saved.name+'» сохранён, доступ проверен.';
+   }else{
+    beginEditSource(saved);error='Источник сохранён, но проверка не прошла: '+check.access_hint;
+   }
+  }catch(e){
+   if(saved&&section==='sources'){
+    await refresh();beginEditSource(saved);
+    error='Источник сохранён, но проверить доступ не удалось: '+(e instanceof Error?e.message:'Ошибка запроса');
+   }else error=e instanceof Error?e.message:'Источник не сохранён';
+  }finally{busy=false;checkingSource=false;}
  }
  async function saveJob(){
   await runAction(async()=>{
@@ -374,7 +425,7 @@
    <p class="secondary">{({overview:'Состояние резервного копирования на одной странице.',jobs:'Что, куда и когда копировать.',sources:'Серверы, базы данных и каталоги для резервирования.',storages:'Места хранения резервных копий.',history:'Снимки, файлы и восстановление.',runs:'Все запуски и результаты резервного копирования.'} as Record<Section,string>)[section]}</p>
   </div>
   <div class="heading-actions"><button class="outline" onclick={()=>void refresh()} disabled={busy}>Обновить</button>
-  {#if canConfigure&&['sources','jobs'].includes(section)}<button class="primary" onclick={()=>editing?editing=false:startNew(section as 'sources'|'jobs')}>{editing?'Закрыть':'＋ '+(section==='sources'?'Источник':'Задание')}</button>{/if}</div>
+  {#if canConfigure&&['sources','jobs'].includes(section)}<button class="primary" disabled={busy} onclick={()=>editing?editing=false:startNew(section as 'sources'|'jobs')}>{editing?'Закрыть':'＋ '+(section==='sources'?'Источник':'Задание')}</button>{/if}</div>
  </header>
  {#if error}<div class="error" role="alert">{error}</div>{/if}
  {#if notice}<div class="notice" role="status">{notice}</div>{/if}
@@ -404,6 +455,7 @@
    <section class="detail-card editor-card">
     <div class="section-head"><h2>{editingSourceID?'Редактирование источника':'Новый источник'}</h2></div>
     <form class="form-grid" onsubmit={(e)=>{e.preventDefault();void saveSource();}}>
+     <fieldset class="source-fields" disabled={busy}>
      <label>Название<input bind:value={sourceForm.name} maxlength="120" required placeholder="Документы"/></label>
      <label>Тип источника<select bind:value={sourceForm.kind}><option value="smb">Сетевая папка SMB</option><option value="sftp">Сервер Linux · SSH/SFTP</option><option value="local">Локальный каталог</option><option value="postgres">PostgreSQL</option><option value="postgres_1c">Postgres Pro для 1С</option></select></label>
      {#if sourceForm.kind!=='local'}
@@ -430,21 +482,24 @@
         </label>
        {:else}
         <label class="full">Пароль SSH
-         <input type="password" bind:value={sourceForm.password} autocomplete="new-password" required={!editingSourceID}/>
-         {#if editingSourceID}<small class="helper">Пустое значение сохраняет прежний пароль.</small>{/if}
+         <input type="password" bind:value={sourceForm.password} autocomplete="new-password" disabled={sourceForm.clear_password}/>
+         {#if editingSourceID}<small class="helper">Пустое поле сохраняет прежний пароль. Чтобы удалить его, выберите «Без пароля».</small>{:else}<small class="helper">Оставьте пустым, если сервер допускает вход без пароля.</small>{/if}
         </label>
        {/if}
        <p class="helper full">При первом подключении BackupHub автоматически запомнит публичный ключ сервера (TOFU). При изменении ключа соединение будет заблокировано. Сохранённый отпечаток SHA-256 отображается в списке источников.</p>
       {:else}
-       <label>Пароль<input type="password" bind:value={sourceForm.password} autocomplete="new-password" required={!editingSourceID}/>
-        {#if editingSourceID}<small class="helper">Пустое значение сохраняет прежний пароль.</small>{/if}
+       <label>Пароль<input type="password" bind:value={sourceForm.password} autocomplete="new-password" disabled={sourceForm.clear_password}/>
+        {#if editingSourceID}<small class="helper">Пустое поле сохраняет прежний пароль. Чтобы удалить его, выберите «Без пароля».</small>{:else}<small class="helper">Оставьте пустым, если сервер допускает вход без пароля.</small>{/if}
        </label>
       {/if}
+     {/if}
+     {#if editingSourceID&&sourceForm.kind!=='local'&&!(sourceForm.kind==='sftp'&&sourceForm.auth_method==='key')}
+      <label class="full clear-password"><input type="checkbox" bind:checked={sourceForm.clear_password}/> Без пароля (удалить сохранённый пароль)</label>
      {/if}
      {#if sourceForm.kind==='smb'}
       <label>Общая папка<input bind:value={sourceForm.share} required placeholder="Shared"/></label>
       <label>Подкаталог<input bind:value={sourceForm.path} placeholder="Documents"/></label>
-      <p class="helper full">Версия определяется автоматически. Если сервер поддерживает SMB2 или SMB3, BackupHub использует современный протокол. Для сервера только с SMB1 нужны NTLMv2 и подписывание.</p>
+      <p class="helper full">Версия определяется автоматически. Если сервер поддерживает SMB2 или SMB3, BackupHub использует современный протокол. Для сервера только с SMB1 нужны NTLMv2 и подписывание. Гостевой SMB без подписывания не поддерживается.</p>
      {:else if ['postgres','postgres_1c'].includes(sourceForm.kind)}
       <label>База данных<input bind:value={sourceForm.database} required/></label>
       {#if sourceForm.kind==='postgres_1c'}<p class="helper full">Данные public.config сохраняются отдельным двоичным потоком. Восстановление выполняется в совместимую отдельную базу.</p>{/if}
@@ -455,7 +510,9 @@
       <p class="helper full">BackupHub работает от пользователя <strong>backuphub</strong> и должен иметь права на чтение источника. Для домашних каталогов может потребоваться настройка ACL.</p>
      {/if}
 
-     <div class="form-actions"><button class="primary" type="submit" disabled={busy}>{editingSourceID?'Сохранить изменения':'Добавить источник'}</button><button class="outline" type="button" onclick={()=>editing=false}>Отмена</button></div>
+     <p class="helper full">После сохранения BackupHub проверит подключение и базовый доступ. Если источник недоступен, настройки сохранятся, а здесь можно будет исправить их и повторить проверку.</p>
+     <div class="form-actions"><button class="primary" type="submit" disabled={busy}>{checkingSource?'Проверка подключения…':editingSourceID?'Сохранить и проверить':'Добавить и проверить'}</button><button class="outline" type="button" onclick={()=>editing=false}>Отмена</button></div>
+     </fieldset>
     </form>
    </section>
   {/if}
@@ -492,7 +549,11 @@
       </tbody></table></div>{/if}
     </section>
    {:else}
-    <section class="detail-card"><h2>Свойства источника</h2><p>{sourceType(selectedSource.kind)} · {sourcePath(selectedSource)}</p><p>Пользователь: {selectedSource.username||'—'}</p><p>Доступ: {selectedSource.access_status==='ok'?'Доступен':selectedSource.access_status==='denied'?'Нет прав':selectedSource.access_status==='missing'?'Не найден':selectedSource.access_status?'Ошибка доступа':'Не проверялся'}</p>{#if canConfigure}<button class="outline" onclick={async()=>{beginEditSource(selectedSource!);await tick();document.querySelector(".editor-card")?.scrollIntoView({block:"start"});}}>Изменить</button>{/if}</section>
+    <section class="detail-card"><h2>Свойства источника</h2><p>{sourceType(selectedSource.kind)} · {sourcePath(selectedSource)}</p><p>Пользователь: {selectedSource.username||'—'}</p><p>Доступ: <span class={'status '+accessTone(selectedSource.access_status)}>{accessLabel(selectedSource.access_status)}</span></p>
+     {#if selectedSource.access_checked_at}<p class="secondary">Последняя проверка: {fmt(selectedSource.access_checked_at)}</p>{/if}
+     {#if selectedSource.access_hint}<p class="secondary">{selectedSource.access_hint}</p>{/if}
+     {#if canConfigure&&selectedSource.kind!=='recovered'}<div class="heading-actions"><button class="outline" disabled={busy} onclick={()=>void verifySavedSource(selectedSource!)}>{checkingSource?'Проверка…':'Проверить подключение'}</button><button class="outline" disabled={busy} onclick={async()=>{beginEditSource(selectedSource!);await tick();document.querySelector(".editor-card")?.scrollIntoView({block:"start"});}}>Изменить</button></div>{/if}
+    </section>
    {/if}
   {:else}
   <section class="detail-card">
@@ -503,16 +564,16 @@
      <td class="wrap-cell">{sourcePath(s)}
       {#if s.kind==='sftp'}<small class="subline">{s.host_key_fingerprint?'Ключ сервера: '+s.host_key_fingerprint:'Ключ сервера запомнится при первом подключении'}</small>{/if}
      </td>
-     <td>{#if s.kind==='local'}
-        {#if s.access_status==='ok'}<span class="status good-state">Доступен</span>
-        {:else}<span class="status error-state" title={s.access_hint||'Проверьте доступ к источнику'}>{s.access_status==='denied'?'Нет прав':s.access_status==='missing'?'Не найден':'Ошибка доступа'}</span><small class="subline">{s.access_hint}</small>{/if}
-      {:else}<span class="secondary">Не проверялся</span>{/if}</td>
+     <td><span class={'status '+accessTone(s.access_status)} title={s.access_hint||''}>{accessLabel(s.access_status)}</span>
+      {#if s.access_checked_at}<small class="subline">{fmt(s.access_checked_at)}</small>{/if}
+      {#if s.access_hint&&s.access_status!=='ok'}<small class="subline">{s.access_hint}</small>{/if}
+     </td>
      <td>{jobs.filter(j=>j.source_id===s.id).length}</td>
-     <td><button class="text-button" onclick={()=>openSource(s.id)}>{summaryReady?(summaryFor(s.id)?.count??0):'—'}</button></td>
+     <td><button class="outline" onclick={()=>openSource(s.id)}>{copyButtonLabel(s.id)}</button></td>
      <td>{fmt(summaryFor(s.id)?.latest.created_at??'')}</td>
      <td>{#if !summaryReady}—{:else if !summaryFor(s.id)}<span class="status warn-state">Нет копий</span>{:else if summaryFor(s.id)?.latest.verification==='data_sha256_verified'}<span class="status good-state">Проверено</span>{:else}<span class="status warn-state">Требует проверки</span>{/if}</td>
      <td><span class={'status '+freshnessTone(sourceFreshness(s.id))}>{freshnessLabel(sourceFreshness(s.id))}</span></td><td>{fmt(nextSourceRun(s.id))}</td>
-     <td class="action-cell">{#if canConfigure}<button class="text-button" onclick={()=>beginEditSource(s)}>Изменить</button>{/if}</td>
+     <td class="action-cell">{#if canConfigure&&s.kind!=='recovered'}<button class="text-button" disabled={busy} onclick={()=>void verifySavedSource(s)}>Проверить</button><button class="text-button" disabled={busy} onclick={()=>beginEditSource(s)}>Изменить</button>{/if}</td>
     </tr>{/each}
    </tbody></table></div>{/if}
   </section>
@@ -572,7 +633,7 @@
    <div class="section-head"><h2>Задания резервного копирования <span class="count">{jobs.length}</span></h2></div>
    {#if jobs.length===0}<div class="empty-state"><strong>Заданий пока нет</strong><p>Создайте задание, выберите источник, хранилище и расписание.</p></div>
    {:else}<div class="table-scroll"><table><thead><tr><th>Задание</th><th>Хранилище</th><th>Периодичность</th><th>Следующий запуск</th><th>Состояние</th><th></th></tr></thead><tbody>
-    {#each jobs as j(j.id)}<tr><td><strong>{j.name}</strong><small class="subline">{j.source_name}</small></td>
+    {#each jobs as j(j.id)}<tr><td><strong>{j.name}</strong><small class="subline"><button class="text-button" onclick={()=>void goToSource(j.source_id)}>{j.source_name}</button></small></td>
      <td>{storages.find(s=>s.id===j.repository_id)?.name??j.repository_id}</td>
      <td class="wrap-cell">{scheduleText(j.schedule)}</td>
      <td>{j.enabled?fmt(j.next_run):'—'}</td>
@@ -588,6 +649,7 @@
       {/if}
      </td>
      <td class="action-cell">
+      <button class="outline" onclick={()=>void goToSource(j.source_id)}>{copyButtonLabel(j.source_id)}</button>
       {#if canRun}
        {#if j.next_retry}
         <button class="text-button" onclick={()=>void changeRetry(j,false)} disabled={busy||!j.enabled}>Повторить сейчас</button>
@@ -696,6 +758,9 @@
 
  .snapshot-filters{display:flex;flex-wrap:wrap;gap:.8rem;align-items:end;margin-bottom:1rem}
  .snapshot-filters label{min-width:8rem;flex:1}
+ .source-fields{display:contents}
+ .form-grid .clear-password{display:flex;flex-direction:row;align-items:center}
+ .clear-password input{width:auto}
  .source-tabs{flex-wrap:wrap;margin-top:1rem}
  .source-metrics .metric strong{font-size:clamp(16px,2vw,24px);overflow-wrap:anywhere}
  .source-metrics .metric small .status{color:#fff;font-size:11px;white-space:normal}

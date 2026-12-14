@@ -95,7 +95,7 @@ func copyFile(ctx context.Context, target string, src io.Reader, mode os.FileMod
 	return nil
 }
 
-func captureSMB(ctx context.Context, c Settings, password, target string) error {
+func withSMBDirectory(ctx context.Context, c Settings, password string, legacy func() error, visit func(fs.FS, string) error) error {
 	dialCtx, cancelDial := context.WithTimeout(ctx, connectTimeout(ctx))
 	if c.Host == "" {
 		cancelDial()
@@ -110,7 +110,7 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 	cancelDial()
 	if err != nil {
 		if trySMB1(ctx, c.Host, err) {
-			return captureSMB1(ctx, c, password, target)
+			return legacy()
 		}
 		return fmt.Errorf("SMB connection failed: %w", err)
 	}
@@ -137,65 +137,71 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 	if !info.IsDir() {
 		return errors.New("SMB source must be a directory")
 	}
-	files := 0
-	err = fs.WalkDir(fsys, remote, func(full string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		noteProgress(ctx)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		rel := strings.TrimPrefix(full, remote+"/")
-		if full == remote {
-			rel = "."
-		}
-		local, err := safeLocal(target, rel)
+	return visit(fsys, remote)
+}
+
+func captureSMB(ctx context.Context, c Settings, password, target string) error {
+	return withSMBDirectory(ctx, c, password, func() error { return captureSMB1(ctx, c, password, target) }, func(fsys fs.FS, remote string) error {
+		files := 0
+		err := fs.WalkDir(fsys, remote, func(full string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			noteProgress(ctx)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rel := strings.TrimPrefix(full, remote+"/")
+			if full == remote {
+				rel = "."
+			}
+			local, err := safeLocal(target, rel)
+			if err != nil {
+				return err
+			}
+			switch {
+			case entry.IsDir():
+				if err := os.MkdirAll(local, 0700); err != nil {
+					return err
+				}
+				return nil
+			case entry.Type()&fs.ModeSymlink != 0:
+				return errors.New("SMB contains a symbolic link/reparse point: use a capable connector; refusing incomplete snapshot")
+			case entry.Type().IsRegular():
+				source, err := fsys.Open(full)
+				if err != nil {
+					return err
+				}
+				stat, err := entry.Info()
+				if err != nil {
+					_ = source.Close()
+					return err
+				}
+				err = copyFile(ctx, local, source, stat.Mode(), stat.ModTime())
+				closeErr := source.Close()
+				if err != nil {
+					return err
+				}
+				if closeErr != nil {
+					return closeErr
+				}
+				files++
+				return nil
+			default:
+				return errors.New("SMB contains an unsupported special object; refusing incomplete snapshot")
+			}
+		})
 		if err != nil {
 			return err
 		}
-		switch {
-		case entry.IsDir():
-			if err := os.MkdirAll(local, 0700); err != nil {
-				return err
-			}
-			return nil
-		case entry.Type()&fs.ModeSymlink != 0:
-			return errors.New("SMB contains a symbolic link/reparse point: use a capable connector; refusing incomplete snapshot")
-		case entry.Type().IsRegular():
-			source, err := fsys.Open(full)
-			if err != nil {
-				return err
-			}
-			stat, err := entry.Info()
-			if err != nil {
-				_ = source.Close()
-				return err
-			}
-			err = copyFile(ctx, local, source, stat.Mode(), stat.ModTime())
-			closeErr := source.Close()
-			if err != nil {
-				return err
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-			files++
-			return nil
-		default:
-			return errors.New("SMB contains an unsupported special object; refusing incomplete snapshot")
+		if files == 0 {
+			return errors.New("SMB source contains no regular files (refusing empty success)")
 		}
+		return nil
 	})
-	if err != nil {
-		return err
-	}
-	if files == 0 {
-		return errors.New("SMB source contains no regular files (refusing empty success)")
-	}
-	return nil
 }
 
-func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, password, target string) error {
+func (s *Service) withSFTPDirectory(ctx context.Context, sourceID string, c Settings, password string, visit func(*sftp.Client, string) error) error {
 	client, err := s.connectSSH(ctx, sourceID, c, password)
 	if err != nil {
 		return err
@@ -237,71 +243,77 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 	if !stat.IsDir() {
 		return errors.New("SFTP source must be a directory")
 	}
-	files := 0
-	var visit func(string, string) error
-	visit = func(src, rel string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		entries, err := remote.ReadDir(src)
-		if err != nil {
-			return err
-		}
-		noteProgress(ctx)
-		for _, info := range entries {
-			name := info.Name()
-			if name == "." || name == ".." || strings.Contains(name, "/") {
-				return errors.New("invalid directory entry")
+	return visit(remote, base)
+}
+
+func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, password, target string) error {
+	return s.withSFTPDirectory(ctx, sourceID, c, password, func(remote *sftp.Client, base string) error {
+		files := 0
+		var visit func(string, string) error
+		visit = func(src, rel string) error {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			remotePath := path.Join(src, name)
-			nextRel := path.Join(rel, name)
-			localPath, err := safeLocal(target, nextRel)
+			entries, err := remote.ReadDir(src)
 			if err != nil {
 				return err
 			}
-			switch {
-			case info.Mode()&os.ModeSymlink != 0:
-				return errors.New("SFTP source contains symlink; explicit symlink preservation is required before this source can be backed up")
-			case info.IsDir():
-				if err = os.MkdirAll(localPath, 0700); err != nil {
-					return err
+			noteProgress(ctx)
+			for _, info := range entries {
+				name := info.Name()
+				if name == "." || name == ".." || strings.Contains(name, "/") {
+					return errors.New("invalid directory entry")
 				}
-				if err = visit(remotePath, nextRel); err != nil {
-					return err
-				}
-				if err = os.Chmod(localPath, info.Mode().Perm()); err != nil {
-					return err
-				}
-				if err = os.Chtimes(localPath, info.ModTime(), info.ModTime()); err != nil {
-					return err
-				}
-			case info.Mode().IsRegular():
-				f, openErr := remote.Open(remotePath)
-				if openErr != nil {
-					return openErr
-				}
-				err = copyFile(ctx, localPath, f, info.Mode(), info.ModTime())
-				closeErr := f.Close()
+				remotePath := path.Join(src, name)
+				nextRel := path.Join(rel, name)
+				localPath, err := safeLocal(target, nextRel)
 				if err != nil {
 					return err
 				}
-				if closeErr != nil {
-					return closeErr
+				switch {
+				case info.Mode()&os.ModeSymlink != 0:
+					return errors.New("SFTP source contains symlink; explicit symlink preservation is required before this source can be backed up")
+				case info.IsDir():
+					if err = os.MkdirAll(localPath, 0700); err != nil {
+						return err
+					}
+					if err = visit(remotePath, nextRel); err != nil {
+						return err
+					}
+					if err = os.Chmod(localPath, info.Mode().Perm()); err != nil {
+						return err
+					}
+					if err = os.Chtimes(localPath, info.ModTime(), info.ModTime()); err != nil {
+						return err
+					}
+				case info.Mode().IsRegular():
+					f, openErr := remote.Open(remotePath)
+					if openErr != nil {
+						return openErr
+					}
+					err = copyFile(ctx, localPath, f, info.Mode(), info.ModTime())
+					closeErr := f.Close()
+					if err != nil {
+						return err
+					}
+					if closeErr != nil {
+						return closeErr
+					}
+					files++
+				default:
+					return errors.New("SFTP contains unsupported special object; refusing incomplete snapshot")
 				}
-				files++
-			default:
-				return errors.New("SFTP contains unsupported special object; refusing incomplete snapshot")
 			}
+			return nil
+		}
+		if err := visit(base, "."); err != nil {
+			return err
+		}
+		if files == 0 {
+			return errors.New("SFTP source contains no regular files (refusing empty success)")
 		}
 		return nil
-	}
-	if err = visit(base, "."); err != nil {
-		return err
-	}
-	if files == 0 {
-		return errors.New("SFTP source contains no regular files (refusing empty success)")
-	}
-	return nil
+	})
 }
 
 func capturePostgres(ctx context.Context, c Settings, password, target string) error {
@@ -322,7 +334,7 @@ func capturePostgres(ctx context.Context, c Settings, password, target string) e
 	output := filepath.Join(target, "database.dump")
 	// No shell, no user-supplied flags, no password on the command line.
 	cmd := operationCommand(ctx, nil, pgDump, "--no-password", "--lock-wait-timeout="+connectSeconds(ctx)+"s", "--host", host, "--port", port, "--username", c.Username, "--dbname", c.Database, "--format=custom", "--no-owner", "--no-acl", "--file", output)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "LANG=C", "PGPASSWORD=" + password, "PGCONNECT_TIMEOUT=" + connectSeconds(ctx)}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "LANG=C", "PGPASSWORD=" + password, "PGPASSFILE=/dev/null", "PGCONNECT_TIMEOUT=" + connectSeconds(ctx)}
 	var stderr boundedOutput
 	stderr.max = 4096
 	cmd.Stderr = &stderr

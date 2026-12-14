@@ -10,7 +10,7 @@ import (
 )
 
 func (s *Service) ListSources(ctx context.Context) ([]Source, error) {
-	rows, err := s.catalog.DB.QueryContext(ctx, `SELECT s.id,s.display_name,s.kind,s.settings_json,COALESCE(t.fingerprint,'') FROM sources s LEFT JOIN ssh_trusted_hosts t ON t.source_id=s.id ORDER BY s.display_name`)
+	rows, err := s.catalog.DB.QueryContext(ctx, `SELECT s.id,s.display_name,s.kind,s.settings_json,COALESCE(t.fingerprint,''),COALESCE(c.status,''),COALESCE(c.hint,''),COALESCE(c.checked_at,'') FROM sources s LEFT JOIN ssh_trusted_hosts t ON t.source_id=s.id LEFT JOIN source_access_checks c ON c.source_id=s.id ORDER BY s.display_name`)
 	if err != nil {
 		return nil, err
 	}
@@ -19,7 +19,7 @@ func (s *Service) ListSources(ctx context.Context) ([]Source, error) {
 	for rows.Next() {
 		var out Source
 		var encoded string
-		if err = rows.Scan(&out.ID, &out.Name, &out.Kind, &encoded, &out.HostKeyFingerprint); err != nil {
+		if err = rows.Scan(&out.ID, &out.Name, &out.Kind, &encoded, &out.HostKeyFingerprint, &out.AccessStatus, &out.AccessHint, &out.AccessCheckedAt); err != nil {
 			return nil, err
 		}
 		var settings Settings
@@ -32,7 +32,7 @@ func (s *Service) ListSources(ctx context.Context) ([]Source, error) {
 		out.Username = settings.Username
 		out.Database = settings.Database
 		out.AuthMethod = settings.AuthMethod
-		if out.Kind == "local" {
+		if out.Kind == "local" && out.AccessCheckedAt == "" {
 			out.AccessStatus, out.AccessHint = assessLocalAccess(out.Path)
 		}
 		result = append(result, out)

@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 15
+const SchemaVersion = 16
 
 // Catalog stores operational state; the portable repository manifest must
 // remain sufficient for rebuilding the snapshot index after database loss.
@@ -402,6 +402,14 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if version < 15 {
 		if err = migrateBackupQueue(ctx, tx); err != nil {
 			return err
+		}
+	}
+	if version < 16 {
+		if _, err = tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS source_access_checks (
+    source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+    status TEXT NOT NULL, hint TEXT NOT NULL, checked_at TEXT NOT NULL
+  )`); err != nil {
+			return fmt.Errorf("v16 source access checks: %w", err)
 		}
 	}
 	if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", SchemaVersion)); err != nil {

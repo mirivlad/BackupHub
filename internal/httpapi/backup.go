@@ -44,6 +44,10 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			jsonResponse(w, 404, map[string]string{"error": "resource not found"})
 			return
 		}
+		if errors.Is(err, backup.ErrSourceCheckBusy) {
+			jsonResponse(w, 409, map[string]string{"error": "Уже выполняется проверка или изменение источника. Повторите позже."})
+			return
+		}
 		if errors.Is(err, backup.ErrVerificationBusy) {
 			jsonResponse(w, http.StatusConflict, map[string]string{"error": err.Error()})
 			return
@@ -249,6 +253,27 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		jsonResponse(w, 200, map[string]any{"next_runs": next})
+		return
+	}
+	if len(path) == 3 && path[0] == "sources" && path[2] == "check" {
+		if !method(w, r, http.MethodPost) {
+			return
+		}
+		if !isAdmin {
+			jsonResponse(w, 403, map[string]string{"error": "administrator required"})
+			return
+		}
+		result, err := s.backup.CheckSource(r.Context(), path[1])
+		if errors.Is(err, backup.ErrSourceCheckBusy) {
+			jsonResponse(w, 409, map[string]string{"error": "Уже выполняется проверка источника. Повторите позже."})
+			return
+		}
+		if err != nil {
+			fail(err)
+			return
+		}
+		s.backup.Audit(r.Context(), user.ID, "source.access_checked", path[1])
+		jsonResponse(w, 200, result)
 		return
 	}
 	if len(path) == 2 && (path[0] == "jobs" || path[0] == "sources") {
@@ -585,7 +610,7 @@ func publicError(err error) string {
 		return "Для хранения без пароля нужен Restic версии 0.17.0 или новее"
 	}
 	msg := err.Error()
-	for _, safe := range []string{"неизвестный режим проверки хранилища", "выберите режим проверки и период", "invalid cron rule", "unknown schedule timezone", "invalid schedule timezone", "invalid first run", "first run date and time required", "invalid interval", "invalid scheduling mode", "invalid weekdays", "choose weekdays", "choose minutes", "source not found", "cannot edit", "invalid source name", "unsupported source type", "local source overlaps", "local source must be", "source overlaps", "SMB host", "SFTP host", "SFTP password", "PostgreSQL host", "invalid source or storage", "invalid job name", "retry count must", "retry interval must", "destination storage unavailable"} {
+	for _, safe := range []string{"неизвестный режим проверки хранилища", "выберите режим проверки и период", "invalid cron rule", "unknown schedule timezone", "invalid schedule timezone", "invalid first run", "first run date and time required", "invalid interval", "invalid scheduling mode", "invalid weekdays", "choose weekdays", "choose minutes", "source not found", "cannot edit", "invalid source name", "invalid password clearing request", "unsupported source type", "local source overlaps", "local source must be", "source overlaps", "SMB host", "SFTP host", "SFTP password", "PostgreSQL host", "invalid source or storage", "invalid job name", "retry count must", "retry interval must", "destination storage unavailable"} {
 		if strings.HasPrefix(msg, safe) {
 			if strings.HasPrefix(msg, "invalid cron rule") {
 				return "Некорректное правило расписания: проверьте выбор минут, часов и дней"

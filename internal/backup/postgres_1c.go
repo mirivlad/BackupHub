@@ -53,7 +53,7 @@ func capturePostgres1C(ctx context.Context, settings Settings, password, target 
 	command := func(name string, args ...string) *exec.Cmd {
 		cmd := operationCommand(ctx, nil, name, args...)
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LANG=C", "PGHOST=" + host, "PGPORT=" + port,
-			"PGUSER=" + settings.Username, "PGDATABASE=" + settings.Database, "PGPASSWORD=" + password, "PGCONNECT_TIMEOUT=" + connectSeconds(ctx)}
+			"PGUSER=" + settings.Username, "PGDATABASE=" + settings.Database, "PGPASSWORD=" + password, "PGPASSFILE=/dev/null", "PGCONNECT_TIMEOUT=" + connectSeconds(ctx)}
 		return cmd
 	}
 	exporter := command("psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1")
