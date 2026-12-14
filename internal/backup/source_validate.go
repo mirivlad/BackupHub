@@ -11,6 +11,9 @@ func validateInput(in CreateSource, repo, state, stage string) error {
 	if len(in.Password) > 4096 || len(in.PrivateKey) > 65536 || len(in.KeyPassphrase) > 4096 || len(in.Host) > 255 || len(in.Username) > 256 || len(in.Path) > 4096 || len(in.Share) > 255 || len(in.Database) > 256 {
 		return errors.New("source setting too long")
 	}
+	if in.ClearPassword && (in.Password != "" || in.AuthMethod == "key" && in.Kind == "sftp") {
+		return errors.New("invalid password clearing request")
+	}
 	switch in.Kind {
 	case "local":
 		if !filepath.IsAbs(in.Path) || filepath.Clean(in.Path) == "/" {
@@ -27,8 +30,8 @@ func validateInput(in CreateSource, repo, state, stage string) error {
 			}
 		}
 	case "smb", smb1Kind:
-		if in.Host == "" || in.Share == "" || in.Username == "" || in.Password == "" {
-			return errors.New("SMB host/share/username/password required")
+		if in.Host == "" || in.Share == "" || in.Username == "" {
+			return errors.New("SMB host/share/username required; unsigned guest sessions are not supported")
 		}
 		if strings.ContainsAny(in.Host, "/\\@\x00") || strings.ContainsAny(in.Share, "/\\\x00") {
 			return errors.New("invalid SMB host or share")
@@ -47,18 +50,14 @@ func validateInput(in CreateSource, repo, state, stage string) error {
 			if _, err := parseSSHKey(in.PrivateKey, in.KeyPassphrase); err != nil {
 				return err
 			}
-		} else if in.AuthMethod == "" || in.AuthMethod == "password" {
-			if in.Password == "" {
-				return errors.New("SFTP password is required")
-			}
-		} else {
+		} else if in.AuthMethod != "" && in.AuthMethod != "password" {
 			return errors.New("unsupported SSH authentication method")
 		}
 	case "postgres", postgres1CKind:
-		if in.Host == "" || in.Username == "" || in.Database == "" || in.Password == "" {
-			return errors.New("PostgreSQL host/user/database/password required")
+		if in.Host == "" || in.Username == "" || in.Database == "" {
+			return errors.New("PostgreSQL host/user/database required")
 		}
-		if strings.ContainsAny(in.Host, "/@\\\x00") || strings.ContainsAny(in.Database, "/\\\x00") {
+		if strings.ContainsAny(in.Host, "/@\\\x00") || strings.ContainsAny(in.Database, "/\\\x00=") {
 			return errors.New("invalid PostgreSQL host/database")
 		}
 	}

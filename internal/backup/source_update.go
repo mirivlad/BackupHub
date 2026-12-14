@@ -49,6 +49,10 @@ func assessLocalAccess(path string) (string, string) {
 // An empty password means 'keep existing' only for the same remote source type.
 func (s *Service) UpdateSource(ctx context.Context, id string, in CreateSource) (Source, error) {
 	var empty Source
+	if !s.sourceCheckMu.TryLock() {
+		return empty, ErrSourceCheckBusy
+	}
+	defer s.sourceCheckMu.Unlock()
 	if !safeID(id) {
 		return empty, errors.New("invalid source ID")
 	}
@@ -80,9 +84,12 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in CreateSource) 
 	sameAuthMethod := in.Kind != "sftp" || in.AuthMethod == oldSettings.AuthMethod ||
 		(in.AuthMethod == "password" && oldSettings.AuthMethod == "")
 	sameCredentials := in.Kind == old.Kind && sameAuthMethod
-	newCredentials := in.Password != "" || (in.Kind == "sftp" && in.AuthMethod == "key" && in.PrivateKey != "")
+	newCredentials := in.Password != ""
+	if in.Kind == "sftp" && in.AuthMethod == "key" {
+		newCredentials = in.PrivateKey != ""
+	}
 	checked := in
-	if sameCredentials && !newCredentials && oldRef != "" {
+	if sameCredentials && !newCredentials && !in.ClearPassword && oldRef != "" {
 		currentSecret, e := s.vault.Get(ctx, oldRef)
 		if e != nil {
 			return empty, e
@@ -140,7 +147,7 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in CreateSource) 
 	if !sameCredentials {
 		selectedRef = ""
 	}
-	if in.Kind == "local" {
+	if in.Kind == "local" || in.ClearPassword {
 		selectedRef = ""
 	} else if newRef != "" {
 		selectedRef = newRef
@@ -168,42 +175,45 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in CreateSource) 
 		cleanup()
 		return empty, err
 	}
-	defer tx.Rollback()
+	committed := false
+	defer func() {
+		_ = tx.Rollback()
+		if !committed {
+			cleanup()
+		}
+	}()
 	var running int
 	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schedule_entries e WHERE dataset_id=? AND (active_run_id IS NOT NULL OR EXISTS (
 			SELECT 1 FROM backup_operations o JOIN backup_publications p ON p.operation_id=o.id
 			WHERE o.schedule_id=e.id AND o.state='waiting'))`, id).Scan(&running); err != nil {
-		cleanup()
 		return empty, err
 	}
 	if running > 0 {
-		cleanup()
 		return empty, errors.New("cannot edit a source while backup is running")
 	}
 	res, err := tx.ExecContext(ctx, "UPDATE sources SET kind=?,display_name=?,endpoint=?,settings_json=?,secret_ref=? WHERE id=?", in.Kind, strings.TrimSpace(in.Name), in.Host, string(encoded), nullable(selectedRef), id)
 	if err != nil {
-		cleanup()
 		return empty, err
 	}
 	n, e := res.RowsAffected()
 	if e != nil || n != 1 {
-		cleanup()
 		return empty, fmt.Errorf("source not found or update failed: %w", sql.ErrNoRows)
 	}
 	if old.Kind == "sftp" && (in.Kind != "sftp" || in.Host != oldSettings.Host) {
 		if _, err = tx.ExecContext(ctx, "DELETE FROM ssh_trusted_hosts WHERE source_id=?", id); err != nil {
-			cleanup()
 			return empty, err
 		}
 	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM source_access_checks WHERE source_id=?", id); err != nil {
+		return empty, err
+	}
 	if _, err = tx.ExecContext(ctx, "UPDATE datasets SET display_name=?,locator=? WHERE source_id=?", strings.TrimSpace(in.Name), in.Path, id); err != nil {
-		cleanup()
 		return empty, err
 	}
 	if err = tx.Commit(); err != nil {
-		cleanup()
 		return empty, err
 	}
+	committed = true
 	if oldRef != "" && oldRef != selectedRef {
 		_ = s.vault.Delete(context.Background(), oldRef)
 	}

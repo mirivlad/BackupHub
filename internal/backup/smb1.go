@@ -22,21 +22,21 @@ var (
 	smb1TarBytes = regexp.MustCompile(`^Total bytes written: ([0-9]+) \([0-9.]+ [A-Za-z]+/s\)$`)
 )
 
-func captureSMB1(ctx context.Context, settings Settings, password, target string) error {
+func smb1Command(ctx context.Context, settings Settings, password string, operation ...string) (*exec.Cmd, *os.File, string, error) {
 	binary, err := exec.LookPath("smbclient")
 	if err != nil {
-		return errors.New("SMB1 requires the Samba smbclient package")
+		return nil, nil, "", errors.New("SMB1 requires the Samba smbclient package")
 	}
 	setpriv, err := exec.LookPath("setpriv")
 	if err != nil {
-		return errors.New("SMB1 requires setpriv to run the legacy client without daemon capabilities")
+		return nil, nil, "", errors.New("SMB1 requires setpriv to run the legacy client without daemon capabilities")
 	}
 	if strings.ContainsAny(settings.Username, "%\x00\r\n") || strings.ContainsAny(password, "\x00\r\n") {
-		return errors.New("invalid SMB1 username or password")
+		return nil, nil, "", errors.New("invalid SMB1 username or password")
 	}
 	remote := strings.Trim(strings.ReplaceAll(settings.Path, "\\", "/"), "/")
 	if remote != "" && !fs.ValidPath(remote) {
-		return errors.New("invalid SMB1 share-relative directory")
+		return nil, nil, "", errors.New("invalid SMB1 share-relative directory")
 	}
 	host, port := settings.Host, "445"
 	if parsedHost, parsedPort, splitErr := net.SplitHostPort(host); splitErr == nil {
@@ -44,17 +44,25 @@ func captureSMB1(ctx context.Context, settings Settings, password, target string
 	}
 	secret, err := secretFile(password + "\n")
 	if err != nil {
-		return fmt.Errorf("prepare SMB1 credentials: %w", err)
+		return nil, nil, "", fmt.Errorf("prepare SMB1 credentials: %w", err)
 	}
-	defer secret.Close()
 	args := []string{"--no-new-privs", "--ambient-caps=-all", "--inh-caps=-all", "--", binary,
 		"-s", "/dev/null", "-d", "0", "-t", connectSeconds(ctx), "-E", "-p", port, "-m", "NT1", "--option=client min protocol=NT1",
 		"--use-kerberos=off", "--client-protection=sign", "--user=" + settings.Username, "//" + host + "/" + settings.Share}
 	if remote != "" {
 		args = append(args, "-D", remote)
 	}
-	cmd := operationCommand(ctx, []*os.File{secret}, setpriv, append(args, "-Tc", "-")...)
+	cmd := operationCommand(ctx, []*os.File{secret}, setpriv, append(args, operation...)...)
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LANG=C", "PASSWD_FILE=/proc/self/fd/3"}
+	return cmd, secret, remote, nil
+}
+
+func captureSMB1(ctx context.Context, settings Settings, password, target string) error {
+	cmd, secret, remote, err := smb1Command(ctx, settings, password, "-Tc", "-")
+	if err != nil {
+		return err
+	}
+	defer secret.Close()
 	var stderr boundedOutput
 	stderr.max = 8192
 	cmd.Stderr = &stderr

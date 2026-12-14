@@ -24,6 +24,7 @@ type CreateSource struct {
 	Path          string `json:"path"`
 	Username      string `json:"username"`
 	Password      string `json:"password"`
+	ClearPassword bool   `json:"clear_password,omitempty"`
 	AuthMethod    string `json:"auth_method,omitempty"`
 	PrivateKey    string `json:"private_key,omitempty"`
 	KeyPassphrase string `json:"key_passphrase,omitempty"`
@@ -44,6 +45,7 @@ type Source struct {
 	Database           string `json:"database"`
 	AccessStatus       string `json:"access_status,omitempty"`
 	AccessHint         string `json:"access_hint,omitempty"`
+	AccessCheckedAt    string `json:"access_checked_at,omitempty"`
 	AuthMethod         string `json:"auth_method,omitempty"`
 	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
 }
@@ -85,6 +87,7 @@ type Service struct {
 	startErr         error
 	timeouts         operationTimeouts
 	stagingCleanup   sync.Mutex
+	sourceCheckMu    sync.Mutex
 }
 
 func New(ctx context.Context, c *catalog.Catalog, v *vault.Vault, repoPath, stageDir string) (*Service, error) {
