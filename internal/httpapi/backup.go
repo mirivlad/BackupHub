@@ -181,23 +181,57 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			if !method(w, r, http.MethodGet) {
 				return
 			}
-			runs, err := s.backup.RecentRuns(r.Context())
+			var runs []scheduler.Run
+			var err error
+			if sourceID := r.URL.Query().Get("source_id"); sourceID != "" {
+				runs, err = s.backup.SourceRuns(r.Context(), sourceID)
+			} else {
+				runs, err = s.backup.RecentRuns(r.Context())
+			}
 			if err != nil {
 				fail(err)
 				return
 			}
 			jsonResponse(w, 200, map[string]any{"runs": runs})
 			return
-		case "snapshots":
+		case "snapshot-summary":
 			if !method(w, r, http.MethodGet) {
 				return
 			}
-			snapshots, err := s.backup.ListSnapshots(r.Context(), r.URL.Query().Get("source_id"))
+			summary, err := s.backup.SourceSnapshotSummaries(r.Context())
 			if err != nil {
 				fail(err)
 				return
 			}
-			jsonResponse(w, 200, map[string]any{"snapshots": snapshots})
+			jsonResponse(w, 200, map[string]any{"sources": summary})
+			return
+		case "snapshots":
+			if !method(w, r, http.MethodGet) {
+				return
+			}
+			q := r.URL.Query()
+			limit, offset := 500, 0
+			var err error
+			if q.Has("limit") {
+				limit, err = strconv.Atoi(q.Get("limit"))
+				if err != nil || limit < 1 || limit > 500 {
+					jsonResponse(w, 400, map[string]string{"error": "invalid limit"})
+					return
+				}
+			}
+			if q.Has("offset") {
+				offset, err = strconv.Atoi(q.Get("offset"))
+				if err != nil || offset < 0 {
+					jsonResponse(w, 400, map[string]string{"error": "invalid offset"})
+					return
+				}
+			}
+			page, err := s.backup.SnapshotPage(r.Context(), backup.SnapshotFilter{SourceID: q.Get("source_id"), RepositoryID: q.Get("repository_id"), Verification: q.Get("verification"), From: q.Get("from"), To: q.Get("to"), Limit: limit, Offset: offset, GroupBySource: q.Get("group") == "source", OldestFirst: q.Get("order") == "asc"})
+			if err != nil {
+				fail(err)
+				return
+			}
+			jsonResponse(w, 200, page)
 			return
 		}
 	}

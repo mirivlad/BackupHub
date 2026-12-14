@@ -23,31 +23,131 @@ const snapshotQuery = `SELECT f.snapshot_id,f.source_id,s.display_name,s.kind,f.
    ORDER BY v.queued_at DESC,v.id DESC LIMIT 1
  )`
 
+type SnapshotFilter struct {
+	SourceID, RepositoryID, Verification, From, To string
+	Limit, Offset                                  int
+	GroupBySource, OldestFirst                     bool
+}
+type SnapshotPage struct {
+	Snapshots []Snapshot `json:"snapshots"`
+	Total     int        `json:"total"`
+}
+type SourceSnapshotSummary struct {
+	SourceID string   `json:"source_id"`
+	Count    int      `json:"count"`
+	Latest   Snapshot `json:"latest"`
+}
+
 func (s *Service) ListSnapshots(ctx context.Context, sourceID string) ([]Snapshot, error) {
-	query := snapshotQuery + " WHERE sp.state='committed'"
-	args := []any{}
-	if sourceID != "" {
-		if !safeID(sourceID) {
-			return nil, errors.New("invalid source ID")
-		}
-		query += " AND f.source_id=?"
-		args = append(args, sourceID)
+	page, err := s.SnapshotPage(ctx, SnapshotFilter{SourceID: sourceID, Limit: 500})
+	return page.Snapshots, err
+}
+func (s *Service) SnapshotPage(ctx context.Context, filter SnapshotFilter) (SnapshotPage, error) {
+	page := SnapshotPage{Snapshots: []Snapshot{}}
+	if filter.Limit < 1 || filter.Limit > 500 || filter.Offset < 0 {
+		return page, errors.New("invalid snapshot pagination")
 	}
-	query += " ORDER BY f.committed_at DESC LIMIT 500"
-	rows, err := s.catalog.DB.QueryContext(ctx, query, args...)
+	where := " WHERE sp.state='committed'"
+	args := []any{}
+	for _, item := range []struct{ field, value string }{{"f.source_id", filter.SourceID}, {"sp.repository_id", filter.RepositoryID}} {
+		if item.value != "" {
+			if !safeID(item.value) {
+				return page, errors.New("invalid source or repository ID")
+			}
+			where += " AND " + item.field + "=?"
+			args = append(args, item.value)
+		}
+	}
+	if filter.Verification != "" {
+		switch filter.Verification {
+		case "verified":
+			where += " AND f.verification='data_sha256_verified'"
+		case "unverified":
+			where += " AND f.verification<>'data_sha256_verified'"
+		default:
+			return page, errors.New("invalid verification filter")
+		}
+	}
+	for _, item := range []struct{ op, value string }{{">=", filter.From}, {"<", filter.To}} {
+		if item.value != "" {
+			t, err := time.Parse(time.RFC3339Nano, item.value)
+			if err != nil {
+				return page, errors.New("invalid date filter")
+			}
+			where += " AND julianday(f.committed_at)" + item.op + "julianday(?)"
+			args = append(args, t.UTC().Format(time.RFC3339Nano))
+		}
+	}
+	tx, err := s.catalog.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return page, err
+	}
+	defer tx.Rollback()
+	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM file_snapshots f JOIN snapshots sp ON sp.id=f.snapshot_id JOIN sources s ON s.id=f.source_id"+where, args...).Scan(&page.Total); err != nil {
+		return page, err
+	}
+	order := " DESC"
+	if filter.OldestFirst {
+		order = " ASC"
+	}
+	group := ""
+	if filter.GroupBySource {
+		group = "s.display_name COLLATE NOCASE ASC,f.source_id ASC,"
+	}
+	rows, err := tx.QueryContext(ctx, snapshotQuery+where+" ORDER BY "+group+"f.committed_at"+order+",f.snapshot_id"+order+" LIMIT ? OFFSET ?", append(args, filter.Limit, filter.Offset)...)
+	if err != nil {
+		return page, err
 	}
 	defer rows.Close()
-	snaps := []Snapshot{}
 	for rows.Next() {
 		v, err := scanSnapshot(rows)
 		if err != nil {
+			return page, err
+		}
+		page.Snapshots = append(page.Snapshots, v)
+	}
+	if err = rows.Err(); err != nil {
+		return page, err
+	}
+	if err = rows.Close(); err != nil {
+		return page, err
+	}
+	return page, tx.Commit()
+}
+func (s *Service) SourceSnapshotSummaries(ctx context.Context) ([]SourceSnapshotSummary, error) {
+	// Count the entire committed catalog, independently of history pagination.
+	tx, err := s.catalog.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT f.source_id,COUNT(*) FROM file_snapshots f JOIN snapshots sp ON sp.id=f.snapshot_id WHERE sp.state='committed' GROUP BY f.source_id`)
+	if err != nil {
+		return nil, err
+	}
+	out := []SourceSnapshotSummary{}
+	for rows.Next() {
+		var v SourceSnapshotSummary
+		if err = rows.Scan(&v.SourceID, &v.Count); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		snaps = append(snaps, v)
+		out = append(out, v)
 	}
-	return snaps, rows.Err()
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err = rows.Close(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Latest, err = scanSnapshot(tx.QueryRowContext(ctx, snapshotQuery+" WHERE sp.state='committed' AND f.source_id=? ORDER BY f.committed_at DESC,f.snapshot_id DESC LIMIT 1", out[i].SourceID))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, tx.Commit()
 }
 func (s *Service) Snapshot(ctx context.Context, id string) (Snapshot, error) {
 	if !safeID(id) {

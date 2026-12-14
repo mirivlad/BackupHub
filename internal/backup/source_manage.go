@@ -113,6 +113,13 @@ func (s *Service) RecentRuns(ctx context.Context) ([]scheduler.Run, error) {
 	return s.scheduler.RecentRuns(ctx, 100)
 }
 
+func (s *Service) SourceRuns(ctx context.Context, sourceID string) ([]scheduler.Run, error) {
+	if !safeID(sourceID) {
+		return nil, errors.New("invalid source ID")
+	}
+	return s.scheduler.RecentSourceRuns(ctx, sourceID, 100)
+}
+
 func (s *Service) ChangeRetry(ctx context.Context, id, operationID string, cancel bool) error {
 	if !safeID(id) || !safeID(operationID) {
 		return errors.New("invalid job or operation ID")
