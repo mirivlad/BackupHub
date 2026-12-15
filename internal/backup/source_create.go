@@ -31,6 +31,9 @@ func (s *Service) Create(ctx context.Context, input CreateSource) (Source, error
 	if err := normalizePPK(ctx, &input); err != nil {
 		return empty, err
 	}
+	if err := normalizeSMBLogin(&input); err != nil {
+		return Source{}, err
+	}
 	if err := normalizeCapture(&input, Settings{}); err != nil {
 		return empty, err
 	}
@@ -109,7 +112,9 @@ func (s *Service) Create(ctx context.Context, input CreateSource) (Source, error
 		}
 		return empty, err
 	}
-	return Source{ID: id, Name: input.Name, Kind: input.Kind, Host: input.Host, Share: input.Share, Path: input.Path, Username: input.Username, Database: input.Database, AuthMethod: input.AuthMethod, CaptureMode: input.CaptureMode, FullIntervalDays: input.FullIntervalDays, SMBDialect: input.SMBDialect}, nil
+	out := Source{ID: id, Name: input.Name, Kind: input.Kind, Host: input.Host, Share: input.Share, Path: input.Path, Username: input.Username, Database: input.Database, AuthMethod: input.AuthMethod, CaptureMode: input.CaptureMode, FullIntervalDays: input.FullIntervalDays, SMBDialect: input.SMBDialect}
+	exposeSMBLogin(&out)
+	return out, nil
 }
 func nullable(s string) any {
 	if s == "" {

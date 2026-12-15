@@ -85,6 +85,9 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in CreateSource) 
 	if in.Kind != old.Kind {
 		previous = Settings{}
 	}
+	if err = normalizeSMBLogin(&in); err != nil {
+		return empty, err
+	}
 	if err = normalizeCapture(&in, previous); err != nil {
 		return empty, err
 	}
@@ -233,6 +236,7 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in CreateSource) 
 		out.AccessStatus, out.AccessHint = assessLocalAccess(in.Path)
 	}
 	s.notify()
+	exposeSMBLogin(&out)
 	return out, nil
 }
 

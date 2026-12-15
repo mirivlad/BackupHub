@@ -45,6 +45,7 @@ func (s *Service) ListSources(ctx context.Context) ([]Source, error) {
 		if out.Kind == "local" && out.AccessCheckedAt == "" {
 			out.AccessStatus, out.AccessHint = assessLocalAccess(out.Path)
 		}
+		exposeSMBLogin(&out)
 		result = append(result, out)
 	}
 	return result, rows.Err()

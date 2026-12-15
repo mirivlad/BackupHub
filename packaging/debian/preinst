@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+case "${1:-}" in
+ upgrade)
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    # Graceful daemon shutdown cancels/reaps work before the binary is replaced.
+    systemctl stop backuphub.service
+    systemctl stop backuphub-remote.socket backuphub-storage.socket
+    systemctl stop backuphub-remote.service backuphub-storage.service
+  fi
+ ;;
+esac
+exit 0

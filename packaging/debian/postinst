@@ -23,13 +23,26 @@ case "${1:-}" in
   if [ ! -e /var/lib/backuphub/master.key ]; then
     runuser -u backuphub -- /usr/bin/backuphub init -data-dir /var/lib/backuphub
   fi
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload || true
-    systemctl enable --now backuphub-storage.socket >/dev/null || true
-    systemctl enable --now backuphub-remote.socket >/dev/null || true
-    systemctl enable backuphub.service >/dev/null || true
-    systemctl restart backuphub.service || true
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+    # Also recover a configure retry or an earlier package with broken activation.
+    # Do NOT start/restart a socket helper as an ordinary service.
+    systemctl stop backuphub.service
+    systemctl stop backuphub-storage.socket backuphub-remote.socket
+    systemctl stop backuphub-storage.service backuphub-remote.service
+    for unit in backuphub.service backuphub-storage.service backuphub-remote.service backuphub-storage.socket backuphub-remote.socket; do
+      if systemctl is-failed --quiet "$unit"; then systemctl reset-failed "$unit"; fi
+    done
+    systemctl enable backuphub-storage.socket backuphub-remote.socket backuphub.service >/dev/null
+    systemctl start backuphub-storage.socket backuphub-remote.socket
+    systemctl is-active --quiet backuphub-storage.socket
+    systemctl is-active --quiet backuphub-remote.socket
+    systemctl start backuphub.service
+    systemctl is-active --quiet backuphub.service
+  else
+    echo "systemd is not running; services must be enabled/started on the target system."
   fi
+
   echo ""
   echo "BackupHub installed. Open https://<backup-host>:8443/"
   echo "The initial certificate is self-signed; replace it with a trusted certificate."

@@ -23,6 +23,7 @@ type CreateSource struct {
 	Share            string `json:"share"`
 	Path             string `json:"path"`
 	Username         string `json:"username"`
+	Domain           string `json:"domain,omitempty"`
 	ClearPassword    bool   `json:"clear_password,omitempty"`
 	Password         string `json:"password"`
 	AuthMethod       string `json:"auth_method,omitempty"`
@@ -48,6 +49,7 @@ type Source struct {
 	Share              string `json:"share"`
 	Path               string `json:"path"`
 	Username           string `json:"username"`
+	Domain             string `json:"domain,omitempty"`
 	Database           string `json:"database"`
 	AccessStatus       string `json:"access_status,omitempty"`
 	AccessHint         string `json:"access_hint,omitempty"`

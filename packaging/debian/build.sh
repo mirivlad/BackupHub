@@ -13,7 +13,7 @@ install -m 0644 packaging/debian/backuphub-storage.service "$BASE/lib/systemd/sy
 install -m 0644 packaging/debian/backuphub-storage.socket "$BASE/lib/systemd/system/backuphub-storage.socket"
 install -m 0644 packaging/debian/backuphub-remote.service "$BASE/lib/systemd/system/backuphub-remote.service"
 install -m 0644 packaging/debian/backuphub-remote.socket "$BASE/lib/systemd/system/backuphub-remote.socket"
-for name in postinst prerm postrm; do install -m 0755 "packaging/debian/$name" "$BASE/DEBIAN/$name"; done
+for name in preinst postinst prerm postrm; do install -m 0755 "packaging/debian/$name" "$BASE/DEBIAN/$name"; done
 cat > "$BASE/DEBIAN/control" <<CONTROL
 Package: backuphub
 Version: $VERSION
