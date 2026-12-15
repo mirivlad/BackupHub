@@ -76,6 +76,7 @@ await_snapshot(){
  sudo journalctl -u backuphub -u backuphub-remote.service -n 100 --no-pager >&2
  return 1
 }
+declare -A old_source old_job old_first old_second
 for kind in smb sftp; do
  if [ "$kind" = smb ]; then host=127.0.0.1:14466; share=fixture; path='target dir'
  else host=127.0.0.1:22222; share=''; path="$lab/share/target dir"; fi
@@ -104,5 +105,40 @@ for kind in smb sftp; do
   sleep 1
  done
  test -z "$(sudo find /run/backuphub-remote -mindepth 1 -maxdepth 1 -print -quit)"
+ old_source[$kind]="$source_id"; old_job[$kind]="$job_id"; old_first[$kind]="$first"; old_second[$kind]="$second"
  echo "Packaged systemd mount: $kind PASS"
 done
+
+# Only the disposable upgrade runner supplies a candidate DEB.
+if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
+ call "$api/backup/storages/mounts" | python3 -c 'import json,sys;assert isinstance(json.load(sys.stdin)["mounts"],list)'
+ for service in backuphub-storage backuphub-remote; do
+  sudo systemctl is-active --quiet "$service.socket"
+  sudo systemctl is-active --quiet "$service.service"
+ done
+ key_before="$(sudo sha256sum /var/lib/backuphub/master.key)"
+ sudo dpkg -i "$BACKUPHUB_UPGRADE_DEB"
+ for i in $(seq 1 60); do
+  if curl -fksS --max-time 3 "$api/health" >/tmp/backuphub-upgrade-health.json; then break; fi
+  sleep 2
+ done
+ python3 -c 'import json,os;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["version"]=="0.7.4" and h["build_commit"]==os.environ["GITHUB_SHA"],h'
+ test "$key_before" = "$(sudo sha256sum /var/lib/backuphub/master.key)"
+ call "$api/backup/storages/mounts" | python3 -c 'import json,sys;assert isinstance(json.load(sys.stdin)["mounts"],list)'
+ for kind in smb sftp; do
+  source_id="${old_source[$kind]}"; job_id="${old_job[$kind]}"
+  call "$api/backup/snapshots/${old_first[$kind]}/download?mode=single&path=payload" | grep -Fx 'first version'
+  call "$api/backup/snapshots/${old_second[$kind]}/download?mode=single&path=payload" | grep -Fx 'second version'
+  call -X POST "$api/backup/sources/$source_id/check" | python3 -c 'import json,sys;assert json.load(sys.stdin)["access_status"]=="ok"'
+  sleep 2
+  printf 'after upgrade %s\n' "$kind" | sudo tee "$lab/share/target dir/payload" >/dev/null
+  third="$(await_snapshot "$source_id" "$job_id" 3 metadata_incremental)"
+  call "$api/backup/snapshots/$third/download?mode=single&path=payload" | grep -Fx "after upgrade $kind"
+ done
+ for service in backuphub-storage backuphub-remote; do
+  sudo systemctl is-active --quiet "$service.socket"
+  sudo systemctl is-active --quiet "$service.service"
+  test "$(systemctl show "$service.service" -p NRestarts --value)" = 0
+ done
+ echo "Upgrade preserved keys, saved connections, jobs, snapshots and both activated helpers"
+fi
