@@ -3,6 +3,13 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+	"syscall"
+
+	"github.com/hirochachacha/go-smb2/v2/x/protocol"
+	"github.com/pkg/sftp"
 )
 
 var ErrSourceUnavailable = errors.New("source unavailable")
@@ -96,4 +103,34 @@ func FailureDetail(code string) string {
 	default:
 		return "Не удалось завершить этап резервного копирования."
 	}
+}
+
+// AttemptFailureDetail preserves typed diagnostics from the actual failure.
+// Never store err.Error() or child process stderr: these may include secrets.
+func AttemptFailureDetail(code string, err error) string {
+	detail := FailureDetail(code)
+	if code == "" || err == nil {
+		return detail
+	}
+	var parts []string
+	var smb *protocol.ResponseError
+	if errors.As(err, &smb) {
+		parts = append(parts, fmt.Sprintf("SMB NTSTATUS: 0x%08X", smb.Code))
+	}
+	var status *sftp.StatusError
+	if errors.As(err, &status) {
+		parts = append(parts, fmt.Sprintf("SFTP status: %d", status.Code))
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		parts = append(parts, fmt.Sprintf("errno: %d (%s)", int(errno), errno.Error()))
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ProcessState != nil {
+		parts = append(parts, fmt.Sprintf("exit code: %d", exit.ExitCode()))
+	}
+	if len(parts) > 0 {
+		detail += "\n" + strings.Join(parts, "; ")
+	}
+	return detail
 }

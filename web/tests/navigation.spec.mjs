@@ -3,15 +3,15 @@ const source={id:'fixture-source',name:'Тестовый источник',kind:
 const job={id:'fixture-job',name:'Тестовое задание',source_id:source.id,source_name:source.name,repository_id:'primary',schedule:{mode:'daily',hour:2,minute:0,timezone:'UTC',first_run:'2099-01-01T02:00',days_of_week:'',interval_value:0,interval_unit:''},enabled:true,next_run:'2099-01-01T02:00:00Z',running:false,manual_queued:false,retry_count:3,retry_interval_minutes:30};
 const snapshot={id:'fixture-snapshot',source_id:source.id,source_name:source.name,repository_id:'primary',kind:'sftp',created_at:'2026-12-11T12:00:00Z',verification:'data_sha256_verified',fidelity:'basic_metadata',consistency:'metadata_incremental',can_test_restore:false,restore_check:{state:'not_run'}};
 const storage={id:'primary',name:'Тестовое хранилище',path:'/backup/test',status:'available',free_bytes:1000000000,password_mode:'password',metadata_check:{state:'not_run'},data_check:{state:'not_run'}};
-async function fixture(page,{role='administrator',offline=false,failCheck=false}={}){
+async function fixture(page,{role='administrator',offline=false,failCheck=false,failedRuns=[],auditEvents=[]}={}){
  let sources=[{...source}],jobs=[{...job}],created=0,restored=[];
  const routes={
  '/setup/status':{setup_required:false},'/auth/me':{id:'fixture',username:'fixture',role},
  '/health':{service:'running',version:'0.7.2',build_commit:'fixture-build',backups_available:true,timestamp:'2026-12-14T12:00:00Z'},
- '/system/identity':{instance_uuid:'fixture',schema_version:16,production_ready:false},'/audit':{events:[]},
+ '/system/identity':{instance_uuid:'fixture',schema_version:16,production_ready:false},'/audit':{events:auditEvents},
  '/backup/storages':{storages:[{...storage,status:offline?'unavailable':'available'}]},
  '/backup/snapshot-summary':{sources:[{source_id:source.id,count:1,latest:snapshot}]},
- '/backup/runs':{runs:[]},'/backup/snapshots':{snapshots:[snapshot],total:1},'/backup/snapshots/fixture-snapshot':snapshot,
+ '/backup/runs':{runs:failedRuns},'/backup/snapshots':{snapshots:[snapshot],total:1},'/backup/snapshots/fixture-snapshot':snapshot,
  '/backup/snapshots/fixture-snapshot/files':{files:[{path:'report.txt',name:'report.txt',type:'file',size:10,modified:'2026-12-11T12:00:00Z'}],directory:'.',has_more:false,offset:0,limit:120},
  '/backup/workload':{timezone:'UTC',days:Array.from({length:7},(_,i)=>({date:'2099-01-0'+(i+1),weekday:i,hours:Array.from({length:24},(_,h)=>({planned:i===0&&h===0?1:0,overlap:false,unknown:false,past:false,observed_seconds:0,busy_seconds:0,items:i===0&&h===0?[{job_id:job.id,job_name:job.name,start:'2099-01-01T00:00:00Z'}]:[]}))})),planned_runs:1,overlap_hours:0,unmeasured_jobs:1,active_job:false,truncated:false,busy_seconds:0,observed_seconds:0,history_days:7},
  '/backup/storages/mounts':{mounts:[{path:'/mnt/test',filesystem:'ext4',free_bytes:1000000000}]},
@@ -37,6 +37,7 @@ test('jobs editor, URL, Back/Forward, breadcrumbs and filter state',async({page}
  await page.goto('/#/jobs');
  await expect(page.getByText(job.name,{exact:true})).toBeVisible();
  await page.getByPlaceholder('Имя задания или источника').fill('Тестовое');
+ await page.getByRole('button',{name:'Другие действия · Тестовое задание'}).click();
  await page.getByRole('button',{name:'Изменить',exact:true}).click();
  await expect(page).toHaveURL(/#\/jobs\/fixture-job\/edit$/);
  await expect(page.getByRole('heading',{name:'Редактирование задания',exact:true}).first()).toBeVisible();
@@ -105,7 +106,8 @@ test('storage creation has its own page, mobile navigation and footer',async({pa
  await page.goto('/#/storages');
  await page.getByRole('button',{name:'＋ Хранилище'}).click();
  await expect(page).toHaveURL(/#\/storages\/new$/);
- await expect(page.getByRole('heading',{name:'Новое хранилище'})).toBeVisible();
+ await expect(page.getByRole('heading',{name:'Новое хранилище',level:1})).toBeVisible();
+ await expect(page.getByRole('heading',{name:'Новое хранилище'})).toHaveCount(1);
  await expect(page.locator('.storage-grid')).toHaveCount(0);
  await page.getByRole('button',{name:'← Назад',exact:true}).click();
  await expect(page).toHaveURL(/#\/storages$/);
@@ -156,4 +158,62 @@ test('secondary actions remain accessible in the top-layer menu',async({page})=>
  await expect(page.getByRole('button',{name:'Пауза',exact:true})).toBeVisible();
  await page.keyboard.press('Escape');
  await expect(page.getByRole('button',{name:'Пауза',exact:true})).not.toBeVisible();
+});
+
+test('source rows show compact icons, tooltips and menu without duplicate heading',async({page})=>{
+ await fixture(page);
+ await page.goto('/#/sources');
+ await expect(page.getByRole('button',{name:source.name,exact:true})).toBeVisible();
+ await expect(page.locator('.dashboard .eyebrow')).toHaveCount(0);
+ await expect(page.locator('.dashboard h1')).toHaveCount(1);
+ await expect(page.getByRole('heading',{level:2,name:/Источники/})).toHaveCount(0);
+ const row=page.locator('tbody tr').filter({hasText:source.name});
+ await expect(row.getByRole('button',{name:'Доступ: Доступен'})).toHaveAttribute('title','Доступ: Доступен');
+ await expect(row.getByRole('button',{name:'Резервные копии (1)'})).toHaveText('1');
+ const clock=row.getByRole('button',{name:/Следующий запуск:/});
+ await clock.focus();
+ await expect(page.getByRole('tooltip').filter({hasText:'Следующий запуск:'})).toBeVisible();
+ await page.keyboard.press('Escape');
+ await row.getByRole('button',{name:'Другие действия · '+source.name}).click();
+ await expect(row.getByRole('button',{name:'Изменить',exact:true})).toBeVisible();
+ await row.getByRole('button',{name:'Изменить',exact:true}).click();
+ await expect(page).toHaveURL(/#\/sources\/fixture-source\/edit$/);
+ await expect(page.locator('.dashboard h1')).toHaveCount(1);
+});
+test('job row has no visible standalone run or edit buttons',async({page})=>{
+ await fixture(page);
+ await page.goto('/#/jobs');
+ await expect(page.getByText(job.name,{exact:true})).toBeVisible();
+ await expect(page.getByRole('button',{name:'Запустить сейчас'})).not.toBeVisible();
+ await expect(page.getByRole('button',{name:'Изменить',exact:true})).not.toBeVisible();
+ await page.getByRole('button',{name:'Другие действия · '+job.name}).click();
+ await expect(page.getByRole('button',{name:'Запустить сейчас'})).toBeVisible();
+ await expect(page.getByRole('button',{name:'Изменить',exact:true}).locator('svg')).toHaveCount(1);
+});
+
+test('run errors open saved diagnostic details without inventing log output',async({page})=>{
+ await fixture(page,{failedRuns:[{id:'run-1',task_id:job.id,state:'failed',started_at:'2026-12-11T12:00:00Z',finished_at:'2026-12-11T12:01:00Z',failure_code:'source_permission_denied',failure_stage:'capturing',failure_detail:'Проверьте права.\nSMB NTSTATUS: 0xC0000022',attempt:1,operation_id:'op-1'}]});
+ await page.goto('/#/runs');
+ await page.getByRole('button',{name:'Подробности ошибки'}).click();
+ const dialog=page.getByRole('dialog',{name:'Подробности ошибки'});
+ await expect(dialog).toContainText('SMB NTSTATUS: 0xC0000022');
+ await expect(dialog).toContainText('op-1');
+ await page.keyboard.press('Escape');
+ await expect(dialog).not.toBeVisible();
+});
+
+test('audit renders names, result, old metadata and details; filters by user',async({page})=>{
+ await fixture(page,{role:'auditor',auditEvents:[{id:2,at:'2026-12-11T12:00:00Z',actor:'opaque-user-123',action:'source.access_checked',resource:'opaque-source-456',details:{version:1,actor_name:'operator',actor_role:'administrator',object_kind:'source',object_name:'Обмен',result:'failed',status_code:'auth_failed'}},{id:1,at:'2026-12-10T12:00:00Z',actor:'old-id',action:'auth.login',resource:'session',details:{actor_name:'old-user',actor_role:'viewer',object_kind:'session',result:'success'}}]});
+ await page.goto('/#/audit');
+ await expect(page.getByRole('cell',{name:'Обмен Источник',exact:true})).toBeVisible();
+ await expect(page.getByRole('cell',{name:'Проверено подключение',exact:true})).toBeVisible();
+ await expect(page.getByRole('cell',{name:'Ошибка',exact:true})).toBeVisible();
+ await expect(page.getByText('opaque-user-123',{exact:true})).not.toBeVisible();
+ await page.getByPlaceholder('Имя или ID').fill('operator');
+ await expect(page.getByText('old-user',{exact:true})).not.toBeVisible();
+ await page.getByRole('button',{name:'Подробности события'}).click();
+ const d=page.getByRole('dialog',{name:'Подробности события'});
+ await expect(d).toContainText('opaque-source-456');await expect(d).toContainText('Ошибка входа');
+ await page.keyboard.press('Escape');
+ await expect(d).not.toBeVisible();
 });

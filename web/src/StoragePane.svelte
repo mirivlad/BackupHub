@@ -91,8 +91,8 @@
   return ()=>{clearInterval(poll);unregister();};
  });
 </script>
+<header class="workspace-header"><h1>{route.editor?'Новое хранилище':route.storageCheck?'Проверки хранилища':'Хранилища'}</h1><div class="storage-heading-actions">{#if route.editor||route.storageCheck}<button class="outline" onclick={()=>backTo()}>← Назад</button>{/if}<button class="outline" onclick={()=>void load()} disabled={busy}>Обновить</button>{#if canConfigure&&!route.editor&&!route.storageCheck}<button class="primary" onclick={()=>navigatePath('/storages/new')}>＋ Хранилище</button>{/if}</div></header>
 <section class="detail-card">
- <div class="storage-heading"><div><h2>{route.editor?'Новое хранилище':route.storageCheck?'Проверки хранилища':'Подключённые хранилища'}</h2><p class="secondary">{route.editor?'Выберите точку монтирования и каталог.':route.storageCheck?'История и расписания проверки целостности.':'Подключённые тома и доступное место для резервных копий.'}</p></div><div class="storage-heading-actions"><button class="outline" onclick={()=>void load()} disabled={busy}>Обновить диски</button>{#if canConfigure&&!route.editor&&!route.storageCheck}<button class="primary" onclick={()=>navigatePath('/storages/new')}>＋ Хранилище</button>{/if}</div></div>
  {#if error}<p class="error" role="alert">{error}</p>{/if}
  {#if notice}<p class="notice" role="status">{notice}</p>{/if}
  {#if !route.editor&&!route.storageCheck}
@@ -120,7 +120,6 @@
  {:else if !busy}<p class="secondary">Хранилище не найдено или недоступно.</p>
  {/if}
  {:else if route.editor&&canConfigure}
- <h3>Выбор расположения</h3>
  <p class="secondary">Выберите диск и каталог для сохранения резервных копий.</p>
  {#if mounts.length===0}
   <p class="secondary">Подходящих смонтированных томов нет. Подключи диск или сетевое хранилище в /mnt, /media, /backup, /backup2 либо /srv/backups.</p>
@@ -160,7 +159,7 @@
 <style>
  .storage-heading{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:12px}
  .storage-heading-actions{display:flex;flex-wrap:wrap;gap:8px}
- .storage-heading h2{margin:0 0 6px}.storage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:20px}
+.storage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:20px}
  .storage-item{display:grid;gap:7px;padding:13px;border:1px solid var(--line);border-radius:9px}.storage-item code{overflow-wrap:anywhere}.storage-item small{opacity:.75}
  .storage-status{display:flex;align-items:center;justify-content:space-between;gap:8px}
  .mount-list{display:flex;gap:9px;flex-wrap:wrap}.mount-list button{white-space:normal;text-align:left}

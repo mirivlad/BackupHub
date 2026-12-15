@@ -143,7 +143,6 @@
 <section class="snapshot-browser" aria-label="Просмотр содержимого резервной копии">
  <div class="browser-top">
   <div>
-   <div class="browser-kicker">СОДЕРЖИМОЕ СНИМКА</div>
    <h2>{snapshot.source_name}</h2>
    <p class="browser-subtitle">{formatDate(snapshot.created_at)} · Можно открывать папки и скачивать файлы без восстановления всего снимка</p>
    {#if snapshot.consistency==='metadata_incremental'}<p class="browser-subtitle">Инкрементальный по метаданным: проверка целостности не гарантирует обнаружение всех изменений источника.</p>{/if}
@@ -239,7 +238,6 @@
 
  .browser-top{display:flex;justify-content:space-between;align-items:flex-start;gap:15px}
  .browser-top h2{font-size:20px;margin:3px 0 3px;font-weight:700;line-height:1.3}
- .browser-kicker{color:#6283b6;font-size:10px;font-weight:800;letter-spacing:.1em}
  .browser-subtitle{font-size:12px;color:var(--muted,#64748b);margin:5px 0 0}
  .close-browser{flex-shrink:0;border:0;background:transparent;font-weight:650;color:#416ab1;cursor:pointer;font-size:13px;padding:6px}
  .close-browser span{font-size:19px;vertical-align:middle;margin-left:4px}

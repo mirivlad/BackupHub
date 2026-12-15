@@ -1,5 +1,6 @@
 <script lang="ts">
  import {onMount,tick,type Snippet} from 'svelte';
+ import NavIcon from './NavIcon.svelte';
  let {children,label='Другие действия'}:{children:Snippet;label?:string}=$props();
  let trigger:HTMLButtonElement;
  let panel:HTMLDivElement;
@@ -22,13 +23,13 @@
   return()=>{panel.removeEventListener('click',dismiss);window.removeEventListener('resize',dismiss);window.removeEventListener('scroll',dismiss,true);};
  });
 </script>
-<button type="button" class="outline more-trigger" aria-label={label} aria-expanded={opened} bind:this={trigger} onclick={()=>void toggle()}>Ещё ▾</button>
+<button type="button" class="outline more-trigger" aria-label={label} aria-expanded={opened} bind:this={trigger} onclick={()=>void toggle()} title={label}><NavIcon name="more" size={20}/></button>
 <div class="more-panel" popover="auto" bind:this={panel} ontoggle={toggled} role="group" aria-label={label}>
  {@render children()}
 </div>
 <style>
- .more-trigger{min-height:32px;padding:5px 10px}
+ .more-trigger{display:inline-flex;align-items:center;justify-content:center;min-height:34px;width:36px;padding:5px}
  .more-panel{position:fixed;inset:auto;margin:0;padding:6px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--text);box-shadow:0 6px 24px #13243b30;min-width:160px;max-width:calc(100vw - 16px)}
  .more-panel:popover-open{display:grid;gap:4px}
- .more-panel :global(button){display:block;width:100%;text-align:left;margin:0!important;padding:8px;white-space:normal}
+ .more-panel :global(button){display:flex;align-items:center;gap:9px;width:100%;text-align:left;margin:0!important;padding:8px;white-space:normal}
 </style>

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/mirivlad/BackupHub/internal/domain"
@@ -175,14 +176,18 @@ func (s *Scheduler) executeClaim(ctx context.Context, task Task) error {
 	}
 	finishCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := s.finish(finishCtx, task, current, state, code, s.now()); err != nil {
-		s.pendingFinishes.Store(task.RunID, pendingFinish{task, current, state, code, s.now()})
+	detail := AttemptFailureDetail(code, executeErr)
+	if code != "" {
+		slog.Warn("backup attempt failed", "job_id", task.ID, "run_id", task.RunID, "operation_id", task.OperationID, "stage", current, "error", code, "detail", detail)
+	}
+	if err := s.finish(finishCtx, task, current, state, code, detail, s.now()); err != nil {
+		s.pendingFinishes.Store(task.RunID, pendingFinish{task, current, state, code, detail, s.now()})
 		return fmt.Errorf("finish backup attempt %s: %w", task.RunID, err)
 	}
 	return executeErr
 }
 
-func (s *Scheduler) finish(ctx context.Context, t Task, stage, state domain.JobState, code string, now time.Time) error {
+func (s *Scheduler) finish(ctx context.Context, t Task, stage, state domain.JobState, code, detail string, now time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -194,13 +199,13 @@ func (s *Scheduler) finish(ctx context.Context, t Task, stage, state domain.JobS
 		t.OperationID, t.RunID).Scan(&stillRunning); err != nil || !stillRunning {
 		return err
 	}
-	if err = finishAttempt(ctx, tx, t, stage, state, code, now); err != nil {
+	if err = finishAttempt(ctx, tx, t, stage, state, code, detail, now); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func finishAttempt(ctx context.Context, tx *sql.Tx, t Task, stage, state domain.JobState, code string, now time.Time) error {
+func finishAttempt(ctx context.Context, tx *sql.Tx, t Task, stage, state domain.JobState, code, detail string, now time.Time) error {
 	operationState, operationCode := "completed", code
 	var ready, recovery, finished any
 	finished = now.Format(time.RFC3339Nano)
@@ -222,7 +227,7 @@ func finishAttempt(ctx context.Context, tx *sql.Tx, t Task, stage, state domain.
 	}
 	if !t.Recovering {
 		_, err := tx.ExecContext(ctx, `UPDATE schedule_runs SET state=?,finished_at=?,failure_code=?,failure_stage=?,
-			failure_detail=?,next_retry_unix=? WHERE id=?`, state, finished, code, stage, FailureDetail(code), ready, t.RunID)
+			failure_detail=?,next_retry_unix=? WHERE id=?`, state, finished, code, stage, detail, ready, t.RunID)
 		if err != nil {
 			return err
 		}
@@ -276,7 +281,7 @@ func (s *Scheduler) NextWake(ctx context.Context, cutoff time.Time) (*time.Time,
 type pendingFinish struct {
 	task         Task
 	stage, state domain.JobState
-	code         string
+	code, detail string
 	finishedAt   time.Time
 }
 
@@ -285,7 +290,7 @@ type pendingFinish struct {
 func (s *Scheduler) FlushFinishes(ctx context.Context) (retry bool) {
 	s.pendingFinishes.Range(func(key, value any) bool {
 		item := value.(pendingFinish)
-		if err := s.finish(ctx, item.task, item.stage, item.state, item.code, item.finishedAt); err != nil {
+		if err := s.finish(ctx, item.task, item.stage, item.state, item.code, item.detail, item.finishedAt); err != nil {
 			retry = true
 		} else {
 			s.pendingFinishes.Delete(key)

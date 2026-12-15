@@ -48,7 +48,7 @@ func (s *Scheduler) RecoverInterrupted(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	for _, run := range runs {
-		if err = finishAttempt(ctx, tx, run.task, run.stage, domain.JobInterrupted, "process_restart", now); err != nil {
+		if err = finishAttempt(ctx, tx, run.task, run.stage, domain.JobInterrupted, "process_restart", FailureDetail("process_restart"), now); err != nil {
 			return 0, err
 		}
 	}
