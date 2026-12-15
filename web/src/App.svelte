@@ -6,13 +6,12 @@
   import ServiceJournal from './ServiceJournal.svelte';
   import SettingsPane from './SettingsPane.svelte';
   import Workload from './Workload.svelte';
+ import AuditPane from './AuditPane.svelte';
 
   type User = { id: string; username: string; role: string };
   type SetupStatus = { setup_required: boolean };
   type Health = { service: string; version: string; build_commit?:string; backups_available: boolean; timestamp: string };
   type Identity = { instance_uuid: string; schema_version: number; production_ready: boolean };
-  type AuditEvent = { id: number; at: string; actor: string; action: string; resource: string };
-  type AuditList = { events: AuditEvent[] };
   type View = 'loading' | 'bootstrap' | 'login' | 'dashboard' | 'error';
 
   let view = $state<View>('loading');
@@ -84,7 +83,6 @@
   let user = $state<User | null>(null);
   let health = $state<Health | null>(null);
   let identity = $state<Identity | null>(null);
-  let events = $state<AuditEvent[]>([]);
 
   const roleName: Record<string, string> = {
     administrator: 'Администратор', backup_operator: 'Оператор копирования',
@@ -114,10 +112,7 @@
     const cookie = document.cookie.split('; ').find((value) => value.startsWith('backuphub_csrf='));
     return cookie ? decodeURIComponent(cookie.slice('backuphub_csrf='.length)) : '';
   }
-  function localDate(input: string): string {
-    const parsed = new Date(input);
-    return Number.isNaN(parsed.getTime()) ? input : parsed.toLocaleString('ru-RU');
-  }
+
   async function initialize() {
     busy = true; errorMessage = '';
     try {
@@ -162,10 +157,6 @@
     try {
       health = await request<Health>('/health');
       identity = await request<Identity>('/system/identity');
-      if (canAudit) {
-        const response = await request<AuditList>('/audit?limit=20');
-        events = response.events;
-      }
     } catch (err) { errorMessage = describeError(err); }
   }
   async function logout() {
@@ -175,7 +166,7 @@
       await fetch('/api/v1/auth/logout', {
         method: 'POST', credentials: 'same-origin', headers: { 'X-BackupHub-CSRF': csrfCookie() }
       }).then((response) => { if (!response.ok) throw new Error(`HTTP ${response.status}`); });
-      user = null; identity = null; events = []; viewState.clear();Object.assign(listState,{jobSearch:"",jobStatus:"",jobSourceFilter:"",jobStorageFilter:"",sourceSearch:"",sourceKindFilter:"",sourceAccessFilter:"",listOrder:"asc"});Object.assign(workloadState,{mode:"plan",day:0,hour:0,initialized:false}); commitRoute('/overview',{replace:true,force:true}); view = 'login';
+      user = null; identity = null; viewState.clear();Object.assign(listState,{jobSearch:"",jobStatus:"",jobSourceFilter:"",jobStorageFilter:"",sourceSearch:"",sourceKindFilter:"",sourceAccessFilter:"",listOrder:"asc"});Object.assign(workloadState,{mode:"plan",day:0,hour:0,initialized:false}); commitRoute('/overview',{replace:true,force:true}); view = 'login';
     } catch (err) { errorMessage = describeError(err); }
     finally { busy = false; }
   }
@@ -261,10 +252,7 @@
      {:else if activeTab==='workload'}
       <Workload onEditJob={isAdmin?editScheduledJob:undefined}/>
      {:else if activeTab==='audit' && canAudit}
-      <div class="workspace-header"><div><span class="eyebrow">БЕЗОПАСНОСТЬ</span><h1>События безопасности</h1><p class="secondary">Изменения конфигурации и действия пользователей.</p></div><button class="outline" onclick={()=>void refreshDashboard()}>Обновить</button></div>
-      <section class="detail-card">
-       {#if events.length===0}<p class="secondary">Пока нет событий.</p>{:else}<div class="table-scroll"><table><thead><tr><th>Время</th><th>Действие</th><th>Объект</th><th>Пользователь</th></tr></thead><tbody>{#each events as event(event.id)}<tr><td>{localDate(event.at)}</td><td>{event.action}</td><td>{event.resource}</td><td><code>{event.actor.slice(0,12)}</code></td></tr>{/each}</tbody></table></div>{/if}
-      </section>
+      <AuditPane/>
      {:else}
       <BackupPane {route} role={user?.role??''} onNavigate={navigate} navigatePath={commitRoute} {backTo} {registerGuard} onPageTitle={(value)=>pageTitle=value}/>
      {/if}

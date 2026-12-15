@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -240,6 +241,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	session, err := s.auth.Login(r.Context(), req.Username, req.Password)
 	if err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
+			if auditErr := s.auth.RecordFailedLogin(r.Context(), req.Username, r.RemoteAddr); auditErr != nil {
+				slog.Warn("unable to persist failed login audit event")
+			}
 			jsonResponse(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 			return
 		}
@@ -333,7 +337,16 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	events, err := s.auth.Audit(r.Context(), limit)
+	var before int64
+	if r.URL.Query().Has("before_id") {
+		n, err := strconv.ParseInt(r.URL.Query().Get("before_id"), 10, 64)
+		if err != nil || n < 1 {
+			jsonResponse(w, 400, map[string]string{"error": "invalid before_id"})
+			return
+		}
+		before = n
+	}
+	events, err := s.auth.AuditBefore(r.Context(), limit, before)
 	if err != nil {
 		jsonResponse(w, 500, map[string]string{"error": "audit unavailable"})
 		return

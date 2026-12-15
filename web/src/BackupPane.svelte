@@ -3,6 +3,8 @@
  import {viewState,listState,type Route,type Navigate,type SourceTab,type Section as AppSection} from './navigation';
  import StoragePane from './StoragePane.svelte';
  import ActionMenu from './ActionMenu.svelte';
+ import NavIcon from './NavIcon.svelte';
+ import StatusHint from './StatusHint.svelte';
  import CronRuleEditor from './CronRuleEditor.svelte';
  import SnapshotBrowser from './SnapshotBrowser.svelte';
  import {formatDuration} from './duration';
@@ -76,6 +78,13 @@
  let sourceJobs=$derived(jobs.filter(j=>j.source_id===sourceID));
  let totalCopies=$derived(summaries.reduce((n,s)=>n+s.count,0));
  let runs=$state<Run[]>([]);
+ let errorRun=$state<Run|null>(null);
+ let errorDialog:HTMLDialogElement;
+ let copiedError=$state('');
+ function showRunError(r:Run){errorRun=r;copiedError='';errorDialog.showModal();}
+ function runErrorText(r:Run){return ['Задание: '+(jobs.find(j=>j.id===r.task_id)?.name??r.task_id),'Начало: '+fmt(r.started_at),'Запуск: '+r.id,'Операция: '+(r.operation_id||'—'),'Попытка: '+r.attempt,'Этап: '+(r.failure_stage?stateLabel(r.failure_stage):'—'),'Код: '+(r.failure_code||'—'),'Диагностика: '+(r.failure_detail||'Подробная диагностика для этого запуска не сохранена.')].join('\n');}
+ async function copyRunError(){if(!errorRun)return;try{await navigator.clipboard.writeText(runErrorText(errorRun));copiedError='Скопировано';}catch{copiedError='Не удалось скопировать. Выделите текст вручную.';}}
+
  let activeSnapshot=$state<Snapshot|null>(null);
  let busy=$state(false);
  let runtimePolling=false;
@@ -444,6 +453,7 @@
   if(!loaded)return;
   untrack(()=>{
    if(routeKey===current.path)return;
+   if(errorDialog?.open)errorDialog.close();
    rememberFilters();routeKey=current.path;
    editing=false;editorBaseline='';editorUnavailable=false;error='';snapshotLoadError='';snapshotRouteRequest++;
    // Clear secret fields as soon as the editor is left.
@@ -477,17 +487,17 @@
 </script>
 
 <section class="work-area">
- <header class="workspace-header">
-  <div><span class="eyebrow">{section==='overview'?'ПАНЕЛЬ УПРАВЛЕНИЯ':'BACKUPHUB / УПРАВЛЕНИЕ'}</span>
-   <h1>{route.snapshotId?'Содержимое резервной копии':route.editor&&section!=='storages'?(route.editor==='new'?(section==='jobs'?'Новое задание':'Новый источник'):(section==='jobs'?'Редактирование задания':'Редактирование источника')):({overview:'Обзор',jobs:'Задания',sources:'Источники',storages:'Хранилища',history:'История копий',runs:'Журнал выполнения'} as Record<Section,string>)[section]}</h1>
-   <p class="secondary">{({overview:'Состояние резервного копирования на одной странице.',jobs:'Что, куда и когда копировать.',sources:'Серверы, базы данных и каталоги для резервирования.',storages:'Места хранения резервных копий.',history:'Снимки, файлы и восстановление.',runs:'Все запуски и результаты резервного копирования.'} as Record<Section,string>)[section]}</p>
+ {#if section!=='storages'||!loaded}<header class="workspace-header">
+  <div>
+   <h1>{route.snapshotId?'Содержимое резервной копии':route.storageCheck?'Проверки хранилища':route.editor&&section==='storages'?'Новое хранилище':route.editor&&section!=='storages'?(route.editor==='new'?(section==='jobs'?'Новое задание':'Новый источник'):(section==='jobs'?'Редактирование задания':'Редактирование источника')):({overview:'Обзор',jobs:'Задания',sources:'Источники',storages:'Хранилища',history:'История копий',runs:'Журнал выполнения'} as Record<Section,string>)[section]} {#if loaded&&!route.editor&&!route.sourceId&&!route.snapshotId&&!route.storageCheck}{#if section==='sources'}<span class="count">{visibleSources.length} / {sources.length}</span>{:else if section==='jobs'}<span class="count">{visibleJobs.length} / {jobs.length}</span>{:else if section==='runs'}<span class="count">{runs.length}</span>{/if}{/if}</h1>
+
   </div>
   <div class="heading-actions">
    {#if route.editor||route.snapshotId||route.sourceId||route.storageCheck}<button class="outline" disabled={saving} onclick={()=>backTo()}>← Назад</button>{/if}
    {#if !route.editor&&!route.snapshotId}<button class="outline" onclick={()=>void refresh()} disabled={busy}>Обновить</button>{/if}
    {#if canConfigure&&!route.editor&&!route.sourceId&&!route.snapshotId&&['sources','jobs'].includes(section)}<button class="primary" disabled={busy} onclick={()=>startNew(section as 'sources'|'jobs')}>＋ {section==='sources'?'Источник':'Задание'}</button>{/if}
   </div>
- </header>
+ </header>{/if}
  {#if error}<div class="error" role="alert">{error}</div>{/if}
  {#if notice}<div class="notice" role="status">{notice}</div>{/if}
  {#if !loaded}
@@ -520,7 +530,7 @@
  {:else if section==='sources'}
   {#if route.editor&&editing&&canConfigure}
    <section class="detail-card editor-card">
-    <div class="section-head"><h2>{editingSourceID?'Редактирование источника':'Новый источник'}</h2></div>
+
     <form class="form-grid" onsubmit={(e)=>{e.preventDefault();void saveSource();}}>
      <fieldset class="source-fields" disabled={busy}>
      <label>Название источника<input bind:value={sourceForm.name} maxlength="120" required placeholder="Документы"/></label>
@@ -642,11 +652,11 @@
     <section class="detail-card"><div class="section-head"><h2>Последние запуски источника (до 100)</h2></div>
      {#if !sourceRunsReady}<p>Журнал пока недоступен.</p>{:else if !sourceRuns.length}<p>Нет запусков.</p>{:else}
       <div class="table-scroll"><table><thead><tr><th>Начало</th><th>Задание</th><th>Результат</th><th>Длительность</th><th>Подробности</th></tr></thead><tbody>
-       {#each sourceRuns as r(r.id)}<tr><td>{fmt(r.started_at)}</td><td>{jobs.find(j=>j.id===r.task_id)?.name??r.task_id}</td><td><span class={'status '+runTone(r.state)}>{stateLabel(r.state)}</span></td><td>{runDuration(r)}</td><td>{r.failure_code?failureText(r.failure_code):''}{#if r.snapshot_id}<button class="text-button" onclick={()=>openRunSnapshot(r.snapshot_id!)}>Открыть снимок</button>{/if}</td></tr>{/each}
+       {#each sourceRuns as r(r.id)}<tr><td>{fmt(r.started_at)}</td><td>{jobs.find(j=>j.id===r.task_id)?.name??r.task_id}</td><td><span class={'status '+runTone(r.state)}>{stateLabel(r.state)}</span></td><td>{runDuration(r)}</td><td>{#if r.failure_code}{@render runFailure(r)}{/if}{#if r.snapshot_id}<button class="text-button" onclick={()=>openRunSnapshot(r.snapshot_id!)}>Открыть снимок</button>{/if}</td></tr>{/each}
       </tbody></table></div>{/if}
     </section>
    {:else}
-    <section class="detail-card"><h2>Свойства источника</h2><p>{sourceType(selectedSource.kind)} · {sourcePath(selectedSource)}</p><p>Пользователь: {selectedSource.username||'—'}</p>{#if ['smb','sftp'].includes(selectedSource.kind)}<p>Метод: {selectedSource.capture_mode==='mount_full'?'Прямой · полное чтение':selectedSource.capture_mode==='mount_incremental'?'Прямой · инкрементальный по метаданным':'Классический · временная копия'}</p>{#if selectedSource.capture_mode==='mount_incremental'}<p>Полное перечитывание: каждые {selectedSource.full_interval_days||7} дней</p>{/if}{#if selectedSource.kind==='smb'&&selectedSource.last_smb_dialect}<p>Последняя версия SMB: {selectedSource.last_smb_dialect}</p>{/if}{/if}<p>Доступ: <span class={'status '+accessTone(selectedSource.access_status)}>{accessLabel(selectedSource.access_status)}</span></p>
+    <section class="detail-card"><h2>Свойства источника</h2><p>{sourceType(selectedSource.kind)} · {sourcePath(selectedSource)}</p><p>Пользователь: {selectedSource.username||'—'}</p>{#if selectedSource.kind==='sftp'}<p>Ключ сервера: {selectedSource.host_key_fingerprint||'Запомнится при первом подключении'}</p>{/if}{#if ['smb','sftp'].includes(selectedSource.kind)}<p>Метод: {selectedSource.capture_mode==='mount_full'?'Прямой · полное чтение':selectedSource.capture_mode==='mount_incremental'?'Прямой · инкрементальный по метаданным':'Классический · временная копия'}</p>{#if selectedSource.capture_mode==='mount_incremental'}<p>Полное перечитывание: каждые {selectedSource.full_interval_days||7} дней</p>{/if}{#if selectedSource.kind==='smb'&&selectedSource.last_smb_dialect}<p>Последняя версия SMB: {selectedSource.last_smb_dialect}</p>{/if}{/if}<p>Доступ: <span class={'status '+accessTone(selectedSource.access_status)}>{accessLabel(selectedSource.access_status)}</span></p>
      {#if selectedSource.access_checked_at}<p class="secondary">Последняя проверка: {fmt(selectedSource.access_checked_at)}</p>{/if}
      {#if selectedSource.access_hint}<p class="secondary">{selectedSource.access_hint}</p>{/if}
      {#if canConfigure&&selectedSource.kind!=='recovered'}<div class="heading-actions"><button class="outline" disabled={busy} onclick={()=>void verifySavedSource(selectedSource!)}>{checkingSource?'Проверка…':'Проверить подключение'}</button><button class="outline" disabled={busy} onclick={()=>beginEditSource(selectedSource!)}>Изменить</button></div>{/if}
@@ -654,23 +664,21 @@
    {/if}
   {:else}
   <section class="detail-card">
-   <div class="section-head"><h2>Источники <span class="count">{visibleSources.length} / {sources.length}</span></h2></div>
+
    <div class="list-filters"><label>Поиск<input type="search" bind:value={sourceSearch} placeholder="Имя или путь источника"/></label><label>Тип<select bind:value={sourceKindFilter}><option value="">Все типы</option><option value="smb">SMB</option><option value="sftp">SFTP</option><option value="local">Локальный каталог</option><option value="postgres">PostgreSQL</option><option value="postgres_1c">PostgreSQL для 1С</option><option value="recovered">Восстановленные</option></select></label><label>Доступ<select bind:value={sourceAccessFilter}><option value="">Все состояния</option><option value="ok">Доступен</option><option value="error">Ошибка</option><option value="unknown">Не проверялся</option></select></label>{@render sortControl()}<button class="outline" onclick={()=>{sourceSearch='';sourceKindFilter='';sourceAccessFilter='';listOrder='asc';}}>Сбросить</button></div>
    {#if sources.length===0}<div class="empty-state"><strong>Источников пока нет</strong><p>Добавьте каталог, файловый сервер или базу данных.</p></div>
    {:else if !visibleSources.length}<p class="secondary">Нет источников по выбранным условиям.</p>
-   {:else}<div class="table-scroll"><table class="compact-table"><thead><tr><th>Источник</th><th>Доступ</th><th>Резервные копии</th><th>Актуальность</th><th>Действия</th></tr></thead><tbody>
-    {#each visibleSources as s(s.id)}<tr><td class="wrap-cell"><button class="text-button" onclick={()=>openSource(s.id)}>{s.name}</button><small class="subline">{sourceType(s.kind)} · {sourcePath(s)}</small>
+   {:else}<div class="table-scroll"><table class="compact-table source-table"><thead><tr><th>Источник</th><th>Доступ</th><th>Копии</th><th>Целостность</th><th>Актуальность</th><th>Запуск</th><th>Действия</th></tr></thead><tbody>
+    {#each visibleSources as s(s.id)}{@const summary=summaryFor(s.id)}{@const fresh=sourceFreshness(s.id)}
+    <tr><td class="wrap-cell"><button class="text-button" onclick={()=>openSource(s.id)}>{s.name}</button><small class="subline">{sourceType(s.kind)} · {sourcePath(s)}</small>
       {#if ['smb','sftp'].includes(s.kind)}<small class="subline">{s.capture_mode==='mount_full'?'Прямой · полное чтение':s.capture_mode==='mount_incremental'?'Прямой · инкрементальный':'Классический'}</small>{/if}
-      {#if s.kind==='smb' && s.capture_mode && s.capture_mode!=='staging'}<small class="subline">SMB: {s.smb_dialect==='auto'||!s.smb_dialect?'Авто':s.smb_dialect}{s.last_smb_dialect?' · последняя: '+s.last_smb_dialect:''}</small>{/if}
-      {#if s.kind==='sftp'}<small class="subline">{s.host_key_fingerprint?'Ключ сервера: '+s.host_key_fingerprint:'Ключ сервера запомнится при первом подключении'}</small>{/if}
      </td>
-     <td><span class={'status '+accessTone(s.access_status)} title={s.access_hint||''}>{accessLabel(s.access_status)}</span>
-      {#if s.access_checked_at}<small class="subline">{fmt(s.access_checked_at)}</small>{/if}
-      {#if s.access_hint&&s.access_status!=='ok'}<small class="subline">{s.access_hint}</small>{/if}
-     </td>
-     <td><button class="outline" onclick={()=>openSource(s.id)}>{copyButtonLabel(s.id)}</button><small class="subline">Последняя: {fmt(summaryFor(s.id)?.latest.created_at??'')}</small><small class="subline">Заданий: {jobs.filter(j=>j.source_id===s.id).length}</small><small class="subline">Целостность при записи:</small>{#if !summaryReady}—{:else if !summaryFor(s.id)}<span class="status warn-state">Нет копий</span>{:else if summaryFor(s.id)?.latest.verification==='data_sha256_verified'}<span class="status good-state">Проверено</span>{:else}<span class="status warn-state">Требует проверки</span>{/if}</td>
-     <td><span class={'status '+freshnessTone(sourceFreshness(s.id))}>{freshnessLabel(sourceFreshness(s.id))}</span><small class="subline">Следующий запуск: {fmt(nextSourceRun(s.id))}</small></td>
-     <td class="action-cell">{#if canConfigure&&s.kind!=='recovered'}<button class="text-button" disabled={busy} onclick={()=>void verifySavedSource(s)}>Проверить</button><button class="text-button" disabled={busy} onclick={()=>beginEditSource(s)}>Изменить</button>{/if}</td>
+     <td><StatusHint icon={s.access_status==='ok'?'check':s.access_status?'warning':'unknown'} tone={accessTone(s.access_status)} label={'Доступ: '+accessLabel(s.access_status)+(s.access_checked_at?' · '+fmt(s.access_checked_at):'')+(s.access_hint?' · '+s.access_hint:'')}/></td>
+     <td><button class="outline copy-icon" title={copyButtonLabel(s.id)+' · Последняя: '+fmt(summary?.latest?.created_at??'')+' · Заданий: '+jobs.filter(j=>j.source_id===s.id).length} aria-label={copyButtonLabel(s.id)} onclick={()=>openSource(s.id)}><NavIcon name="archive" size={18}/>{summaryReady?(summary?.count??0):'—'}</button></td>
+     <td><StatusHint icon={!summaryReady?'unknown':summary?.latest?.verification==='data_sha256_verified'?'check':'warning'} tone={!summaryReady?'muted':summary?.latest?.verification==='data_sha256_verified'?'good-state':'warn-state'} label={'Целостность при записи: '+(!summaryReady?'Не определена':!summary?'Нет копий':summary.latest?.verification==='data_sha256_verified'?'Проверено':'Требует проверки')}/></td>
+     <td><StatusHint icon={fresh==='current'?'check':fresh==='pending'?'clock':fresh==='missing'||fresh==='overdue'?'warning':'unknown'} tone={freshnessTone(fresh)} label={'Актуальность: '+freshnessLabel(fresh)}/></td>
+     <td><StatusHint icon="clock" tone="muted" label={'Следующий запуск: '+fmt(nextSourceRun(s.id))}/></td>
+     <td class="action-cell">{#if canConfigure&&s.kind!=='recovered'}<ActionMenu label={'Другие действия · '+s.name}><button class="text-button" disabled={busy} onclick={()=>void verifySavedSource(s)}><NavIcon name="check" size={16}/>Проверить</button><button class="text-button" disabled={busy} onclick={()=>beginEditSource(s)}><NavIcon name="edit" size={16}/>Изменить</button></ActionMenu>{/if}</td>
     </tr>{/each}
    </tbody></table></div>{/if}
   </section>
@@ -678,7 +686,7 @@
  {:else if section==='jobs'}
   {#if route.editor&&editing&&canConfigure}
    <section class="detail-card editor-card">
-    <div class="section-head"><h2>{editingJobID?'Редактирование задания':'Новое задание'}</h2></div>
+
     {#if sources.length===0||availableStorages.length===0}
      <div class="empty-state"><strong>Нужны источник и доступное хранилище</strong>
       <p>Добавьте источник и укажите, куда сохранять резервные копии.</p>
@@ -729,7 +737,7 @@
    </section>
   {:else}
   <section class="detail-card">
-   <div class="section-head"><h2>Задания резервного копирования <span class="count">{visibleJobs.length} / {jobs.length}</span></h2></div>
+
    <div class="list-filters"><label>Поиск<input type="search" bind:value={jobSearch} placeholder="Имя задания или источника"/></label><label>Состояние<select bind:value={jobStatus}><option value="">Все состояния</option><option value="scheduled">По расписанию</option><option value="running">Выполняется</option><option value="retry">Ожидает повтора</option><option value="queued">В очереди / операция</option><option value="paused">Пауза</option></select></label><label>Источник<select bind:value={jobSourceFilter}><option value="">Все источники</option>{#each sources as s(s.id)}<option value={s.id}>{s.name}</option>{/each}</select></label><label>Хранилище<select bind:value={jobStorageFilter}><option value="">Все хранилища</option>{#each storages as st(st.id)}<option value={st.id}>{st.name}</option>{/each}</select></label>{@render sortControl()}<button class="outline" onclick={()=>{jobSearch='';jobStatus='';jobSourceFilter='';jobStorageFilter='';listOrder='asc';}}>Сбросить</button></div>
    {#if jobs.length===0}<div class="empty-state"><strong>Заданий пока нет</strong><p>Создайте задание, выберите источник, хранилище и расписание.</p></div>
    {:else if !visibleJobs.length}<p class="secondary">Нет заданий по выбранным условиям.</p>
@@ -748,28 +756,28 @@
        <small class="subline">Выполняется: {elapsed(activeRun(j)!.started_at)}</small>
       {/if}
      </td>
-     <td class="action-cell">
+     <td class="action-cell"><div class="row-actions">
       <button class="outline" onclick={()=>void goToSource(j.source_id)}>{copyButtonLabel(j.source_id)}</button>
+      {#if canConfigure||canRun}<ActionMenu label={'Другие действия · '+j.name}>
       {#if canRun}
        {#if j.next_retry}
-        <button class="text-button" onclick={()=>void changeRetry(j,false)} disabled={busy||!j.enabled}>Повторить сейчас</button>
+        <button class="text-button" onclick={()=>void changeRetry(j,false)} disabled={busy||!j.enabled}><NavIcon name="retry" size={16}/>Повторить сейчас</button>
        {:else}
-        <button class="text-button" onclick={()=>void jobAction(j.id,'run')} disabled={busy||!j.enabled||j.running||j.manual_queued||!!j.operation_id}>Запустить сейчас</button>
+        <button class="text-button" onclick={()=>void jobAction(j.id,'run')} disabled={busy||!j.enabled||j.running||j.manual_queued||!!j.operation_id}><NavIcon name="play" size={16}/>Запустить сейчас</button>
        {/if}
       {/if}
-      {#if canConfigure}<button class="text-button" onclick={()=>beginEditJob(j)} disabled={busy||j.running||!!j.operation_id}>Изменить</button>
+      {#if canConfigure}<button class="text-button" onclick={()=>beginEditJob(j)} disabled={busy||j.running||!!j.operation_id}><NavIcon name="edit" size={16}/>Изменить</button>
       {/if}
-      {#if canConfigure||(canRun&&j.next_retry)}<ActionMenu label={'Другие действия · '+j.name}>
-       {#if canRun&&j.next_retry}<button class="text-button" onclick={()=>void changeRetry(j,true)} disabled={busy}>Отменить ожидающий повтор</button>{/if}
-       {#if canConfigure}<button class="text-button" onclick={()=>void jobAction(j.id,j.enabled?'pause':'resume')} disabled={busy}>{j.enabled?'Пауза':'Включить'}</button>{/if}
-      </ActionMenu>{/if}</td>
+       {#if canRun&&j.next_retry}<button class="text-button" onclick={()=>void changeRetry(j,true)} disabled={busy}><NavIcon name="cancel" size={16}/>Отменить ожидающий повтор</button>{/if}
+       {#if canConfigure}<button class="text-button" onclick={()=>void jobAction(j.id,j.enabled?'pause':'resume')} disabled={busy} ><NavIcon name={j.enabled?'pause':'play'} size={16}/>{j.enabled?'Пауза':'Включить'}</button>{/if}
+      </ActionMenu>{/if}</div></td>
     </tr>{/each}</tbody></table></div>{/if}
   </section>
   {/if}
  {:else if section==='storages'}
   <StoragePane onCreated={refresh} {canConfigure} {canRun} {route} {navigatePath} {backTo} registerGuard={setStorageGuard}/>
  {:else if section==='runs'}
-  <section class="detail-card"><div class="section-head"><h2>Последние запуски <span class="count">{runs.length}</span></h2></div>
+  <section class="detail-card">
    {#if runs.length===0}<div class="empty-state"><strong>Журнал пуст</strong><p>Результаты запусков появятся здесь.</p></div>
    {:else}<div class="table-scroll"><table><thead><tr><th>Начало</th><th>Задание</th><th>Результат</th><th>Завершение</th><th>Длительность</th><th>Подробности</th></tr></thead><tbody>
     {#each runs as r(r.id)}
@@ -783,8 +791,7 @@
       <td>{runDuration(r)}</td>
       <td class="run-detail">
        {#if r.failure_code}
-        {r.failure_detail||failureText(r.failure_code)}
-        {#if r.failure_stage}<small class="subline">{stateLabel(r.failure_stage)}</small>{/if}
+        {@render runFailure(r)}
        {/if}
        {#if r.operation_failure==='retry_exhausted'||r.operation_failure==='retry_cancelled'}
         <small class="subline">{failureText(r.operation_failure)}</small>
@@ -804,13 +811,16 @@
  {:else if section==='history'}
   {@render snapshotList(true)}
  {/if}
+<dialog class="run-error-dialog" bind:this={errorDialog} aria-labelledby="run-error-title" onclose={()=>{errorRun=null;copiedError='';}}>
+ {#if errorRun}<h2 id="run-error-title">Подробности ошибки</h2><pre>{runErrorText(errorRun)}</pre><p class="secondary">Показана сохранённая безопасная диагностика. Сырой stderr и секреты в журнал запусков не записываются.</p>
+ <div class="form-actions"><button class="outline" onclick={()=>void copyRunError()}>Копировать</button><button class="primary" onclick={()=>errorDialog.close()}>Закрыть</button></div>{#if copiedError}<p role="status">{copiedError}</p>{/if}{/if}
+ </dialog>
 </section>
 
 <style>
  .work-area{display:grid;gap:22px}
  .workspace-header{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;margin-bottom:3px}
  .workspace-header h1{margin:7px 0 6px}
- .workspace-header p{margin:0}
  .heading-actions,.form-actions,.quick-links{display:flex;flex-wrap:wrap;gap:9px;align-items:center}
  .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px}
  .metric{background:#fff;border:1px solid var(--line);border-radius:15px;padding:22px;display:flex;flex-direction:column;gap:11px;box-shadow:var(--shadow)}
@@ -868,8 +878,18 @@
  .list-filters{display:flex;flex-wrap:wrap;gap:12px;align-items:end;margin-bottom:16px}
  .list-filters label{display:grid;gap:5px;font-size:12px;min-width:120px;flex:1}
  .list-filters label:first-child{min-width:min(100%,210px);flex:2}
+ .run-error-dialog{width:min(660px,calc(100vw - 32px));max-height:85vh;border:1px solid var(--line);border-radius:14px;padding:24px;color:var(--text);background:white}
+ .run-error-dialog::backdrop{background:#12203988}
+ .run-error-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;padding:14px;background:#f4f6fb;border-radius:8px;font-size:12px}
+ .run-failure{display:flex;align-items:center;gap:6px;white-space:normal}
+ .run-info{display:inline-flex;align-items:center;justify-content:center;min-height:30px;padding:5px 7px}
+ .row-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+ .copy-icon{display:inline-flex;align-items:center;gap:7px;min-height:32px;padding:5px 9px}
+ .source-table td:not(:first-child),.source-table th:not(:first-child){text-align:center;vertical-align:middle;white-space:nowrap}
+ .source-table td.action-cell{min-width:64px}
+ .source-table td{padding-top:10px;padding-bottom:10px}
  .compact-table th{position:sticky;top:0;z-index:1}
- .table-scroll:has(.compact-table){max-height:68vh;overflow:auto}
+ .table-scroll:has(.compact-table){overflow:auto}
  .compact-table th,.compact-table td{white-space:normal;vertical-align:top}
  .compact-table td:first-child{min-width:150px;overflow-wrap:anywhere}
  .compact-table td.action-cell{min-width:135px}
@@ -882,7 +902,7 @@
 
 {#snippet snapshotList(global:boolean)}
  <section class="detail-card">
-  <div class="section-head"><h2>Снимки <span class="count">{snapshotTotal}</span></h2></div>
+  {#if !global}<div class="section-head"><h2>Снимки <span class="count">{snapshotTotal}</span></h2></div>{/if}
   <div class="snapshot-filters">
    {#if global}<label>Источник<select value={historySource} onchange={(e)=>{historySource=e.currentTarget.value;applyFilters();}}><option value="">Все источники</option>{#each sources as s(s.id)}<option value={s.id}>{s.name}</option>{/each}</select></label>{/if}
    <label>Хранилище<select value={repositoryFilter} onchange={(e)=>{repositoryFilter=e.currentTarget.value;applyFilters();}}><option value="">Все хранилища</option>{#each storages as st(st.id)}<option value={st.id}>{st.name}</option>{/each}</select></label>
@@ -906,3 +926,5 @@
 {/snippet}
 
 {#snippet sortControl()}<label>Сортировка<select bind:value={listOrder}><option value="asc">Название А–Я</option><option value="desc">Название Я–А</option></select></label>{/snippet}
+
+{#snippet runFailure(r:Run)}<span class="run-failure">{failureText(r.failure_code||'')}<button class="outline run-info" type="button" aria-label="Подробности ошибки" title="Подробности ошибки" onclick={()=>showRunError(r)}><NavIcon name="info" size={17}/></button></span>{/snippet}

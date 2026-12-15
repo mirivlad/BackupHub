@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/mirivlad/BackupHub/internal/audit"
 	"log/slog"
 	"net/http"
 	"os"
@@ -232,7 +233,17 @@ func (s *Service) Download(ctx context.Context, id string, selections []string, 
 	return repo.zipSelection(ctx, snap.ResticID, snap.Root, selections, w)
 }
 func (s *Service) Audit(ctx context.Context, actor, action, resource string) {
-	_, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO audit_events(occurred_at,actor,action,resource,metadata_json) VALUES(?,?,?,?,?)`, time.Now().UTC().Format(time.RFC3339Nano), actor, action, resource, `{}`)
+	s.AuditWithStatus(ctx, actor, action, resource, "")
+}
+func (s *Service) AuditWithStatus(ctx context.Context, actor, action, resource, status string) {
+	tx, err := s.catalog.DB.BeginTx(ctx, nil)
+	if err == nil {
+		defer tx.Rollback()
+		err = audit.Write(ctx, tx, actor, action, resource, status, "", "")
+		if err == nil {
+			err = tx.Commit()
+		}
+	}
 	if err != nil {
 		slog.Error("unable to persist audit event", "error", safeFailure(err))
 	}

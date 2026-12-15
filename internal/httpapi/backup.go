@@ -272,7 +272,7 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			fail(err)
 			return
 		}
-		s.backup.Audit(r.Context(), user.ID, "source.access_checked", path[1])
+		s.backup.AuditWithStatus(r.Context(), user.ID, "source.access_checked", path[1], result.Status)
 		jsonResponse(w, 200, result)
 		return
 	}

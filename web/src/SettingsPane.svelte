@@ -38,7 +38,7 @@
  onMount(()=>{const dirty=()=>ready&&selected!==saved;const unregister=registerGuard(()=>!busy&&(!dirty()||window.confirm('Есть несохранённые изменения. Покинуть страницу без сохранения?')),dirty);void load();return unregister;});
 </script>
 <section class="settings-workspace">
- <div class="heading"><div><span class="eyebrow">НАСТРОЙКИ СИСТЕМЫ</span><h1>Настройки BackupHub</h1><p class="secondary">Параметры этого экземпляра сервера.</p></div></div>
+ <div class="heading"><div><h1>Настройки</h1></div></div>
  <section class="detail-card">
   <h2>Хранение резервных копий</h2>
   <p class="secondary">Как создавать новые репозитории Restic по умолчанию?</p>
