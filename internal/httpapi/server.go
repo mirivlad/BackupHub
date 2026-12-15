@@ -21,7 +21,7 @@ import (
 	"github.com/mirivlad/BackupHub/internal/vault"
 )
 
-const Version = "0.7.2"
+const Version = "0.7.3"
 
 // BuildCommit is resolved from the actual executable, not from web assets.
 func BuildCommit() string {

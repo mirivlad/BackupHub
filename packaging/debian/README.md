@@ -1,6 +1,6 @@
-# BackupHub Debian package (v0.7.2)
+# BackupHub Debian package (v0.7.3)
 
-`sudo apt install ./backuphub_0.7.2_amd64.deb` creates the
+`sudo apt install ./backuphub_0.7.3_amd64.deb` creates the
 dedicated unprivileged system user `backuphub`, initializes state under
 `/var/lib/backuphub`, installs the Go daemon, Svelte UI, an HTTPS service and
 a **separate** root-owned socket-activated `backuphub-storage` helper. Neither
@@ -31,7 +31,7 @@ retain their selected capture mode (classic if unset), paths and credentials; se
 
 Export an [offline recovery kit](../../docs/recovery.md) and copy the kit to a
 separate system. Verify the new package checksum and install it with
-`sudo apt install ./backuphub_0.7.2_amd64.deb`. BackupHub migrates the existing
+`sudo apt install ./backuphub_0.7.3_amd64.deb`. BackupHub migrates the existing
 catalog to schema v16 if necessary and uses the configured storage paths and keys. Existing
 file-tree snapshots are eligible for restore checks.
 
