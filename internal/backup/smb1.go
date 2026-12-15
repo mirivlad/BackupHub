@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/mirivlad/BackupHub/internal/scheduler"
 	"io"
 	"io/fs"
 	"net"
@@ -31,6 +32,10 @@ func smb1Command(ctx context.Context, settings Settings, password string, operat
 	if err != nil {
 		return nil, nil, "", errors.New("SMB1 requires setpriv to run the legacy client without daemon capabilities")
 	}
+	domain, user, err := splitSMBUsername(settings.Username)
+	if err != nil {
+		return nil, nil, "", err
+	}
 	if strings.ContainsAny(settings.Username, "%\x00\r\n") || strings.ContainsAny(password, "\x00\r\n") {
 		return nil, nil, "", errors.New("invalid SMB1 username or password")
 	}
@@ -48,7 +53,10 @@ func smb1Command(ctx context.Context, settings Settings, password string, operat
 	}
 	args := []string{"--no-new-privs", "--ambient-caps=-all", "--inh-caps=-all", "--", binary,
 		"-s", "/dev/null", "-d", "0", "-t", connectSeconds(ctx), "-E", "-p", port, "-m", "NT1", "--option=client min protocol=NT1",
-		"--use-kerberos=off", "--client-protection=sign", "--user=" + settings.Username, "//" + host + "/" + settings.Share}
+		"--use-kerberos=off", "--client-protection=sign", "--user=" + user, "//" + host + "/" + settings.Share}
+	if domain != "" {
+		args = append(args, "--workgroup="+domain)
+	}
 	if remote != "" {
 		args = append(args, "-D", remote)
 	}
@@ -124,15 +132,22 @@ func unpackSMB1Tar(ctx context.Context, stream io.Reader, remote, target string)
 		switch header.Typeflag {
 		case tar.TypeDir:
 			err = os.MkdirAll(dest, 0700)
+			if err != nil {
+				err = stagingFailure(ctx, err)
+			}
 		case tar.TypeReg:
+			noteCapturePath(ctx, name)
 			err = copyFile(ctx, dest, reader, os.FileMode(header.Mode)|0600, header.ModTime)
-			count++
-			size += header.Size
+			if err == nil {
+				noteCaptureFile(ctx)
+				count++
+				size += header.Size
+			}
 		default:
 			err = errors.New("SMB1 archive contains a link or an unsupported special object")
 		}
 		if err != nil {
-			return count, size, err
+			return count, size, &scheduler.FileFailure{Path: name, Err: err}
 		}
 	}
 }

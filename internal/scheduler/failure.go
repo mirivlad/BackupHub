@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/hirochachacha/go-smb2/v2/x/protocol"
 	"github.com/pkg/sftp"
@@ -25,6 +26,35 @@ type BackupFailure struct {
 
 func (e *BackupFailure) Error() string { return e.Err.Error() }
 func (e *BackupFailure) Unwrap() error { return e.Err }
+
+// FileFailure records an explicitly selected source-relative path, not an
+// arbitrary connector error string or credential-bearing URI.
+type FileFailure struct {
+	Path string
+	Err  error
+}
+
+func (e *FileFailure) Error() string { return e.Err.Error() }
+func (e *FileFailure) Unwrap() error { return e.Err }
+
+// AttemptProgressError is a typed snapshot of observed counters, not a
+// statement about how many new bytes were stored in the repository.
+type AttemptProgressError struct {
+	Err                                                  error
+	CaptureFiles, CaptureBytes, ResticFiles, ResticBytes uint64
+	CapturePath, ResticPath, Dialect                     string
+	CaptureAt, ResticAt                                  time.Time
+}
+
+func (e *AttemptProgressError) Error() string { return e.Err.Error() }
+func (e *AttemptProgressError) Unwrap() error { return e.Err }
+func displayPath(path string) string {
+	name := []rune(path)
+	if len(name) > 4096 {
+		name = append(name[:4096], '…')
+	}
+	return fmt.Sprintf("%q", string(name))
+}
 
 func failureCode(err error) string {
 	var failure *BackupFailure
@@ -72,6 +102,10 @@ func FailureDetail(code string) string {
 		return "Источник временно недоступен."
 	case "storage_unavailable":
 		return "Целевое хранилище недоступно."
+	case "source_name_too_long":
+		return "Имя или путь не помещается на файловой системе. Файл не пропущен. Для SMB проверьте совместимость прямого режима; автоматический повтор не устранит ограничение."
+	case "staging_write_failed":
+		return "Не удалось записать временную копию на локальном диске. Проверьте права и файловую систему."
 	case "storage_full":
 		return "Недостаточно места на целевом диске."
 	case "network_unavailable":
@@ -113,6 +147,34 @@ func AttemptFailureDetail(code string, err error) string {
 		return detail
 	}
 	var parts []string
+	var file *FileFailure
+	if errors.As(err, &file) && file.Path != "" {
+		parts = append(parts, "Путь источника: "+displayPath(file.Path))
+	}
+	var progress *AttemptProgressError
+	if errors.As(err, &progress) {
+		if progress.CapturePath != "" || !progress.CaptureAt.IsZero() {
+			parts = append(parts, fmt.Sprintf("Чтение источника: файлов %d, байт %d", progress.CaptureFiles, progress.CaptureBytes))
+			if progress.CapturePath != "" {
+				parts = append(parts, "Последний файл: "+displayPath(progress.CapturePath))
+			}
+			if !progress.CaptureAt.IsZero() {
+				parts = append(parts, "Последний прогресс: "+progress.CaptureAt.Format(time.RFC3339Nano))
+			}
+		}
+		if progress.ResticPath != "" || !progress.ResticAt.IsZero() {
+			parts = append(parts, fmt.Sprintf("Прогресс Restic (логический): файлов %d, байт %d", progress.ResticFiles, progress.ResticBytes))
+			if progress.ResticPath != "" {
+				parts = append(parts, "Последний файл Restic: "+displayPath(progress.ResticPath))
+			}
+			if !progress.ResticAt.IsZero() {
+				parts = append(parts, "Последний прогресс Restic: "+progress.ResticAt.Format(time.RFC3339Nano))
+			}
+		}
+		if progress.Dialect != "" {
+			parts = append(parts, "SMB dialect: "+progress.Dialect)
+		}
+	}
 	var smb *protocol.ResponseError
 	if errors.As(err, &smb) {
 		parts = append(parts, fmt.Sprintf("SMB NTSTATUS: 0x%08X", smb.Code))

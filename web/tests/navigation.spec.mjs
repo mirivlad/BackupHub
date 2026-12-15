@@ -217,3 +217,16 @@ test('audit renders names, result, old metadata and details; filters by user',as
  await page.keyboard.press('Escape');
  await expect(d).not.toBeVisible();
 });
+
+test('long filename failure has a specific label and safe path details',async({page})=>{
+ const name='я'.repeat(127)+'.pdf';
+ await fixture(page,{failedRuns:[{id:'run-long',task_id:job.id,state:'failed',started_at:'2026-12-11T12:00:00Z',finished_at:'2026-12-11T12:01:00Z',failure_code:'source_name_too_long',failure_stage:'capturing',failure_detail:'Путь источника: '+name+'; errno: 36; Чтение источника: файлов 120, байт 123456',attempt:1,operation_id:'op-long'}]});
+ await page.goto('/#/runs');
+ await expect(page.getByText('Имя или путь слишком длинные',{exact:true})).toBeVisible();
+ await page.getByRole('button',{name:'Подробности ошибки'}).click();
+ const d=page.getByRole('dialog',{name:'Подробности ошибки'});
+ await expect(d).toContainText(name);
+ await expect(d).toContainText('errno: 36');
+ await expect(d).toContainText('op-long');
+ await expect(d).toContainText('байт 123456');
+});

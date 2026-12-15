@@ -17,7 +17,10 @@ import (
 	"github.com/mirivlad/BackupHub/internal/storagehelper"
 )
 
-func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(domain.JobState) error) error {
+func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(domain.JobState) error) (result error) {
+	stats := &attemptProgress{}
+	parent = context.WithValue(parent, attemptProgressKey{}, stats)
+	defer func() { result = stats.failure(result) }()
 	ctx, stop := s.watchOperation(parent)
 	defer stop()
 	reportPhase := report
@@ -119,6 +122,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 			return sourceFailure(ctx, e)
 		}
 		root, cleanup = lease.Path(), lease.Close
+		noteAttemptDialect(ctx, lease.SMBDialect())
 		checkMount = func() error {
 			if e := lease.Check(); e != nil {
 				return fmt.Errorf("%w: %v", scheduler.ErrSourceUnavailable, e)
@@ -187,7 +191,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 	if err = destination.verifySnapshot(ctx, native); err != nil {
 		if ctx.Err() == nil {
 			slog.WarnContext(ctx, "restic snapshot verification failed", "run_id", t.RunID,
-				"job_id", t.ID, "repository_id", repoID, "detail", err)
+				"job_id", t.ID, "repository_id", repoID, "detail", scheduler.AttemptFailureDetail("restic_verification_failed", err))
 		}
 		return s.resticFailure(ctx, t.RepositoryID, "restic_verification_failed", err)
 	}

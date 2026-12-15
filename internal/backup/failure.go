@@ -23,7 +23,7 @@ var (
 )
 
 func backupFailure(ctx context.Context, code string, err error) *scheduler.BackupFailure {
-	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+	if code != "source_name_too_long" && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
 		code = "operation_timeout"
 		err = errors.Join(err, context.DeadlineExceeded)
 	}
@@ -33,13 +33,21 @@ func backupFailure(ctx context.Context, code string, err error) *scheduler.Backu
 func sourceFailure(ctx context.Context, err error) *scheduler.BackupFailure {
 	var selected *scheduler.BackupFailure
 	if errors.As(err, &selected) {
-		return selected
+		return &scheduler.BackupFailure{Code: selected.Code, Err: err}
 	}
 	code := "source_configuration"
 	message := strings.ToLower(err.Error())
-	var netErr net.Error
+	var netOp *net.OpError
+	var dnsErr *net.DNSError
+	var errno syscall.Errno
+	var pathErr *fs.PathError
 	var smb *protocol.ResponseError
 	var sftpStatus *sftp.StatusError
+	// PathError.Error includes the filename, which can itself contain
+	// words such as "connection reset". Classify typed errors by their cause.
+	if errors.As(err, &pathErr) || errors.As(err, &errno) {
+		message = ""
+	}
 	smbCode := uint32(0)
 	if errors.As(err, &smb) {
 		smbCode = smb.Code
@@ -49,6 +57,8 @@ func sourceFailure(ctx context.Context, err error) *scheduler.BackupFailure {
 		sftpCode = sftpStatus.Code
 	}
 	switch {
+	case errors.Is(err, syscall.ENAMETOOLONG), smbCode == 0xc0000106:
+		code = "source_name_too_long"
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT),
 		containsFailure(message, "no space left on device", "disk quota exceeded"):
 		code = "storage_full"
@@ -66,12 +76,28 @@ func sourceFailure(ctx context.Context, err error) *scheduler.BackupFailure {
 	case errors.Is(err, scheduler.ErrSourceUnavailable), errors.Is(err, fs.ErrNotExist), smbCode == 0xc00000cc, smbCode == 0xc0000034, smbCode == 0xc000003a, sftpCode == 2,
 		containsFailure(message, "bad_network_name", "object_name_not_found", "object_path_not_found"):
 		code = "source_unavailable"
-	case errors.As(err, &netErr), errors.Is(err, net.ErrClosed), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNABORTED),
+		errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.ENETDOWN), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.EHOSTDOWN), errors.Is(err, syscall.EPIPE),
+		errors.As(err, &dnsErr), errors.As(err, &netOp), errors.Is(err, net.ErrClosed), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
 		errors.Is(err, sftp.ErrSSHFxConnectionLost), errors.Is(err, sftp.ErrSSHFxNoConnection), sftpCode == 6, sftpCode == 7,
 		containsFailure(message, "connection refused", "connection reset", "network is unreachable", "no route to host", "server closed the connection", "ssl syscall error: eof detected", "could not receive data from server", "lost connection", "connection to server was lost", "connection unexpectedly closed", "nt_status_connection_disconnected", "nt_status_io_timeout", "broken pipe", "could not translate host name", "transport is closing"):
 		code = "network_unavailable"
 	case containsFailure(message, "refusing incomplete snapshot", "capture is incomplete"):
 		code = "capture_failed"
+	}
+	return backupFailure(ctx, code, err)
+}
+
+// stagingFailure distinguishes local destination I/O from reading a source.
+func stagingFailure(ctx context.Context, err error) error {
+	code := "staging_write_failed"
+	switch {
+	case errors.Is(err, syscall.ENAMETOOLONG):
+		code = "source_name_too_long"
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		code = "storage_full"
+	case errors.Is(err, syscall.EIO), errors.Is(err, syscall.EROFS), errors.Is(err, syscall.ESTALE), errors.Is(err, syscall.ENODEV):
+		code = "storage_unavailable"
 	}
 	return backupFailure(ctx, code, err)
 }
@@ -96,6 +122,11 @@ func resticStageFailure(ctx context.Context, code string, err error) *scheduler.
 	err = resticLockError(err)
 	message := strings.ToLower(err.Error())
 	var exit *exec.ExitError
+	// Restic exit 3 is incomplete *source* reading, not a bad repository
+	// password merely because stderr contains "permission denied".
+	if code == "restic_partial_backup" && errors.As(err, &exit) && exit.ExitCode() == 3 {
+		return backupFailure(ctx, code, err)
+	}
 	switch {
 	case errors.Is(err, errResticRepositoryLocked):
 		code = "restic_repository_locked"

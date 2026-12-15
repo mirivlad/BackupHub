@@ -132,3 +132,9 @@ npm run build --prefix web
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o dist/backuphub ./cmd/backuphub
 sh packaging/debian/build.sh
 ```
+
+### Socket activation during upgrade
+
+The incoming package's preinst stops the daemon gracefully before replacing its executable, then stops the socket units and helpers. Configuration reloads systemd, clears failed units, starts both sockets, and only then starts the daemon. A helper is launched through its socket, never as an ordinary restarted service. Installation errors are not suppressed. Plan upgrades after active jobs finish; shutdown interrupts in-flight jobs using the existing recovery ledger.
+
+For a broken listener on an older package, stop the daemon first, stop both socket units, stop both helper services, reload systemd, clear failed units, start both sockets and then start the daemon. Do not remove repository data or master keys. The new package performs this sequence automatically; test it on a disposable systemd runner before deployment.

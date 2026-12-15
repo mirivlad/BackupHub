@@ -184,6 +184,8 @@ func TestPermanentFailuresAndZeroRetries(t *testing.T) {
 		stop bool
 	}{
 		{"source_authentication_failed", "source_authentication_failed", false},
+		{"source_name_too_long", "source_name_too_long", false},
+		{"staging_write_failed", "staging_write_failed", false},
 		{"repository_integrity", "repository_integrity", false},
 		{"restic_repository_locked", "restic_repository_locked", false},
 		{"operation_timeout", "retry_exhausted", true},

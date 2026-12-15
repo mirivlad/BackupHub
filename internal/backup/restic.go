@@ -427,15 +427,19 @@ func (r *repository) treeBackupWithRead(ctx context.Context, root, sourceID stri
 	var files, bytes, discoveredFiles, discoveredBytes uint64
 	for scanner.Scan() {
 		var line struct {
-			MessageType string `json:"message_type"`
-			SnapshotID  string `json:"snapshot_id"`
-			FilesDone   uint64 `json:"files_done"`
-			BytesDone   uint64 `json:"bytes_done"`
-			TotalFiles  uint64 `json:"total_files"`
-			TotalBytes  uint64 `json:"total_bytes"`
+			MessageType  string   `json:"message_type"`
+			SnapshotID   string   `json:"snapshot_id"`
+			FilesDone    uint64   `json:"files_done"`
+			BytesDone    uint64   `json:"bytes_done"`
+			TotalFiles   uint64   `json:"total_files"`
+			TotalBytes   uint64   `json:"total_bytes"`
+			CurrentFiles []string `json:"current_files"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &line) != nil {
 			continue
+		}
+		if line.MessageType == "status" {
+			noteResticProgress(ctx, root, line.FilesDone, line.BytesDone, line.CurrentFiles)
 		}
 		if line.MessageType == "summary" {
 			snapshot = line.SnapshotID

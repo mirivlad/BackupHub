@@ -2,7 +2,6 @@
 Description=BackupHub restricted remote read-only mount helper
 Requires=backuphub-remote.socket
 After=backuphub-remote.socket
-PartOf=backuphub.service
 
 [Service]
 Type=simple
@@ -29,8 +28,7 @@ DevicePolicy=closed
 DeviceAllow=/dev/fuse rw
 KillMode=mixed
 TimeoutStopSec=60s
-Restart=on-failure
-RestartSec=5s
+Restart=no
 
 [Install]
 Also=backuphub-remote.socket

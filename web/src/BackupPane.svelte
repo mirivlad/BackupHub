@@ -10,7 +10,7 @@
  import {formatDuration} from './duration';
  import {checkDate,restoreCheckLabel,checkTone,type CheckStatus} from './verification';
  type Section='overview'|'jobs'|'sources'|'storages'|'history'|'runs';
- type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;database:string;access_status?:string;access_hint?:string;access_checked_at?:string;auth_method?:string;host_key_fingerprint?:string;capture_mode?:string;full_interval_days?:number;smb_dialect?:string;last_smb_dialect?:string;};
+ type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;domain?:string;database:string;access_status?:string;access_hint?:string;access_checked_at?:string;auth_method?:string;host_key_fingerprint?:string;capture_mode?:string;full_interval_days?:number;smb_dialect?:string;last_smb_dialect?:string;};
  type Storage={id:string;name:string;path:string;free_bytes:number;status:string;password_mode:string};
  type Profile={mode:'interval'|'daily'|'weekly'|'cron';interval_value:number;interval_unit:string;days_of_week:string;hour:number;minute:number;timezone:string;first_run:string;cron_expression?:string};
  type Job={id:string;name:string;source_id:string;source_name:string;repository_id:string;schedule:Profile;enabled:boolean;next_run:string;last_copy?:string;copy_due?:string;copy_status?:string;running:boolean;manual_queued:boolean;current_state?:string; retry_count:number; retry_interval_minutes:number; operation_id?:string; attempt?:number; next_retry?:string; wait_reason?:string; reconciling?:boolean};
@@ -99,7 +99,7 @@
  let previewError=$state('');
 
  let checkingSource=$state(false);
- let sourceForm=$state({name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',clear_password:false,capture_mode:'staging',full_interval_days:7,smb_dialect:'auto'});
+ let sourceForm=$state({name:'',kind:'smb',host:'',share:'',path:'',username:'',domain:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',clear_password:false,capture_mode:'staging',full_interval_days:7,smb_dialect:'auto'});
  let jobForm=$state({name:'',source_id:'',repository_id:'',retry_count:3,retry_interval_minutes:30});
  let scheduleForm=$state({mode:'daily' as 'daily'|'weekly'|'interval'|'cron',time:'02:00',startDate:'',timezone:'UTC',interval:7,unit:'days',weekdays:[1,2,3,4,5] as number[]});
  const weekdays=[{id:1,label:'Пн'},{id:2,label:'Вт'},{id:3,label:'Ср'},{id:4,label:'Чт'},{id:5,label:'Пт'},{id:6,label:'Сб'},{id:0,label:'Вс'}];
@@ -163,6 +163,8 @@
    retry_exhausted:'Лимит повторов исчерпан',
    retry_cancelled:'Ожидающий повтор отменён',
    network_unavailable:'Соединение с источником прервано',
+   source_name_too_long:'Имя или путь слишком длинные',
+   staging_write_failed:'Ошибка записи временной копии',
    operation_timeout:'Истекло время ожидания подключения или передачи данных',
    storage_full:'Недостаточно места на целевом диске',
    repository_integrity:'Нарушена целостность репозитория',
@@ -199,7 +201,7 @@
   editing=true;previewTimes=[];previewError='';
   if(kind==='sources'){
    editingSourceID=null;
-   sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',clear_password:false,capture_mode:'staging',full_interval_days:7,smb_dialect:'auto'};
+   sourceForm={name:'',kind:'smb',host:'',share:'',path:'',username:'',domain:'',password:'',database:'',auth_method:'password',private_key:'',key_passphrase:'',clear_password:false,capture_mode:'staging',full_interval_days:7,smb_dialect:'auto'};
   }else{
    editingJobID=null;jobForm={name:'',source_id:'',repository_id:'',retry_count:3,retry_interval_minutes:30};
    const date=new Date();date.setDate(date.getDate()+1);scheduleForm={mode:'daily',time:'02:00',startDate:[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-'),timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC',interval:7,unit:'days',weekdays:[1,2,3,4,5]};
@@ -208,7 +210,7 @@
  }
  function initializeSource(s:Source){
   editing=true;editingSourceID=s.id;
-  sourceForm={name:s.name,kind:s.kind==='smb1'?'smb':s.kind,host:s.host,share:s.share,path:s.path,username:s.username,password:'',database:s.database,auth_method:s.auth_method||'password',private_key:'',key_passphrase:'',clear_password:false,capture_mode:s.capture_mode||'staging',full_interval_days:s.full_interval_days||7,smb_dialect:s.smb_dialect||'auto'};
+  sourceForm={name:s.name,kind:s.kind==='smb1'?'smb':s.kind,host:s.host,share:s.share,path:s.path,username:s.domain&&s.username.startsWith(s.domain+'\\')?s.username.slice(s.domain.length+1):s.username,domain:s.domain||'',password:'',database:s.database,auth_method:s.auth_method||'password',private_key:'',key_passphrase:'',clear_password:false,capture_mode:s.capture_mode||'staging',full_interval_days:s.full_interval_days||7,smb_dialect:s.smb_dialect||'auto'};
  }
  function initializeJob(j:Job){
   editing=true;editingJobID=j.id;previewTimes=[];previewError='';
@@ -388,7 +390,7 @@
    }
    if(!['smb','sftp'].includes(payload.kind)){payload.capture_mode='';payload.full_interval_days=0;}
    if(payload.capture_mode!=='mount_incremental')payload.full_interval_days=0;
-   if(payload.kind!=='smb')payload.smb_dialect='';
+   if(payload.kind!=='smb'){payload.smb_dialect='';payload.domain='';}
    const opts=jsonBody(payload);
    saved=await api<Source>(editingID?'/sources/'+encodeURIComponent(editingID):'/sources',editingID?{...opts,method:'PUT'}:opts);
    // Save remains possible for offline sources. On failure keep the editor
@@ -537,6 +539,7 @@
      <label>Тип источника<select bind:value={sourceForm.kind}><option value="smb">Сетевая папка SMB</option><option value="sftp">Сервер Linux · SSH/SFTP</option><option value="local">Локальный каталог</option><option value="postgres">PostgreSQL</option><option value="postgres_1c">Postgres Pro для 1С</option></select></label>
      {#if sourceForm.kind!=='local'}
       <label>Адрес сервера<input bind:value={sourceForm.host} required placeholder="server.example.com"/></label>
+      {#if sourceForm.kind==='smb'}<label>Домен (необязательно)<input bind:value={sourceForm.domain} autocomplete="off" placeholder="OFFICE"/></label>{/if}
       <label>Пользователь<input bind:value={sourceForm.username} autocomplete="off" required/></label>
       {#if sourceForm.kind==='sftp'}
        <label class="full">Способ входа

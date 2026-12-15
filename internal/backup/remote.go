@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/hirochachacha/go-smb2/v2"
-	smbauth "github.com/hirochachacha/go-smb2/v2/auth"
+	"github.com/mirivlad/BackupHub/internal/scheduler"
 	"github.com/pkg/sftp"
 )
 
@@ -42,7 +42,7 @@ func copyFile(ctx context.Context, target string, src io.Reader, mode os.FileMod
 	}
 	file, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return err
+		return stagingFailure(ctx, err)
 	}
 	copyErr := func() error {
 		buf := make([]byte, 256*1024)
@@ -52,8 +52,9 @@ func copyFile(ctx context.Context, target string, src io.Reader, mode os.FileMod
 			}
 			n, readErr := src.Read(buf)
 			if n > 0 {
+				noteCaptureBytes(ctx, n)
 				if _, err := file.Write(buf[:n]); err != nil {
-					return err
+					return stagingFailure(ctx, err)
 				}
 				noteProgress(ctx)
 			}
@@ -76,20 +77,20 @@ func copyFile(ctx context.Context, target string, src io.Reader, mode os.FileMod
 	}
 	if syncErr != nil {
 		_ = os.Remove(target)
-		return syncErr
+		return stagingFailure(ctx, syncErr)
 	}
 	if closeErr != nil {
 		_ = os.Remove(target)
-		return closeErr
+		return stagingFailure(ctx, closeErr)
 	}
 	// chmod does not grant more permissions than the original mode. ACL/xattr
 	// cannot be fully preserved over every protocol and are not advertised.
 	if err := os.Chmod(target, mode.Perm()); err != nil {
-		return err
+		return stagingFailure(ctx, err)
 	}
 	if !modified.IsZero() {
 		if err := os.Chtimes(target, modified, modified); err != nil {
-			return err
+			return stagingFailure(ctx, err)
 		}
 	}
 	return nil
@@ -101,8 +102,13 @@ func withSMBDirectory(ctx context.Context, c Settings, password string, legacy f
 		cancelDial()
 		return errors.New("missing SMB host")
 	}
+	credentials, err := smbCredentials(c, password)
+	if err != nil {
+		cancelDial()
+		return err
+	}
 	dialer := &smb2.Dialer{
-		Credentials:           smbauth.NTLMCredential{User: c.Username, Password: password},
+		Credentials:           credentials,
 		RequireMessageSigning: true,
 		TransportDialer:       smbProgressDialer{ctx},
 	}
@@ -110,6 +116,7 @@ func withSMBDirectory(ctx context.Context, c Settings, password string, legacy f
 	cancelDial()
 	if err != nil {
 		if trySMB1(ctx, c.Host, err) {
+			noteAttemptDialect(ctx, "1.0")
 			return legacy()
 		}
 		return fmt.Errorf("SMB connection failed: %w", err)
@@ -162,12 +169,13 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 			switch {
 			case entry.IsDir():
 				if err := os.MkdirAll(local, 0700); err != nil {
-					return err
+					return &scheduler.FileFailure{Path: rel, Err: stagingFailure(ctx, err)}
 				}
 				return nil
 			case entry.Type()&fs.ModeSymlink != 0:
 				return errors.New("SMB contains a symbolic link/reparse point: use a capable connector; refusing incomplete snapshot")
 			case entry.Type().IsRegular():
+				noteCapturePath(ctx, rel)
 				source, err := fsys.Open(full)
 				if err != nil {
 					return err
@@ -180,12 +188,13 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 				err = copyFile(ctx, local, source, stat.Mode(), stat.ModTime())
 				closeErr := source.Close()
 				if err != nil {
-					return err
+					return &scheduler.FileFailure{Path: rel, Err: err}
 				}
 				if closeErr != nil {
 					return closeErr
 				}
 				files++
+				noteCaptureFile(ctx)
 				return nil
 			default:
 				return errors.New("SMB contains an unsupported special object; refusing incomplete snapshot")
@@ -275,7 +284,7 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 					return errors.New("SFTP source contains symlink; explicit symlink preservation is required before this source can be backed up")
 				case info.IsDir():
 					if err = os.MkdirAll(localPath, 0700); err != nil {
-						return err
+						return &scheduler.FileFailure{Path: nextRel, Err: stagingFailure(ctx, err)}
 					}
 					if err = visit(remotePath, nextRel); err != nil {
 						return err
@@ -287,6 +296,7 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 						return err
 					}
 				case info.Mode().IsRegular():
+					noteCapturePath(ctx, nextRel)
 					f, openErr := remote.Open(remotePath)
 					if openErr != nil {
 						return openErr
@@ -294,12 +304,13 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 					err = copyFile(ctx, localPath, f, info.Mode(), info.ModTime())
 					closeErr := f.Close()
 					if err != nil {
-						return err
+						return &scheduler.FileFailure{Path: nextRel, Err: err}
 					}
 					if closeErr != nil {
 						return closeErr
 					}
 					files++
+					noteCaptureFile(ctx)
 				default:
 					return errors.New("SFTP contains unsupported special object; refusing incomplete snapshot")
 				}
