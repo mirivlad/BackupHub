@@ -18,7 +18,7 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
   duration_ms:run.finished_at?Math.max(0,Date.parse(run.finished_at)-Date.parse(run.started_at)):undefined,
   attempts:run.attempt,failure_code:run.failure_code,failure_reason:run.failure_detail,operation_id:run.operation_id,
   next_attempt_at:run.next_retry,retry_pending:run.operation_state==='waiting',notes:run.notes,
-  freed_bytes:null,prune_freed_bytes:null
+  reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null
  }));
  function journalPage(q){
   let list=[...journalBase];
@@ -359,34 +359,34 @@ test('unified execution journal supports filters, sorting, pagination and state 
    job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
    created_at:new Date(baseTime+i*3600000).toISOString(),started_at:new Date(baseTime+i*3600000).toISOString(),
    finished_at:new Date(baseTime+i*3600000+i*1000).toISOString(),duration_ms:i*1000,attempts:1,
-   freed_bytes:null,prune_freed_bytes:null});
+   reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null});
  }
  journalItems.push({id:'retention-1',type:'retention',kind:'retention',state:'passed',trigger:'manual',
   job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
   created_at:'2026-12-20T10:00:00Z',started_at:'2026-12-20T10:00:00Z',finished_at:'2026-12-20T10:00:02Z',duration_ms:2000,
   planned_delete:2,deleted_count:2,not_deleted:0,skipped_count:0,failed_count:0,
   items:[{snapshot_id:'fixture-old-snapshot',state:'done'},{snapshot_id:'fixture-older-snapshot',state:'done'}],
-  prune_run_id:'prune-auto',prune_state:'passed',prune_freed_bytes:123456,prune_attempts:1,
-  detail:'Удалено снимков: 2 из запланированных 2 (не удалено: 0).',freed_bytes:null});
+  prune_run_id:'prune-auto',prune_state:'passed',prune_reported_blobs:3,prune_reported_size:'1.250 MiB',prune_attempts:1,
+  detail:'Удалено снимков: 2 из запланированных 2 (не удалено: 0).',reported_blobs:null,reported_size:null});
  journalItems.push({id:'prune-auto',type:'prune',kind:'prune',state:'passed',trigger:'manual',origin:'retention',
   repository_id:'primary',repository_name:storage.name,created_at:'2026-12-20T10:00:02Z',started_at:'2026-12-20T10:00:02Z',
   finished_at:'2026-12-20T10:00:05Z',duration_ms:3000,
-  retention_run_id:'retention-1',retention_job_id:job.id,freed_bytes:123456,prune_freed_bytes:null,
-  detail:'Restic prune завершён без ошибок. Фактически освобождено: 123456 байт.'});
+  retention_run_id:'retention-1',retention_job_id:job.id,reported_blobs:3,reported_size:'1.250 MiB',prune_reported_blobs:null,prune_reported_size:null,
+  detail:'Restic prune завершён без ошибок. Restic сообщил (total prune): 3 блобов / 1.250 MiB.'});
  journalItems.push({id:'check-1',type:'check',kind:'data',state:'failed',trigger:'scheduled',
   repository_id:'primary',repository_name:storage.name,created_at:'2026-12-20T11:00:00Z',started_at:'2026-12-20T11:00:00Z',
   finished_at:'2026-12-20T11:00:04Z',duration_ms:4000,failure_reason:'Restic обнаружил повреждение репозитория.',
-  detail:'Restic обнаружил повреждение репозитория.',freed_bytes:null,prune_freed_bytes:null});
+  detail:'Restic обнаружил повреждение репозитория.',reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null});
  journalItems.push({id:'restore-1',type:'restore',kind:'restore',state:'passed',trigger:'manual',
   source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
   created_at:'2026-12-20T12:00:00Z',started_at:'2026-12-20T12:00:00Z',finished_at:'2026-12-20T12:00:01Z',duration_ms:1000,
   snapshot_id:'fixture-snapshot',selection:'report.txt',files:2,bytes:1234,
-  detail:'Восстановлено файлов: 2; байт: 1234.',freed_bytes:null,prune_freed_bytes:null});
+  detail:'Восстановлено файлов: 2; байт: 1234.',reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null});
  journalItems.push({id:'backup-wait',type:'backup',kind:'backup',state:'waiting',trigger:'manual',
   job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
   created_at:'2026-12-20T13:00:00Z',started_at:'2026-12-20T13:00:00Z',next_attempt_at:'2026-12-20T13:15:00Z',attempts:1,
   retry_pending:true,notes:'Автоматически снята устаревшая блокировка Restic: процесс Restic на этом узле не запущен.',
-  freed_bytes:null,prune_freed_bytes:null});
+  reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null});
  await fixture(page,{journalItems});
  await page.goto('/#/runs');
  await expect(page.getByRole('heading',{level:1,name:'Журнал выполнения'})).toBeVisible();
@@ -405,7 +405,7 @@ test('unified execution journal supports filters, sorting, pagination and state 
  await expect(page.getByText('fixture-old-snapshot',{exact:true})).toBeVisible();
  await expect(page.getByRole('button',{name:'Проверки хранилища'})).toBeVisible();
  await expect(page.locator('.linked-maintenance')).toContainText('завершён');
- await expect(page.locator('.linked-maintenance')).toContainText('КиБ');
+ await expect(page.locator('.linked-maintenance')).toContainText('Restic total prune: 3 блобов / 1.250 MiB');
 
  await page.getByLabel('Тип операции',{exact:true}).selectOption('prune');
  await expect(page.locator('tbody tr')).toHaveCount(1);

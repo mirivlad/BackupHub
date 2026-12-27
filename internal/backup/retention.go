@@ -91,7 +91,8 @@ type RetentionRun struct {
 	PruneRunID         string          `json:"prune_run_id,omitempty"`
 	PruneState         string          `json:"prune_state,omitempty"`
 	PruneOrigin        string          `json:"prune_origin,omitempty"`
-	PruneFreedBytes    *int64          `json:"prune_freed_bytes"`
+	PruneReportedBlobs *int64          `json:"prune_reported_blobs"`
+	PruneReportedSize  *string         `json:"prune_reported_size"`
 	PruneAttempts      int             `json:"prune_attempts,omitempty"`
 	PruneNextAttemptAt *time.Time      `json:"prune_next_attempt_at,omitempty"`
 	Items              []RetentionItem `json:"items"`
@@ -120,7 +121,8 @@ type PruneRun struct {
 	NextAttemptAt  *time.Time `json:"next_attempt_at,omitempty"`
 	Attempts       int        `json:"attempts,omitempty"`
 	RetryPending   bool       `json:"retry_pending,omitempty"`
-	FreedBytes     *int64     `json:"freed_bytes"`
+	ReportedBlobs  *int64     `json:"reported_blobs"`
+	ReportedSize   *string    `json:"reported_size"`
 	Detail         string     `json:"detail"`
 	Notes          string     `json:"notes,omitempty"`
 }
@@ -575,13 +577,14 @@ func (s *Service) loadRetentionRun(ctx context.Context, q retentionQueryer, id s
 	var encoded string
 	var created int64
 	var started, finished, nextAttempt, pruneNext sql.NullInt64
-	var pruneFreed sql.NullInt64
+	var pruneBlobs sql.NullInt64
+	var pruneSize sql.NullString
 	err := q.QueryRowContext(ctx, `SELECT r.id,r.job_id,r.repository_id,r.source_id,r.trigger,r.state,r.policy_json,r.created_at,
 		r.started_at,r.finished_at,r.planned_delete,r.deleted_count,r.detail,r.attempts,r.next_attempt_at,r.notes,
-		COALESCE(r.prune_run_id,''),COALESCE(p.state,''),COALESCE(p.origin,''),p.freed_bytes,COALESCE(p.attempts,0),p.next_attempt_at
+		COALESCE(r.prune_run_id,''),COALESCE(p.state,''),COALESCE(p.origin,''),p.reported_blobs,p.reported_size,COALESCE(p.attempts,0),p.next_attempt_at
 		FROM retention_runs r LEFT JOIN prune_runs p ON p.id=r.prune_run_id WHERE r.id=?`, id).Scan(&run.ID, &run.JobID, &run.RepositoryID, &run.SourceID, &run.Trigger, &run.State, &encoded,
 		&created, &started, &finished, &run.PlannedDelete, &run.DeletedCount, &run.Detail, &run.Attempts, &nextAttempt, &run.Notes,
-		&run.PruneRunID, &run.PruneState, &run.PruneOrigin, &pruneFreed, &run.PruneAttempts, &pruneNext)
+		&run.PruneRunID, &run.PruneState, &run.PruneOrigin, &pruneBlobs, &pruneSize, &run.PruneAttempts, &pruneNext)
 	if err != nil {
 		return run, err
 	}
@@ -590,9 +593,13 @@ func (s *Service) loadRetentionRun(ctx context.Context, q retentionQueryer, id s
 	run.FinishedAt = unixMillisPointer(finished)
 	run.NextAttemptAt = unixMillisPointer(nextAttempt)
 	run.PruneNextAttemptAt = unixMillisPointer(pruneNext)
-	if pruneFreed.Valid {
-		value := pruneFreed.Int64
-		run.PruneFreedBytes = &value
+	if pruneBlobs.Valid {
+		value := pruneBlobs.Int64
+		run.PruneReportedBlobs = &value
+	}
+	if pruneSize.Valid {
+		value := pruneSize.String
+		run.PruneReportedSize = &value
 	}
 	if err = json.Unmarshal([]byte(encoded), &run.Policy); err != nil {
 		return run, err
@@ -731,7 +738,7 @@ func (s *Service) StoragePruneRuns(ctx context.Context, repositoryID string) ([]
 
 func (s *Service) pruneRuns(ctx context.Context, where string, limit int, args ...any) ([]PruneRun, error) {
 	rows, err := s.catalog.DB.QueryContext(ctx, `SELECT id,repository_id,trigger,origin,COALESCE(retention_run_id,''),state,
-		created_at,started_at,finished_at,next_attempt_at,attempts,retry_pending,freed_bytes,detail,notes
+		created_at,started_at,finished_at,next_attempt_at,attempts,retry_pending,reported_blobs,reported_size,detail,notes
 		FROM prune_runs WHERE `+where+` ORDER BY created_at DESC,id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
@@ -741,10 +748,11 @@ func (s *Service) pruneRuns(ctx context.Context, where string, limit int, args .
 	for rows.Next() {
 		var run PruneRun
 		var created int64
-		var started, finished, nextAttempt, freed sql.NullInt64
+		var started, finished, nextAttempt, reportedBlobs sql.NullInt64
+		var reportedSize sql.NullString
 		var retry int
 		if err = rows.Scan(&run.ID, &run.RepositoryID, &run.Trigger, &run.Origin, &run.RetentionRunID, &run.State,
-			&created, &started, &finished, &nextAttempt, &run.Attempts, &retry, &freed, &run.Detail, &run.Notes); err != nil {
+			&created, &started, &finished, &nextAttempt, &run.Attempts, &retry, &reportedBlobs, &reportedSize, &run.Detail, &run.Notes); err != nil {
 			return nil, err
 		}
 		run.CreatedAt = time.UnixMilli(created).UTC()
@@ -752,9 +760,13 @@ func (s *Service) pruneRuns(ctx context.Context, where string, limit int, args .
 		run.FinishedAt = unixMillisPointer(finished)
 		run.NextAttemptAt = unixMillisPointer(nextAttempt)
 		run.RetryPending = retry != 0
-		if freed.Valid {
-			value := freed.Int64
-			run.FreedBytes = &value
+		if reportedBlobs.Valid {
+			value := reportedBlobs.Int64
+			run.ReportedBlobs = &value
+		}
+		if reportedSize.Valid {
+			value := reportedSize.String
+			run.ReportedSize = &value
 		}
 		out = append(out, run)
 	}

@@ -236,6 +236,9 @@ func (s *Service) runRetention(ctx context.Context) {
 	defer ticker.Stop()
 	active := 0
 	for ctx.Err() == nil {
+		if err := s.reconcilePendingPrunes(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("cannot reconcile pending prune maintenance", "error", "catalog unavailable")
+		}
 		if err := s.enqueueDueRetentions(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("cannot schedule retention", "error", err)
 		}
@@ -776,12 +779,12 @@ func (s *Service) executeRetentionLocked(parent context.Context, runID string) {
 	if deleted > 0 {
 		pruneID, pruneErr := s.schedulePruneAfterRetention(context.Background(), run.RepositoryID, run.ID, run.Trigger)
 		if pruneErr != nil || pruneID == "" {
-			detail += " Автоматический prune не удалось поставить в очередь; повторите очистку вручную."
+			detail += " Автоматический prune будет поставлен в очередь при сверке обслуживания."
 			if pruneErr != nil {
 				slog.Warn("cannot schedule automatic prune after retention", "run_id", run.ID, "error", "catalog unavailable")
 			}
 		} else {
-			detail += " Автоматический prune поставлен в очередь (освобождение места выполняется отдельно)."
+			detail += " Автоматический prune поставлен в очередь (показатели очистки выполняются отдельно)."
 		}
 	}
 	if err = s.finishRetentionRun(run.ID, "passed", detail); err != nil {
@@ -824,7 +827,7 @@ func (s *Service) finishRetentionFailure(parent context.Context, run RetentionRu
 	}
 	detail := safeRetentionDetail(failure.Error())
 	if pruneID, pruneErr := s.schedulePruneAfterRetention(context.Background(), run.RepositoryID, run.ID, run.Trigger); pruneErr != nil {
-		detail += " Не удалось сохранить задачу автоматического prune."
+		detail += " Автоматический prune будет поставлен в очередь при сверке обслуживания."
 		slog.Warn("cannot schedule automatic prune after retention failure", "run_id", run.ID, "error", "catalog unavailable")
 	} else if pruneID != "" {
 		detail += " Автоматический prune поставлен в очередь после завершения незаконченных изменений."
@@ -855,15 +858,16 @@ func (s *Service) executePrune(parent context.Context, runID string) {
 		FROM prune_runs WHERE id=?`, runID).Scan(&repositoryID, &origin, &attempts); err != nil {
 		return
 	}
-	finishWithBackground := func(state, detail string, retryPending bool, nextAttempt any, freed any) {
+	finishWithBackground := func(state, detail string, retryPending bool, nextAttempt, reportedBlobs, reportedSize any) {
 		finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer finishCancel()
 		finishedAt := any(nil)
 		if state != "queued" {
 			finishedAt = time.Now().UnixMilli()
 		}
-		_, _ = s.catalog.DB.ExecContext(finishCtx, `UPDATE prune_runs SET state=?,finished_at=?,detail=?,retry_pending=?,next_attempt_at=?,freed_bytes=?
-			WHERE id=?`, state, finishedAt, safeRetentionDetail(detail), retentionBoolInt(retryPending), nextAttempt, freed, runID)
+		_, _ = s.catalog.DB.ExecContext(finishCtx, `UPDATE prune_runs SET state=?,finished_at=?,detail=?,retry_pending=?,
+			next_attempt_at=?,reported_blobs=?,reported_size=? WHERE id=?`,
+			state, finishedAt, safeRetentionDetail(detail), retentionBoolInt(retryPending), nextAttempt, reportedBlobs, reportedSize, runID)
 	}
 	repo, err := s.repositoryFor(ctx, repositoryID)
 	if err != nil {
@@ -874,19 +878,19 @@ func (s *Service) executePrune(parent context.Context, runID string) {
 			next = time.Now().UTC().Add(pruneRetryDelay(attempts)).UnixMilli()
 			detail += " Повтор запланирован."
 		}
-		finishWithBackground("failed", detail, retryPending, next, nil)
+		finishWithBackground("failed", detail, retryPending, next, nil, nil)
 		s.Audit(context.Background(), "", "storage.prune_failed", repositoryID)
 		slog.Warn("BackupHub prune failed", "run_id", runID, "repository_id", repositoryID, "error", detail)
 		return
 	}
-	before, beforeErr := repositorySize(repo.path)
-	if _, err = repo.run(ctx, nil, "prune"); err != nil {
+	output, err := repo.run(ctx, nil, "prune", "-v")
+	if err != nil {
 		if parent.Err() != nil {
 			if origin != "manual" {
-				finishWithBackground("queued", "Служба остановила prune; очистка будет повторена автоматически.", false, nil, nil)
+				finishWithBackground("queued", "Служба остановила prune; очистка будет повторена автоматически.", false, nil, nil, nil)
 				s.Audit(context.Background(), "", "storage.prune_interrupted", repositoryID)
 			} else {
-				finishWithBackground("interrupted", "Служба остановила prune. Повторите запуск после проверки состояния репозитория.", false, nil, nil)
+				finishWithBackground("interrupted", "Служба остановила prune. Повторите запуск после проверки состояния репозитория.", false, nil, nil, nil)
 				s.Audit(context.Background(), "", "storage.prune_interrupted", repositoryID)
 			}
 			return
@@ -909,24 +913,20 @@ func (s *Service) executePrune(parent context.Context, runID string) {
 			next = time.Now().UTC().Add(delay).UnixMilli()
 			detail += " Повтор запланирован."
 		}
-		finishWithBackground("failed", detail, retryPending, next, nil)
+		finishWithBackground("failed", detail, retryPending, next, nil, nil)
 		s.Audit(context.Background(), "", "storage.prune_failed", repositoryID)
 		slog.Warn("BackupHub prune failed", "run_id", runID, "repository_id", repositoryID, "error", detail)
 		return
 	}
-	after, afterErr := repositorySize(repo.path)
-	var freed any
-	freedNote := "Объём освобождённого места неизвестен."
-	if beforeErr == nil && afterErr == nil {
-		value := before - after
-		if value < 0 {
-			value = 0
-		}
-		freed = value
-		freedNote = fmt.Sprintf("Фактически освобождено: %d байт.", value)
+	reportedBlobs, reportedSize := parseResticPruneReport(output)
+	var blobsArg, sizeArg any
+	reportNote := "Показатели Restic (total prune) недоступны: неизвестно."
+	if reportedBlobs != nil && reportedSize != nil {
+		blobsArg, sizeArg = *reportedBlobs, *reportedSize
+		reportNote = fmt.Sprintf("Restic сообщил (total prune): %d блобов / %s — логический объём данных, обработанных prune; это не гарантирует освобождение места на диске.", *reportedBlobs, *reportedSize)
 	}
-	detail := "Restic prune завершён без ошибок. " + freedNote
-	finishWithBackground("passed", detail, false, nil, freed)
+	detail := "Restic prune завершён без ошибок. " + reportNote
+	finishWithBackground("passed", detail, false, nil, blobsArg, sizeArg)
 	s.Audit(context.Background(), "", "storage.prune_completed", repositoryID)
 	slog.Info("BackupHub prune finished", "run_id", runID, "repository_id", repositoryID)
 }

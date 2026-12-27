@@ -20,48 +20,50 @@ type JournalRetentionItem struct {
 }
 
 type ExecutionJournalItem struct {
-	ID              string                 `json:"id"`
-	Type            string                 `json:"type"`
-	State           string                 `json:"state"`
-	Trigger         string                 `json:"trigger"`
-	JobID           string                 `json:"job_id,omitempty"`
-	JobName         string                 `json:"job_name,omitempty"`
-	SourceID        string                 `json:"source_id,omitempty"`
-	SourceName      string                 `json:"source_name,omitempty"`
-	RepositoryID    string                 `json:"repository_id,omitempty"`
-	RepositoryName  string                 `json:"repository_name,omitempty"`
-	CreatedAt       time.Time              `json:"created_at"`
-	StartedAt       *time.Time             `json:"started_at,omitempty"`
-	FinishedAt      *time.Time             `json:"finished_at,omitempty"`
-	DurationMS      *int64                 `json:"duration_ms,omitempty"`
-	NextAttemptAt   *time.Time             `json:"next_attempt_at,omitempty"`
-	Attempts        int                    `json:"attempts,omitempty"`
-	RetryPending    bool                   `json:"retry_pending,omitempty"`
-	Detail          string                 `json:"detail,omitempty"`
-	FailureCode     string                 `json:"failure_code,omitempty"`
-	FailureReason   string                 `json:"failure_reason,omitempty"`
-	PlannedDelete   int                    `json:"planned_delete,omitempty"`
-	DeletedCount    int                    `json:"deleted_count,omitempty"`
-	NotDeleted      int                    `json:"not_deleted,omitempty"`
-	SkippedCount    int                    `json:"skipped_count,omitempty"`
-	FailedCount     int                    `json:"failed_count,omitempty"`
-	Items           []JournalRetentionItem `json:"items,omitempty"`
-	FreedBytes      *int64                 `json:"freed_bytes"`
-	Origin          string                 `json:"origin,omitempty"`
-	RetentionRunID  string                 `json:"retention_run_id,omitempty"`
-	RetentionJobID  string                 `json:"retention_job_id,omitempty"`
-	PruneRunID      string                 `json:"prune_run_id,omitempty"`
-	PruneState      string                 `json:"prune_state,omitempty"`
-	PruneFreedBytes *int64                 `json:"prune_freed_bytes"`
-	PruneAttempts   int                    `json:"prune_attempts,omitempty"`
-	SnapshotID      string                 `json:"snapshot_id,omitempty"`
-	Selection       string                 `json:"selection,omitempty"`
-	Files           *int64                 `json:"files,omitempty"`
-	Bytes           *int64                 `json:"bytes,omitempty"`
-	Progress        *float64               `json:"progress,omitempty"`
-	Notes           string                 `json:"notes,omitempty"`
-	OperationID     string                 `json:"operation_id,omitempty"`
-	Kind            string                 `json:"kind,omitempty"`
+	ID                 string                 `json:"id"`
+	Type               string                 `json:"type"`
+	State              string                 `json:"state"`
+	Trigger            string                 `json:"trigger"`
+	JobID              string                 `json:"job_id,omitempty"`
+	JobName            string                 `json:"job_name,omitempty"`
+	SourceID           string                 `json:"source_id,omitempty"`
+	SourceName         string                 `json:"source_name,omitempty"`
+	RepositoryID       string                 `json:"repository_id,omitempty"`
+	RepositoryName     string                 `json:"repository_name,omitempty"`
+	CreatedAt          time.Time              `json:"created_at"`
+	StartedAt          *time.Time             `json:"started_at,omitempty"`
+	FinishedAt         *time.Time             `json:"finished_at,omitempty"`
+	DurationMS         *int64                 `json:"duration_ms,omitempty"`
+	NextAttemptAt      *time.Time             `json:"next_attempt_at,omitempty"`
+	Attempts           int                    `json:"attempts,omitempty"`
+	RetryPending       bool                   `json:"retry_pending,omitempty"`
+	Detail             string                 `json:"detail,omitempty"`
+	FailureCode        string                 `json:"failure_code,omitempty"`
+	FailureReason      string                 `json:"failure_reason,omitempty"`
+	PlannedDelete      int                    `json:"planned_delete,omitempty"`
+	DeletedCount       int                    `json:"deleted_count,omitempty"`
+	NotDeleted         int                    `json:"not_deleted,omitempty"`
+	SkippedCount       int                    `json:"skipped_count,omitempty"`
+	FailedCount        int                    `json:"failed_count,omitempty"`
+	Items              []JournalRetentionItem `json:"items,omitempty"`
+	ReportedBlobs      *int64                 `json:"reported_blobs"`
+	ReportedSize       *string                `json:"reported_size"`
+	Origin             string                 `json:"origin,omitempty"`
+	RetentionRunID     string                 `json:"retention_run_id,omitempty"`
+	RetentionJobID     string                 `json:"retention_job_id,omitempty"`
+	PruneRunID         string                 `json:"prune_run_id,omitempty"`
+	PruneState         string                 `json:"prune_state,omitempty"`
+	PruneReportedBlobs *int64                 `json:"prune_reported_blobs"`
+	PruneReportedSize  *string                `json:"prune_reported_size"`
+	PruneAttempts      int                    `json:"prune_attempts,omitempty"`
+	SnapshotID         string                 `json:"snapshot_id,omitempty"`
+	Selection          string                 `json:"selection,omitempty"`
+	Files              *int64                 `json:"files,omitempty"`
+	Bytes              *int64                 `json:"bytes,omitempty"`
+	Progress           *float64               `json:"progress,omitempty"`
+	Notes              string                 `json:"notes,omitempty"`
+	OperationID        string                 `json:"operation_id,omitempty"`
+	Kind               string                 `json:"kind,omitempty"`
 }
 
 type ExecutionJournalPage struct {
@@ -75,7 +77,7 @@ const journalCTE = `WITH journal(
  type,id,state,trigger,job_id,job_name,source_id,source_name,repository_id,repository_name,
  created_ms,started_ms,finished_ms,next_attempt_ms,attempts,retry_pending,
  detail,failure_code,failure_reason,planned_delete,deleted_count,not_deleted,skipped_count,failed_count,
- freed_bytes,origin,retention_run_id,retention_job_id,prune_run_id,prune_state,prune_freed_bytes,prune_attempts,
+ reported_blobs,reported_size,origin,retention_run_id,retention_job_id,prune_run_id,prune_state,prune_reported_blobs,prune_reported_size,prune_attempts,
  snapshot_id,selection,files,bytes,progress,notes,operation_id,kind
 ) AS (
  SELECT 'backup',r.id,
@@ -102,7 +104,7 @@ const journalCTE = `WITH journal(
   CASE WHEN r.state='failed' AND o.state='waiting' THEN 'Попытка завершилась ошибкой; операция ожидает повтора.' ELSE COALESCE(r.failure_detail,'') END,
   COALESCE(r.failure_code,''),
   COALESCE(r.failure_detail,''),
-  0,0,0,0,0,NULL,'','','','','',NULL,0,
+  0,0,0,0,0,NULL,NULL,'','','','','',NULL,NULL,0,
   COALESCE(f.snapshot_id,''),'',NULL,NULL,NULL,COALESCE(r.notes,''),COALESCE(r.operation_id,''),'backup'
  FROM schedule_runs r
  JOIN schedule_entries e ON e.id=r.schedule_id
@@ -135,9 +137,8 @@ const journalCTE = `WITH journal(
   r.planned_delete,r.deleted_count,MAX(0,r.planned_delete-r.deleted_count),
   (SELECT COUNT(*) FROM retention_items i WHERE i.run_id=r.id AND i.state='skipped'),
   (SELECT COUNT(*) FROM retention_items i WHERE i.run_id=r.id AND i.state='failed'),
-  NULL,COALESCE(p.origin,''),COALESCE(r.prune_run_id,''),
-  COALESCE(p.retention_run_id,''),
-  COALESCE(r.prune_run_id,''),COALESCE(p.state,''),p.freed_bytes,COALESCE(p.attempts,0),
+  NULL,NULL,COALESCE(p.origin,''),'','',
+  COALESCE(r.prune_run_id,''),COALESCE(p.state,''),p.reported_blobs,p.reported_size,COALESCE(p.attempts,0),
   '', '',NULL,NULL,NULL,COALESCE(r.notes,''),'','retention'
  FROM retention_runs r
  JOIN schedule_entries e ON e.id=r.job_id
@@ -162,9 +163,9 @@ const journalCTE = `WITH journal(
   COALESCE(p.detail,''),'',
   CASE WHEN p.state IN ('failed','interrupted') THEN p.detail ELSE '' END,
   0,0,0,0,0,
-  p.freed_bytes,p.origin,COALESCE(p.retention_run_id,''),
+  p.reported_blobs,p.reported_size,p.origin,COALESCE(p.retention_run_id,''),
   COALESCE(rr.job_id,''),
-  '','',NULL,0,
+  '','',NULL,NULL,0,
   '','',NULL,NULL,NULL,COALESCE(p.notes,''),'','prune'
  FROM prune_runs p
  LEFT JOIN storage_repositories st ON st.id=p.repository_id
@@ -189,7 +190,7 @@ const journalCTE = `WITH journal(
   CASE WHEN v.state='queued' AND v.next_attempt_at IS NOT NULL THEN 1 ELSE 0 END,
   COALESCE(v.detail,''),'',
   CASE WHEN v.state IN ('failed','interrupted') THEN v.detail ELSE '' END,
-  0,0,0,0,0,NULL,'','','','','',NULL,0,
+  0,0,0,0,0,NULL,NULL,'','','','','',NULL,NULL,0,
   COALESCE(v.snapshot_id,''),v.selection,v.files,v.bytes,v.progress,COALESCE(v.notes,''),'',v.kind
  FROM verification_runs v
  LEFT JOIN snapshots s ON s.id=v.snapshot_id
@@ -213,7 +214,7 @@ const journalCTE = `WITH journal(
   rr.created_at,rr.started_at,rr.finished_at,NULL,1,0,
   COALESCE(rr.detail,''),'',
   CASE WHEN rr.state IN ('failed','interrupted') THEN rr.detail ELSE '' END,
-  0,0,0,0,0,NULL,'','','','','',NULL,0,
+  0,0,0,0,0,NULL,NULL,'','','','','',NULL,NULL,0,
   rr.snapshot_id,rr.selection,
   CASE WHEN rr.files>0 THEN rr.files END,
   CASE WHEN rr.bytes>0 THEN rr.bytes END,
@@ -328,7 +329,7 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 	query := journalCTE + ` SELECT type,id,state,trigger,job_id,job_name,source_id,source_name,repository_id,repository_name,
 		created_ms,started_ms,finished_ms,next_attempt_ms,attempts,retry_pending,
 		detail,failure_code,failure_reason,planned_delete,deleted_count,not_deleted,skipped_count,failed_count,
-		freed_bytes,origin,retention_run_id,retention_job_id,prune_run_id,prune_state,prune_freed_bytes,prune_attempts,
+		reported_blobs,reported_size,origin,retention_run_id,retention_job_id,prune_run_id,prune_state,prune_reported_blobs,prune_reported_size,prune_attempts,
 		snapshot_id,selection,files,bytes,progress,notes,operation_id,kind
 		FROM journal` + where + ` ORDER BY ` + orderExpr + ` ` + strings.ToUpper(filter.Order) + ` NULLS LAST,
 		COALESCE(started_ms,created_ms) DESC,type ASC,id ASC LIMIT ? OFFSET ?`
@@ -339,7 +340,8 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 	var retentionIDs []string
 	for rows.Next() {
 		var item ExecutionJournalItem
-		var created, started, finished, nextAttempt, freed, pruneFreed, files, bytes sql.NullInt64
+		var created, started, finished, nextAttempt, reportedBlobs, pruneReportedBlobs, files, bytes sql.NullInt64
+		var reportedSize, pruneReportedSize sql.NullString
 		var progress sql.NullFloat64
 		var retry int
 		if err = rows.Scan(&item.Type, &item.ID, &item.State, &item.Trigger, &item.JobID, &item.JobName,
@@ -347,7 +349,7 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 			&created, &started, &finished, &nextAttempt, &item.Attempts, &retry,
 			&item.Detail, &item.FailureCode, &item.FailureReason,
 			&item.PlannedDelete, &item.DeletedCount, &item.NotDeleted, &item.SkippedCount, &item.FailedCount,
-			&freed, &item.Origin, &item.RetentionRunID, &item.RetentionJobID, &item.PruneRunID, &item.PruneState, &pruneFreed, &item.PruneAttempts,
+			&reportedBlobs, &reportedSize, &item.Origin, &item.RetentionRunID, &item.RetentionJobID, &item.PruneRunID, &item.PruneState, &pruneReportedBlobs, &pruneReportedSize, &item.PruneAttempts,
 			&item.SnapshotID, &item.Selection, &files, &bytes, &progress, &item.Notes, &item.OperationID, &item.Kind); err != nil {
 			rows.Close()
 			return page, err
@@ -370,13 +372,21 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 			at := time.UnixMilli(nextAttempt.Int64).UTC()
 			item.NextAttemptAt = &at
 		}
-		if freed.Valid {
-			value := freed.Int64
-			item.FreedBytes = &value
+		if reportedBlobs.Valid {
+			value := reportedBlobs.Int64
+			item.ReportedBlobs = &value
 		}
-		if pruneFreed.Valid {
-			value := pruneFreed.Int64
-			item.PruneFreedBytes = &value
+		if reportedSize.Valid {
+			value := reportedSize.String
+			item.ReportedSize = &value
+		}
+		if pruneReportedBlobs.Valid {
+			value := pruneReportedBlobs.Int64
+			item.PruneReportedBlobs = &value
+		}
+		if pruneReportedSize.Valid {
+			value := pruneReportedSize.String
+			item.PruneReportedSize = &value
 		}
 		if files.Valid {
 			value := files.Int64

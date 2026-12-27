@@ -6,7 +6,7 @@
  type PreviewItem={snapshot_id:string;committed_at:string;verification:string;pinned:boolean;action:string;reason:string};
  type Preview={policy:Policy;keep:PreviewItem[];delete:PreviewItem[];excluded?:PreviewItem[];excluded_other_jobs:number};
  type RunItem={snapshot_id:string;committed_at:string;state:string;detail:string};
- type RetentionRun={id:string;job_id:string;repository_id:string;source_id:string;trigger:string;state:string;policy:Policy;created_at:string;started_at?:string;finished_at?:string;next_attempt_at?:string;attempts?:number;planned_delete:number;deleted_count:number;not_deleted?:number;skipped_count?:number;failed_count?:number;detail:string;notes?:string;prune_run_id?:string;prune_state?:string;prune_freed_bytes:number|null;prune_attempts?:number;items:RunItem[]};
+ type RetentionRun={id:string;job_id:string;repository_id:string;source_id:string;trigger:string;state:string;policy:Policy;created_at:string;started_at?:string;finished_at?:string;next_attempt_at?:string;attempts?:number;planned_delete:number;deleted_count:number;not_deleted?:number;skipped_count?:number;failed_count?:number;detail:string;notes?:string;prune_run_id?:string;prune_state?:string;prune_reported_blobs:number|null;prune_reported_size:string|null;prune_attempts?:number;items:RunItem[]};
  type Status={job_id:string;policy:Policy;next_run?:string;preview:Preview;runs:RetentionRun[];space_warning?:string;last_error?:string};
  let {jobId,jobName,navigatePath}:{jobId:string;jobName:string;navigatePath:(path:string)=>void}=$props();
 
@@ -83,7 +83,7 @@
  function stateLabel(state:string){return ({queued:'В очереди',running:'Выполняется',passed:'Завершено',partial:'Частично',failed:'Ошибка',interrupted:'Прервано'} as Record<string,string>)[state]??state;}
  function stateTone(state:string){return state==='passed'?'good-state':state==='queued'||state==='running'?'info-state':'warn-state';}
  function pruneLabel(state?:string){return ({queued:'в очереди',running:'выполняется',passed:'завершён',failed:'ошибка',interrupted:'прервано'} as Record<string,string>)[state??'']??(state||'—');}
- function bytesLabel(value:number|null|undefined){if(value===null||value===undefined)return 'объём освобождённого места неизвестен';const n=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:1});if(value<1024)return n.format(value)+' Б';if(value<1048576)return n.format(value/1024)+' КиБ';if(value<1073741824)return n.format(value/1048576)+' МиБ';return n.format(value/1073741824)+' ГиБ';}
+ function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){if(blobs===null||blobs===undefined||!size)return 'Restic total prune: неизвестно';return 'Restic total prune: '+new Intl.NumberFormat('ru-RU').format(blobs)+' блобов / '+size;}
  function itemLabel(state:string){return ({planned:'Запланирован',marker_removed:'Манифест удалён',restic_removed:'Снимок Restic удалён',done:'Удалён',skipped:'Пропущен',failed:'Ошибка'} as Record<string,string>)[state]??state;}
  function triggerLabel(trigger:string){return trigger==='scheduled'?'По расписанию':'Вручную';}
  function verificationLabel(value:string){return value==='data_sha256_verified'?'Проверено при записи':value||'Не проверено';}
@@ -185,7 +185,7 @@
         {#if run.detail}<p class="run-detail-text">{run.detail}</p>{/if}
         {#if run.prune_run_id}
          <div class="linked-prune">
-          <small>Освобождение места (prune): <strong>{pruneLabel(run.prune_state)}</strong> · {bytesLabel(run.prune_freed_bytes)}{#if run.prune_attempts&&run.prune_attempts>1} · попыток {run.prune_attempts}{/if}</small>
+          <small title="Показатель Restic total prune — логический объём данных, обработанных prune; не гарантирует освобождение места на диске">Очистка (prune): <strong>{pruneLabel(run.prune_state)}</strong> · {pruneReportLabel(run.prune_reported_blobs,run.prune_reported_size)}{#if run.prune_attempts&&run.prune_attempts>1} · попыток {run.prune_attempts}{/if}</small>
           <button class="text-button" type="button" onclick={()=>navigatePath('/storages/'+encodeURIComponent(run.repository_id)+'/checks')}>Проверки хранилища</button>
          </div>
         {/if}

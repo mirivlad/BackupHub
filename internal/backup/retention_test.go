@@ -199,11 +199,11 @@ func TestRetentionRotationProtectsPinnedSchedulesPruneAndRestores(t *testing.T) 
 	autoPrunes := waitPruneRuns(t, s, PrimaryStorageID, func(runs []PruneRun) bool {
 		return len(runs) == 1 && runs[0].State == "passed"
 	})
-	if autoPrunes[0].Origin != "retention" || autoPrunes[0].RetentionRunID != run.ID || autoPrunes[0].FreedBytes == nil {
+	if autoPrunes[0].Origin != "retention" || autoPrunes[0].RetentionRunID != run.ID || autoPrunes[0].ReportedBlobs == nil || autoPrunes[0].ReportedSize == nil {
 		t.Fatalf("automatic prune after retention was not linked or measured: %+v", autoPrunes[0])
 	}
 	linked, err := s.loadRetentionRun(ctx, s.catalog.DB, run.ID)
-	if err != nil || linked.PruneRunID != autoPrunes[0].ID || linked.PruneState != "passed" || linked.PruneFreedBytes == nil {
+	if err != nil || linked.PruneRunID != autoPrunes[0].ID || linked.PruneState != "passed" || linked.PruneReportedBlobs == nil || linked.PruneReportedSize == nil {
 		t.Fatalf("retention run does not expose linked prune result: %+v %v", linked, err)
 	}
 	remaining, err := s.ListSnapshots(ctx, source.ID)

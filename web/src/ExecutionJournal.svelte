@@ -15,7 +15,7 @@
   created_at:string;started_at?:string;finished_at?:string;duration_ms?:number;next_attempt_at?:string;attempts?:number;retry_pending?:boolean;
   detail?:string;failure_code?:string;failure_reason?:string;
   planned_delete?:number;deleted_count?:number;not_deleted?:number;skipped_count?:number;failed_count?:number;items?:RetentionItem[];
-  freed_bytes:number|null;origin?:string;retention_run_id?:string;retention_job_id?:string;prune_run_id?:string;prune_state?:string;prune_freed_bytes:number|null;prune_attempts?:number;
+  reported_blobs:number|null;reported_size:string|null;origin?:string;retention_run_id?:string;retention_job_id?:string;prune_run_id?:string;prune_state?:string;prune_reported_blobs:number|null;prune_reported_size:string|null;prune_attempts?:number;
   snapshot_id?:string;selection?:string;files?:number;bytes?:number;progress?:number;notes?:string;
  };
  type Page={items:Item[];total:number;limit:number;offset:number};
@@ -139,12 +139,9 @@
   return '—';
  }
  const byteNumber=new Intl.NumberFormat('ru-RU');
- function bytesLabel(value:number|null|undefined){
-  if(value===null||value===undefined)return 'неизвестно';
-  if(value<1024)return byteNumber.format(value)+' Б';
-  if(value<1048576)return new Intl.NumberFormat('ru-RU',{maximumFractionDigits:1}).format(value/1024)+' КиБ';
-  if(value<1073741824)return new Intl.NumberFormat('ru-RU',{maximumFractionDigits:1}).format(value/1048576)+' МиБ';
-  return new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(value/1073741824)+' ГиБ';
+ function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){
+  if(blobs===null||blobs===undefined||!size)return 'Restic total prune: неизвестно';
+  return 'Restic total prune: '+byteNumber.format(blobs)+' блобов / '+size;
  }
  function filterChanged(){applyFilters();}
  onMount(()=>{
@@ -201,12 +198,12 @@
        {/if}
        {#if item.prune_run_id}
         <div class="linked-maintenance">
-         <small>Освобождение места (prune): <strong>{pruneStateLabel(item.prune_state??'')}</strong> · {bytesLabel(item.prune_freed_bytes)}{#if item.prune_attempts&&item.prune_attempts>1} · попыток {item.prune_attempts}{/if}</small>
+         <small title="Показатель Restic total prune — логический объём данных, обработанных prune; не гарантирует освобождение места на диске">Очистка (prune): <strong>{pruneStateLabel(item.prune_state??'')}</strong> · {pruneReportLabel(item.prune_reported_blobs,item.prune_reported_size)}{#if item.prune_attempts&&item.prune_attempts>1} · попыток {item.prune_attempts}{/if}</small>
          {#if item.repository_id}<button class="text-button" type="button" onclick={()=>navigatePath('/storages/'+encodeURIComponent(item.repository_id!)+'/checks')}>Проверки хранилища</button>{/if}
         </div>
        {/if}
       {:else if item.type==='prune'}
-       <span class="metric-line">Освобождено местом prune: <strong>{bytesLabel(item.freed_bytes)}</strong></span>
+       <span class="metric-line" title="Логический объём данных, обработанных prune по отчёту Restic; не гарантирует освобождение места на диске"><strong>{pruneReportLabel(item.reported_blobs,item.reported_size)}</strong></span>
        {#if item.detail}<p class="run-detail-text">{item.detail}</p>{/if}
        {#if item.retention_run_id}
         <small class="subline">Связана с ротацией <code title={item.retention_run_id}>{item.retention_run_id.slice(0,12)}</code>{#if item.retention_job_id} <button class="text-button" type="button" onclick={()=>navigatePath('/jobs/'+encodeURIComponent(item.retention_job_id!)+'/retention')}>Политика хранения</button>{/if}</small>

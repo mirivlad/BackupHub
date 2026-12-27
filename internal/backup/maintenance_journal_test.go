@@ -87,7 +87,7 @@ exec @RESTIC@ "$@"
 		return len(prunes) == 1 && prunes[0].State == "failed" && prunes[0].RetryPending
 	})[0]
 	if failed.Origin != "retention" || failed.Attempts != 1 || failed.NextAttemptAt == nil ||
-		failed.RetentionRunID != queued.ID || failed.FreedBytes != nil {
+		failed.RetentionRunID != queued.ID || failed.ReportedBlobs != nil || failed.ReportedSize != nil {
 		t.Fatalf("failed automatic prune lost durable intent: %+v", failed)
 	}
 	// The journal reflects the failed attempt and its pending retry, with no
@@ -120,7 +120,7 @@ exec @RESTIC@ "$@"
 	passed := waitPruneRuns(t, restarted, PrimaryStorageID, func(prunes []PruneRun) bool {
 		return len(prunes) == 1 && prunes[0].State == "passed"
 	})[0]
-	if passed.ID != failed.ID || passed.Attempts != 2 || passed.Origin != "retention" || passed.FreedBytes == nil {
+	if passed.ID != failed.ID || passed.Attempts != 2 || passed.Origin != "retention" || passed.ReportedBlobs == nil || passed.ReportedSize == nil {
 		t.Fatalf("pending prune was not completed after restart: %+v", passed)
 	}
 	var retentionCount int
@@ -306,7 +306,7 @@ func TestExecutionJournalUnifiedFiltersSortingAndPagination(t *testing.T) {
 		states[item.State]++
 		if item.Type == "retention" {
 			if item.ID != queued.ID || item.PlannedDelete != 2 || item.DeletedCount != 2 || item.NotDeleted != 0 ||
-				item.PruneRunID != prunes[0].ID || item.PruneState != "passed" || item.PruneFreedBytes == nil {
+				item.PruneRunID != prunes[0].ID || item.PruneState != "passed" || item.PruneReportedBlobs == nil || item.PruneReportedSize == nil {
 				t.Fatalf("retention journal summary is wrong: %+v", item)
 			}
 			for _, exact := range item.Items {
@@ -317,7 +317,7 @@ func TestExecutionJournalUnifiedFiltersSortingAndPagination(t *testing.T) {
 		}
 		if item.Type == "prune" {
 			if item.ID != prunes[0].ID || item.Origin != "retention" || item.RetentionRunID != queued.ID ||
-				item.RetentionJobID != job.ID || item.FreedBytes == nil || *item.FreedBytes != *prunes[0].FreedBytes {
+				item.RetentionJobID != job.ID || item.ReportedBlobs == nil || item.ReportedSize == nil || *item.ReportedBlobs != *prunes[0].ReportedBlobs || *item.ReportedSize != *prunes[0].ReportedSize {
 				t.Fatalf("prune journal summary is wrong: %+v", item)
 			}
 		}
@@ -519,7 +519,7 @@ func TestStaleAndActiveResticLocksAcrossRetentionPruneAndRepositories(t *testing
 	leaveStaleLock(t, ctx, s.repo)
 	s.executePrune(ctx, completed.PruneRunID)
 	prunes, err := s.pruneRuns(ctx, `id=?`, 5, completed.PruneRunID)
-	if err != nil || len(prunes) != 1 || prunes[0].State != "passed" || prunes[0].FreedBytes == nil ||
+	if err != nil || len(prunes) != 1 || prunes[0].State != "passed" || prunes[0].ReportedBlobs == nil || prunes[0].ReportedSize == nil ||
 		!strings.Contains(prunes[0].Notes, "Автоматически снята устаревшая блокировка Restic") {
 		t.Fatalf("prune did not recover after safe stale unlock: %+v %v", prunes, err)
 	}
@@ -643,7 +643,7 @@ func TestPasswordlessAutomaticPruneAndStaleLock(t *testing.T) {
 	leaveStaleLock(t, ctx, repo)
 	s.executePrune(ctx, done.PruneRunID)
 	prunes, err := s.pruneRuns(ctx, `id=?`, 5, done.PruneRunID)
-	if err != nil || len(prunes) != 1 || prunes[0].State != "passed" || prunes[0].FreedBytes == nil ||
+	if err != nil || len(prunes) != 1 || prunes[0].State != "passed" || prunes[0].ReportedBlobs == nil || prunes[0].ReportedSize == nil ||
 		!strings.Contains(prunes[0].Notes, "Автоматически снята устаревшая блокировка Restic") {
 		t.Fatalf("passwordless automatic prune did not safely unlock: %+v %v", prunes, err)
 	}
