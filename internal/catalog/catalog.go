@@ -96,11 +96,21 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return nil
 	}
 	rebuild := version < 18
+	var restoreForeignKeys func() error
 	if rebuild {
 		if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
 			return err
 		}
-		defer func() { _, _ = db.ExecContext(context.Background(), "PRAGMA foreign_keys=ON") }()
+		restored := false
+		restoreForeignKeys = func() error {
+			if restored {
+				return nil
+			}
+			restored = true
+			_, err := db.ExecContext(context.Background(), "PRAGMA foreign_keys=ON")
+			return err
+		}
+		defer func() { _ = restoreForeignKeys() }()
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -429,6 +439,11 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
+	if rebuild {
+		if err = checkMigrationForeignKeys(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", SchemaVersion)); err != nil {
 		return err
 	}
@@ -436,27 +451,33 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if rebuild {
-		if _, err = db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
-			return err
-		}
-		rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check")
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		if rows.Next() {
-			var table, parent string
-			var rowid, fkid any
-			if scanErr := rows.Scan(&table, &rowid, &parent, &fkid); scanErr == nil {
-				return fmt.Errorf("foreign key check failed after migration: %s -> %s", table, parent)
-			}
-			return errors.New("foreign key check failed after migration")
-		}
-		if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		if err = restoreForeignKeys(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func checkMigrationForeignKeys(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return err
+	}
+	if rows.Next() {
+		var table, parent string
+		var rowid, fkid sql.NullInt64
+		scanErr := rows.Scan(&table, &rowid, &parent, &fkid)
+		closeErr := rows.Close()
+		if scanErr != nil {
+			return errors.Join(errors.New("foreign key check failed during migration"), scanErr, closeErr)
+		}
+		return errors.Join(fmt.Errorf("foreign key check failed during migration: %s -> %s", table, parent), closeErr)
+	}
+	if err = rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	return rows.Close()
 }
 
 func newUUID() (string, error) {
