@@ -1,6 +1,6 @@
-# BackupHub Debian package (v0.7.4, schema v17)
+# BackupHub Debian package (v0.8.0, schema v17)
 
-`sudo apt install ./backuphub_0.7.4_amd64.deb` creates the
+`sudo apt install ./backuphub_0.8.0_amd64.deb` creates the
 dedicated unprivileged system user `backuphub`, initializes state under
 `/var/lib/backuphub`, installs the Go daemon, Svelte UI, an HTTPS service and
 a **separate** root-owned socket-activated `backuphub-storage` helper. Neither
@@ -20,26 +20,28 @@ in the browser. Then browse `https://backup-host:8443/`. The initial
 certificate is self-signed; replace it with trusted TLS or a well-configured
 Nginx reverse proxy.
 
-## Upgrade from v0.7.0.x or v0.7.1 previews
+## Upgrade from v0.7.4 (and older 0.7.x)
 
-Export an offline recovery kit, finish active jobs, and install the new package
-with apt. CIFS and SSHFS are mandatory package dependencies. Existing sources
-retain their selected capture mode (classic if unset), paths and credentials; see the
-[direct-mount guide](../../docs/remote-mount.md).
+Export an [offline recovery kit](../../docs/recovery.md), finish active jobs and
+install the new package with apt. Existing sources retain their capture mode,
+paths and credentials; see the [direct-mount guide](../../docs/remote-mount.md).
+CIFS and SSHFS are mandatory package dependencies.
 
-## Upgrade from v0.6.1
+For v0.7.4 the catalog migrates from schema v16 to **v17** in one transaction.
+All existing snapshots, snapshots' files, jobs, schedules, keys and check history
+are preserved. Retention is **disabled by default** (retain-all): no snapshot is
+deleted until an administrator explicitly enables a policy on the job's
+«Политика хранения» page. Review the [retention runbook](../../docs/retention.md)
+before enabling rotation. Release CI exercises real upgrades from 0.7.2, 0.7.3
+and 0.7.4 and verifies preserved snapshots plus disabled default retention.
 
-Export an [offline recovery kit](../../docs/recovery.md) and copy the kit to a
-separate system. Verify the new package checksum and install it with
-`sudo apt install ./backuphub_0.7.4_amd64.deb`. BackupHub migrates the existing
-catalog to schema v17 if necessary and uses the configured storage paths and keys. Existing
-file-tree snapshots are preserved and retention policies remain disabled (retain all) until explicitly enabled; see the [retention runbook](../../docs/retention.md).
-
-After the service restarts, sign in, confirm that the expected volumes are
-available, and configure the interval and mode under each storage's checks.
-Start a metadata check and try a restore check of a historical file snapshot.
-See the [verification runbook](../../docs/verification.md) for limits and
-diagnostics. Retain the pre-upgrade kit if you may need to return to the older schema.
+Older catalogs receive previous migrations before v17; existing file-tree
+snapshots remain eligible for restore checks. After the service restarts, sign
+in, confirm that the expected volumes are available, and configure storage
+checks/retention as needed. Start a metadata check and try a restore check of a
+historical file snapshot. See the [verification runbook](../../docs/verification.md)
+for limits and diagnostics. Retain the pre-upgrade kit if you may need to return
+to the older schema.
 
 ## Backup operation timeouts
 

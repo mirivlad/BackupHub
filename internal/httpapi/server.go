@@ -21,10 +21,17 @@ import (
 	"github.com/mirivlad/BackupHub/internal/vault"
 )
 
-const Version = "0.7.4"
+const Version = "0.8.0"
+
+// BuildCommitOverride is set at build time for reproducible container builds
+// without a .git directory; normal builds resolve the actual VCS revision.
+var BuildCommitOverride string
 
 // BuildCommit is resolved from the actual executable, not from web assets.
 func BuildCommit() string {
+	if BuildCommitOverride != "" {
+		return BuildCommitOverride
+	}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		for _, setting := range info.Settings {
 			if setting.Key == "vcs.revision" {

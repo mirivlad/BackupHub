@@ -145,13 +145,16 @@ if not phase.exists():
     print('BACKUPHUB_DEBIAN_INSTALL_HTTPS_AND_BACKUP_OK',flush=True)
     keys = {name: (state / name).read_bytes() for name in ('master.key','restic.key')}
     print(cmd('dpkg','-i','/opt/bh-lab/backuphub.deb'),flush=True)
-    await_value(lambda: api('/health').get('version') == '0.7.4')
+    await_value(lambda: api('/health').get('version') == '0.8.0')
     login()
     upgraded = next(j for j in api('/backup/jobs')['jobs'] if j['id']==job['id'])
     assert upgraded['retry_count']==3 and upgraded['retry_interval_minutes']==30
     assert upgraded['next_run']==job['next_run']
     assert keys == {name: (state / name).read_bytes() for name in keys}
     assert http('/api/v1/backup/snapshots/'+old['id']+'/download?mode=single&path=proof')==b'before power loss\n'
+    retention = json.loads(http('/api/v1/backup/jobs/'+job['id']+'/retention'))
+    assert retention['policy']['enabled'] is False and retention['preview']['delete']==[], retention
+    assert json.loads(http('/api/v1/system/identity'))['schema_version']==17
     upgraded = json.loads(http('/api/v1/backup/jobs/'+job['id'], dict(configuration,retry_interval_minutes=1), 'PUT'))
     assert upgraded['retry_interval_minutes']==1
     print('BACKUPHUB_UPGRADE_KEYS_SCHEDULE_AND_OLD_SNAPSHOT_OK',flush=True)

@@ -1,0 +1,17 @@
+name: backuphub
+
+services:
+  backuphub:
+    image: ghcr.io/mirivlad/backuphub:0.8.0
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - backuphub-state:/var/lib/backuphub
+      # For a separate repository volume mount it at /var/lib/backuphub/repository.
+      # Local sources can be mounted read-only and selected by their container path.
+    environment:
+      BACKUPHUB_LISTEN: 0.0.0.0:8443
+
+volumes:
+  backuphub-state:

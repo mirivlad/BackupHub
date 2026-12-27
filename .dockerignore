@@ -1,0 +1,12 @@
+.git
+.github
+web/node_modules
+web/dist
+web/test-results
+web/playwright-report
+dist
+/local-state
+/.backuphub
+*.test
+*.out
+coverage

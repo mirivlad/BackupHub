@@ -122,13 +122,17 @@ if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
   if curl -fksS --max-time 3 "$api/health" >/tmp/backuphub-upgrade-health.json; then break; fi
   sleep 2
  done
- python3 -c 'import json,os;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["version"]=="0.7.4" and h["build_commit"]==os.environ["GITHUB_SHA"],h'
+ expected_version="$(basename "$BACKUPHUB_UPGRADE_DEB" | sed -E 's/^backuphub_(.+)_amd64\.deb$/\1/')"
+ python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
  test "$key_before" = "$(sudo sha256sum /var/lib/backuphub/master.key)"
+ call "$api/system/identity" | python3 -c 'import json,sys;assert json.load(sys.stdin)["schema_version"]==17'
  call "$api/backup/storages/mounts" | python3 -c 'import json,sys;assert isinstance(json.load(sys.stdin)["mounts"],list)'
  for kind in smb sftp; do
   source_id="${old_source[$kind]}"; job_id="${old_job[$kind]}"
   call "$api/backup/snapshots/${old_first[$kind]}/download?mode=single&path=payload" | grep -Fx 'first version'
   call "$api/backup/snapshots/${old_second[$kind]}/download?mode=single&path=payload" | grep -Fx 'second version'
+  # Upgrade from 0.7.4 must keep every snapshot and leave retention disabled (retain-all).
+  call "$api/backup/jobs/$job_id/retention" | python3 -c 'import json,sys;r=json.load(sys.stdin);assert r["policy"]["enabled"] is False,r;assert r["preview"]["delete"]==[],r'
   call -X POST "$api/backup/sources/$source_id/check" | python3 -c 'import json,sys;assert json.load(sys.stdin)["access_status"]=="ok"'
   sleep 2
   printf 'after upgrade %s\n' "$kind" | sudo tee "$lab/share/target dir/payload" >/dev/null
