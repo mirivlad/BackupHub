@@ -3,7 +3,7 @@
  import type {Route,Navigate} from './navigation';
  import StorageVerification from './StorageVerification.svelte';
  import {checkDate,checkLabel,checkTone,type CheckStatus} from './verification';
- type Storage={id:string;name:string;path:string;free_bytes:number;status:string;password_mode:'password'|'no_password';metadata_check:CheckStatus;data_check:CheckStatus};
+ type Storage={id:string;name:string;path:string;free_bytes:number;total_bytes?:number;space_warning?:string;status:string;password_mode:'password'|'no_password';metadata_check:CheckStatus;data_check:CheckStatus};
  type Mount={path:string;filesystem:string;free_bytes:number};
  type Entry={name:string;path:string};
  let {onCreated,canConfigure,canRun,route,navigatePath,backTo,registerGuard}:{onCreated:()=>Promise<void>;canConfigure:boolean;canRun:boolean;route:Route;navigatePath:Navigate;backTo:(fallback?:string,force?:boolean)=>void;registerGuard:(guard:()=>boolean,dirty:()=>boolean)=>()=>void}=$props();
@@ -101,6 +101,7 @@
    <div class="storage-item">
     <strong>{s.name}</strong><code>{s.path}</code>
     <small>{s.status==='available'?'Доступно · свободно '+gb(s.free_bytes):'Недоступно'}</small>
+    {#if s.space_warning}<small class="space-warning">{s.space_warning}</small>{/if}
     <small>{s.password_mode==='no_password'?'Без пароля':'С паролем (нужен ключ)'}</small>
     {#each [{label:'Метаданные',check:s.metadata_check},{label:'Все данные',check:s.data_check}] as {label,check}}
      <div class="storage-status">
@@ -162,6 +163,7 @@
 .storage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:20px}
  .storage-item{display:grid;gap:7px;padding:13px;border:1px solid var(--line);border-radius:9px}.storage-item code{overflow-wrap:anywhere}.storage-item small{opacity:.75}
  .storage-status{display:flex;align-items:center;justify-content:space-between;gap:8px}
+ .space-warning{color:#865010;font-weight:650}
  .mount-list{display:flex;gap:9px;flex-wrap:wrap}.mount-list button{white-space:normal;text-align:left}
  .storage-browser{margin-top:14px;border:1px solid var(--line);border-radius:9px;padding:14px}.storage-folders{display:flex;gap:8px;flex-wrap:wrap;max-height:210px;overflow:auto;margin-bottom:14px}
  .storage-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;align-items:end}

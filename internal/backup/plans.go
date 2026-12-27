@@ -48,6 +48,7 @@ type BackupJob struct {
 	NextRetry            *time.Time      `json:"next_retry,omitempty"`
 	WaitReason           string          `json:"wait_reason,omitempty"`
 	Reconciling          bool            `json:"reconciling,omitempty"`
+	RetentionEnabled     bool            `json:"retention_enabled"`
 }
 type CreateBackupJob struct {
 	Name                 string          `json:"name"`
@@ -260,12 +261,14 @@ func (s *Service) ListJobs(ctx context.Context) ([]BackupJob, error) {
  e.retry_count,e.retry_interval_minutes,COALESCE(o.id,''),COALESCE(o.attempt,0),o.ready_unix,COALESCE(o.failure_code,''),o.recover_run_id IS NOT NULL,
  COALESCE((SELECT f.committed_at FROM file_snapshots f JOIN snapshots sp ON sp.id=f.snapshot_id
  JOIN schedule_runs r ON r.id=f.run_id WHERE r.schedule_id=e.id AND sp.state='committed'
- AND f.source_id=src.id AND sp.repository_id=COALESCE(sr.repository_id,'primary') ORDER BY f.committed_at DESC,f.snapshot_id DESC LIMIT 1),'')
+ AND f.source_id=src.id AND sp.repository_id=COALESCE(sr.repository_id,'primary') ORDER BY f.committed_at DESC,f.snapshot_id DESC LIMIT 1),''),
+ COALESCE(rp.enabled,0)
  FROM schedule_entries e JOIN sources src ON src.id=e.dataset_id
  LEFT JOIN schedule_runs active ON active.id=e.active_run_id
  LEFT JOIN backup_operations o ON o.schedule_id=e.id AND o.state IN ('running','waiting')
  LEFT JOIN schedule_profiles p ON p.id=e.profile_id
  LEFT JOIN schedule_repositories sr ON sr.schedule_id=e.id
+ LEFT JOIN job_retention_policies rp ON rp.job_id=e.id
  WHERE e.kind='backup' ORDER BY e.created_at DESC,e.id DESC`)
 	if err != nil {
 		return nil, err
@@ -280,11 +283,13 @@ func (s *Service) ListJobs(ctx context.Context) ([]BackupJob, error) {
 		var pending int
 		var ready sql.NullInt64
 		var p ScheduleProfile
+		var retentionEnabled int
 		if err = rows.Scan(&j.ID, &j.Name, &j.SourceID, &j.SourceName, &j.RepositoryID, &enabled, &next,
 			&p.Mode, &minutes, &p.DaysOfWeek, &p.Hour, &p.Minute, &p.Timezone, &anchor, &p.IntervalUnit, &p.IntervalValue, &p.CronExpression, &activeID, &pending, &activeState,
-			&j.RetryCount, &j.RetryIntervalMinutes, &j.OperationID, &j.Attempt, &ready, &j.WaitReason, &j.Reconciling, &j.LastCopy); err != nil {
+			&j.RetryCount, &j.RetryIntervalMinutes, &j.OperationID, &j.Attempt, &ready, &j.WaitReason, &j.Reconciling, &j.LastCopy, &retentionEnabled); err != nil {
 			return nil, err
 		}
+		j.RetentionEnabled = retentionEnabled != 0
 		if anchor > 0 {
 			zone, loadErr := time.LoadLocation(p.Timezone)
 			if loadErr != nil {
@@ -358,7 +363,8 @@ func (s *Service) DeleteJob(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 	var count int
-	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schedule_runs WHERE schedule_id=?`, id).Scan(&count); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM schedule_runs WHERE schedule_id=?)
+		+ (SELECT COUNT(*) FROM retention_runs WHERE job_id=?)`, id, id).Scan(&count); err != nil {
 		return err
 	}
 	if count > 0 {

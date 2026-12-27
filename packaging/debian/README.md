@@ -1,4 +1,4 @@
-# BackupHub Debian package (v0.7.4)
+# BackupHub Debian package (v0.7.4, schema v17)
 
 `sudo apt install ./backuphub_0.7.4_amd64.deb` creates the
 dedicated unprivileged system user `backuphub`, initializes state under
@@ -32,8 +32,8 @@ retain their selected capture mode (classic if unset), paths and credentials; se
 Export an [offline recovery kit](../../docs/recovery.md) and copy the kit to a
 separate system. Verify the new package checksum and install it with
 `sudo apt install ./backuphub_0.7.4_amd64.deb`. BackupHub migrates the existing
-catalog to schema v16 if necessary and uses the configured storage paths and keys. Existing
-file-tree snapshots are eligible for restore checks.
+catalog to schema v17 if necessary and uses the configured storage paths and keys. Existing
+file-tree snapshots are preserved and retention policies remain disabled (retain all) until explicitly enabled; see the [retention runbook](../../docs/retention.md).
 
 After the service restarts, sign in, confirm that the expected volumes are
 available, and configure the interval and mode under each storage's checks.
@@ -120,7 +120,9 @@ for 1C, the [runbook](../../docs/postgres-1c.md) covers split-config capture and
 restoration into a separate compatible database.
 
 BackupHub restores snapshot files to a **new** server-side directory and
-offers ZIP download. Protected retention, external immutable replication,
+offers ZIP download. Per-job retention, pinning, safe rotation and separate
+controlled prune are available and documented in
+[the retention runbook](../../docs/retention.md); external immutable replication,
 Windows VSS/AD and mailbox connectors are on the roadmap.
 
 See [detailed storage guide](../../docs/multi-storage.md).

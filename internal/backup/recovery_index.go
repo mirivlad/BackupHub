@@ -155,6 +155,28 @@ func validRecoveryTree(id string, rec portableRecord, native resticRecoverySnaps
 }
 
 func indexedRecoveryTrees(ctx context.Context, tx *sql.Tx, repoID string, trees map[string]recoveryTree) (map[string]bool, error) {
+	// A crash or controlled failure after removing a portable marker leaves
+	// the catalog row and native snapshot temporarily present. The durable
+	// retention ledger marks this snapshot for safe repeated deletion, so
+	// reconciliation must not treat the missing marker as repository damage.
+	pendingRows, err := tx.QueryContext(ctx, `SELECT DISTINCT i.snapshot_id FROM retention_items i
+		JOIN retention_runs r ON r.id=i.run_id
+		WHERE r.repository_id=? AND i.state IN ('planned','marker_removed','restic_removed','failed')`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	pendingDeletion := map[string]bool{}
+	for pendingRows.Next() {
+		var id string
+		if err = pendingRows.Scan(&id); err != nil {
+			_ = pendingRows.Close()
+			return nil, err
+		}
+		pendingDeletion[id] = true
+	}
+	if err = errors.Join(pendingRows.Err(), pendingRows.Close()); err != nil {
+		return nil, err
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT s.id,s.manifest_ref,f.source_id,f.restic_id,f.root_path,f.committed_at,f.fidelity,f.consistency
 		FROM snapshots s JOIN file_snapshots f ON s.id=f.snapshot_id WHERE s.repository_id=? AND s.state='committed'`, repoID)
 	if err != nil {
@@ -170,6 +192,9 @@ func indexedRecoveryTrees(ctx context.Context, tx *sql.Tx, repoID string, trees 
 		}
 		current := trees[rec.ID]
 		got := current.record
+		if current.markerID == "" && pendingDeletion[rec.ID] {
+			continue
+		}
 		if markerID != current.markerID || rec.SourceID != got.SourceID || rec.ResticID != got.ResticID || rec.Root != got.Root ||
 			rec.At != got.At || rec.Fidelity != got.Fidelity || rec.Consistency != got.Consistency {
 			return nil, fmt.Errorf("catalog snapshot %s does not match this repository", rec.ID)

@@ -54,6 +54,7 @@ type CheckStatus struct {
 type StorageChecks struct {
 	Schedule CheckSchedule     `json:"schedule"`
 	Runs     []VerificationRun `json:"runs"`
+	Prunes   []PruneRun        `json:"prunes"`
 }
 
 const verificationColumns = `id,repository_id,COALESCE(snapshot_id,''),kind,state,queued_at,started_at,finished_at,detail,progress,files,bytes,selection`
@@ -114,6 +115,10 @@ func (s *Service) StorageChecks(ctx context.Context, repoID string) (StorageChec
 	}
 	var err error
 	checks.Runs, err = s.verificationHistory(ctx, "repository_id=? AND snapshot_id IS NULL", repoID)
+	if err != nil {
+		return checks, err
+	}
+	checks.Prunes, err = s.StoragePruneRuns(ctx, repoID)
 	return checks, err
 }
 
@@ -224,6 +229,13 @@ func (s *Service) notifyVerification() {
 	}
 }
 
+func (s *Service) notifyRetention() {
+	select {
+	case s.retentionWake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Service) TryReserve(task scheduler.Task) (func(), bool) {
 	return s.tryRepositoryWork(task.RepositoryID)
 }
@@ -236,6 +248,7 @@ func (s *Service) tryRepositoryWork(id string) (func(), bool) {
 		s.repositoryWork.Delete(id)
 		s.notify()
 		s.notifyVerification()
+		s.notifyRetention()
 	}, true
 }
 

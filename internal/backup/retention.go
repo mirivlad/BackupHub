@@ -1,0 +1,694 @@
+package backup
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/mirivlad/BackupHub/internal/domain"
+	"github.com/mirivlad/BackupHub/internal/storagehelper"
+)
+
+const retentionHistoryLimit = 20
+
+var (
+	ErrRetentionBusy     = errors.New("для задания уже выполняется ротация хранения")
+	ErrRetentionDisabled = errors.New("политика хранения выключена; включите её явно")
+	ErrRetentionInvalid  = errors.New("некорректная политика хранения")
+	ErrPruneBusy         = errors.New("для этого хранилища уже выполняется обслуживание")
+)
+
+// JobRetention is both the stored policy and the API payload. Enabled=false is
+// the explicit no-delete mode: all existing snapshots are preserved.
+type JobRetention struct {
+	Enabled               bool   `json:"enabled"`
+	KeepLast              int    `json:"keep_last"`
+	DailyDays             int    `json:"daily_days"`
+	WeeklyWeeks           int    `json:"weekly_weeks"`
+	MonthlyMonths         int    `json:"monthly_months"`
+	YearlyYears           int    `json:"yearly_years"`
+	MinAgeDays            int    `json:"min_age_days"`
+	Timezone              string `json:"timezone"`
+	ScheduleIntervalHours int    `json:"schedule_interval_hours"`
+}
+
+type RetentionPreviewItem struct {
+	SnapshotID   string `json:"snapshot_id"`
+	CommittedAt  string `json:"committed_at"`
+	Verification string `json:"verification"`
+	Pinned       bool   `json:"pinned"`
+	Action       string `json:"action"`
+	Reason       string `json:"reason"`
+}
+
+type RetentionPreview struct {
+	Policy   JobRetention           `json:"policy"`
+	Keep     []RetentionPreviewItem `json:"keep"`
+	Delete   []RetentionPreviewItem `json:"delete"`
+	Excluded int                    `json:"excluded_other_jobs"`
+}
+
+type RetentionItem struct {
+	SnapshotID  string `json:"snapshot_id"`
+	CommittedAt string `json:"committed_at"`
+	State       string `json:"state"`
+	Detail      string `json:"detail"`
+	ResticID    string `json:"-"`
+	MarkerID    string `json:"-"`
+	SourceID    string `json:"-"`
+}
+
+type RetentionRun struct {
+	ID            string          `json:"id"`
+	JobID         string          `json:"job_id"`
+	RepositoryID  string          `json:"repository_id"`
+	SourceID      string          `json:"source_id"`
+	Trigger       string          `json:"trigger"`
+	State         string          `json:"state"`
+	Policy        JobRetention    `json:"policy"`
+	CreatedAt     time.Time       `json:"created_at"`
+	StartedAt     *time.Time      `json:"started_at,omitempty"`
+	FinishedAt    *time.Time      `json:"finished_at,omitempty"`
+	PlannedDelete int             `json:"planned_delete"`
+	DeletedCount  int             `json:"deleted_count"`
+	Detail        string          `json:"detail"`
+	Items         []RetentionItem `json:"items"`
+}
+
+type JobRetentionStatus struct {
+	JobID        string           `json:"job_id"`
+	Policy       JobRetention     `json:"policy"`
+	NextRun      *time.Time       `json:"next_run,omitempty"`
+	Preview      RetentionPreview `json:"preview"`
+	Runs         []RetentionRun   `json:"runs"`
+	SpaceWarning string           `json:"space_warning,omitempty"`
+	LastError    string           `json:"last_error,omitempty"`
+}
+
+type PruneRun struct {
+	ID           string     `json:"id"`
+	RepositoryID string     `json:"repository_id"`
+	Trigger      string     `json:"trigger"`
+	State        string     `json:"state"`
+	CreatedAt    time.Time  `json:"created_at"`
+	StartedAt    *time.Time `json:"started_at,omitempty"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+	Detail       string     `json:"detail"`
+}
+
+type retentionQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+type retentionCandidate struct {
+	SnapshotID   string
+	ResticID     string
+	MarkerID     string
+	SourceID     string
+	CommittedAt  string
+	Verification string
+	Pinned       bool
+	At           time.Time
+	Verified     bool
+}
+
+type retentionPlan struct {
+	Preview RetentionPreview
+	Delete  []retentionCandidate
+}
+
+func normalizeRetentionPolicy(in JobRetention, fallbackTimezone string) (JobRetention, error) {
+	if in.Timezone == "" {
+		in.Timezone = fallbackTimezone
+	}
+	if in.Timezone == "" {
+		in.Timezone = "UTC"
+	}
+	if len(in.Timezone) > 100 || strings.ContainsAny(in.Timezone, "\x00\r\n") {
+		return in, fmt.Errorf("%w: недопустимый часовой пояс", ErrRetentionInvalid)
+	}
+	if _, err := time.LoadLocation(in.Timezone); err != nil {
+		return in, fmt.Errorf("%w: неизвестный часовой пояс", ErrRetentionInvalid)
+	}
+	if in.KeepLast < 0 || in.KeepLast > 10000 ||
+		in.DailyDays < 0 || in.DailyDays > 36500 ||
+		in.WeeklyWeeks < 0 || in.WeeklyWeeks > 5200 ||
+		in.MonthlyMonths < 0 || in.MonthlyMonths > 1200 ||
+		in.YearlyYears < 0 || in.YearlyYears > 200 ||
+		in.MinAgeDays < 0 || in.MinAgeDays > 36500 ||
+		in.ScheduleIntervalHours < 0 || in.ScheduleIntervalHours > 8760 {
+		return in, fmt.Errorf("%w: значение вне допустимого диапазона", ErrRetentionInvalid)
+	}
+	if in.Enabled && in.KeepLast == 0 && in.DailyDays == 0 && in.WeeklyWeeks == 0 &&
+		in.MonthlyMonths == 0 && in.YearlyYears == 0 && in.MinAgeDays == 0 {
+		return in, fmt.Errorf("%w: укажите хотя бы одно правило хранения", ErrRetentionInvalid)
+	}
+	return in, nil
+}
+
+func retentionDomainPolicy(policy JobRetention) domain.RetentionPolicy {
+	return domain.RetentionPolicy{
+		KeepLast:      policy.KeepLast,
+		DailyDays:     policy.DailyDays,
+		WeeklyWeeks:   policy.WeeklyWeeks,
+		MonthlyMonths: policy.MonthlyMonths,
+		YearlyYears:   policy.YearlyYears,
+		MinAge:        time.Duration(policy.MinAgeDays) * 24 * time.Hour,
+		Timezone:      policy.Timezone,
+		RetainAll:     !policy.Enabled,
+	}
+}
+
+func (s *Service) jobRetentionTarget(ctx context.Context, q retentionQueryer, jobID string) (sourceID, repositoryID, timezone string, err error) {
+	if !safeID(jobID) {
+		return "", "", "", errors.New("invalid job ID")
+	}
+	err = q.QueryRowContext(ctx, `SELECT e.dataset_id,COALESCE(sr.repository_id,'primary'),COALESCE(p.timezone,'UTC')
+		FROM schedule_entries e
+		LEFT JOIN schedule_repositories sr ON sr.schedule_id=e.id
+		LEFT JOIN schedule_profiles p ON p.id=e.profile_id
+		WHERE e.id=? AND e.kind='backup'`, jobID).Scan(&sourceID, &repositoryID, &timezone)
+	return
+}
+
+func loadStoredJobRetention(ctx context.Context, q retentionQueryer, jobID, fallbackTimezone string) (JobRetention, *time.Time, error) {
+	policy := JobRetention{Timezone: fallbackTimezone}
+	if policy.Timezone == "" {
+		policy.Timezone = "UTC"
+	}
+	var enabled, keepLast, daily, weekly, monthly, yearly, minAge, interval int
+	var next sql.NullInt64
+	var timezone string
+	err := q.QueryRowContext(ctx, `SELECT enabled,keep_last,daily_days,weekly_weeks,monthly_months,yearly_years,min_age_days,timezone,schedule_interval_hours,next_run
+		FROM job_retention_policies WHERE job_id=?`, jobID).Scan(
+		&enabled, &keepLast, &daily, &weekly, &monthly, &yearly, &minAge, &timezone, &interval, &next)
+	if errors.Is(err, sql.ErrNoRows) {
+		return policy, nil, nil
+	}
+	if err != nil {
+		return policy, nil, err
+	}
+	policy = JobRetention{
+		Enabled: enabled != 0, KeepLast: keepLast, DailyDays: daily, WeeklyWeeks: weekly,
+		MonthlyMonths: monthly, YearlyYears: yearly, MinAgeDays: minAge, Timezone: timezone,
+		ScheduleIntervalHours: interval,
+	}
+	var nextAt *time.Time
+	if next.Valid {
+		value := time.UnixMilli(next.Int64).UTC()
+		nextAt = &value
+	}
+	return policy, nextAt, nil
+}
+
+func (s *Service) retentionCandidates(ctx context.Context, q retentionQueryer, jobID, sourceID, repositoryID string) ([]retentionCandidate, int, error) {
+	rows, err := q.QueryContext(ctx, `SELECT f.snapshot_id,f.restic_id,sp.manifest_ref,f.source_id,f.committed_at,f.verification,f.pinned,
+		CASE WHEN r.schedule_id=? THEN 1 WHEN f.run_id IS NULL THEN 1 ELSE 0 END
+		FROM file_snapshots f
+		JOIN snapshots sp ON sp.id=f.snapshot_id
+		LEFT JOIN schedule_runs r ON r.id=f.run_id
+		WHERE sp.state='committed' AND f.source_id=? AND sp.repository_id=?
+		ORDER BY f.committed_at DESC,f.snapshot_id DESC`, jobID, sourceID, repositoryID)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []retentionCandidate{}
+	excluded := 0
+	for rows.Next() {
+		var item retentionCandidate
+		var pinned, inScope int
+		if err = rows.Scan(&item.SnapshotID, &item.ResticID, &item.MarkerID, &item.SourceID,
+			&item.CommittedAt, &item.Verification, &pinned, &inScope); err != nil {
+			return nil, 0, err
+		}
+		if inScope == 0 {
+			excluded++
+			continue
+		}
+		at, parseErr := time.Parse(time.RFC3339Nano, item.CommittedAt)
+		if parseErr != nil || at.IsZero() {
+			return nil, 0, fmt.Errorf("snapshot %s has invalid committed time", item.SnapshotID)
+		}
+		item.At = at
+		item.Pinned = pinned != 0
+		item.Verified = item.Verification == "data_sha256_verified" &&
+			validResticID(item.ResticID) && validResticID(item.MarkerID)
+		out = append(out, item)
+	}
+	return out, excluded, rows.Err()
+}
+
+func (s *Service) buildRetentionPlan(ctx context.Context, q retentionQueryer, jobID, sourceID, repositoryID string, policy JobRetention, now time.Time) (retentionPlan, error) {
+	plan := retentionPlan{Preview: RetentionPreview{
+		Policy: policy, Keep: []RetentionPreviewItem{}, Delete: []RetentionPreviewItem{},
+	}}
+	candidates, excluded, err := s.retentionCandidates(ctx, q, jobID, sourceID, repositoryID)
+	if err != nil {
+		return plan, err
+	}
+	plan.Preview.Excluded = excluded
+	points := make([]domain.Point, 0, len(candidates))
+	for _, item := range candidates {
+		held := item.Pinned || !validResticID(item.ResticID) || !validResticID(item.MarkerID)
+		points = append(points, domain.Point{ID: item.SnapshotID, At: item.At, Verified: item.Verified, Held: held})
+	}
+	result, err := domain.PlanRetention(points, retentionDomainPolicy(policy), now)
+	if err != nil {
+		return plan, err
+	}
+	keepSet := map[string]bool{}
+	for _, id := range result.Keep {
+		keepSet[id] = true
+	}
+	newest := ""
+	newestVerified := ""
+	if len(candidates) > 0 {
+		newest = candidates[0].SnapshotID
+		for _, item := range candidates {
+			if item.Verified {
+				newestVerified = item.SnapshotID
+				break
+			}
+		}
+	}
+	for _, item := range candidates {
+		action := "delete"
+		if keepSet[item.SnapshotID] {
+			action = "keep"
+		}
+		reason := "Удаляется по политике хранения"
+		switch {
+		case !policy.Enabled:
+			reason = "Режим без удаления: снимок сохраняется"
+		case !validResticID(item.ResticID) || !validResticID(item.MarkerID):
+			reason = "Некорректный манифест: автоматическое удаление запрещено"
+		case item.Pinned:
+			reason = "Снимок закреплён"
+		case action == "keep" && item.SnapshotID == newest:
+			reason = "Последний снимок"
+		case action == "keep" && item.SnapshotID == newestVerified:
+			reason = "Последний проверенный снимок"
+		case action == "keep":
+			reason = "Сохранение по правилам политики"
+		}
+		previewItem := RetentionPreviewItem{
+			SnapshotID: item.SnapshotID, CommittedAt: item.CommittedAt, Verification: item.Verification,
+			Pinned: item.Pinned, Action: action, Reason: reason,
+		}
+		if action == "delete" {
+			plan.Preview.Delete = append(plan.Preview.Delete, previewItem)
+			plan.Delete = append(plan.Delete, item)
+		} else {
+			plan.Preview.Keep = append(plan.Preview.Keep, previewItem)
+		}
+	}
+	return plan, nil
+}
+
+func (s *Service) PreviewJobRetention(ctx context.Context, jobID string, requested *JobRetention) (RetentionPreview, error) {
+	sourceID, repositoryID, timezone, err := s.jobRetentionTarget(ctx, s.catalog.DB, jobID)
+	if err != nil {
+		return RetentionPreview{}, err
+	}
+	policy, _, err := loadStoredJobRetention(ctx, s.catalog.DB, jobID, timezone)
+	if err != nil {
+		return RetentionPreview{}, err
+	}
+	if requested != nil {
+		policy, err = normalizeRetentionPolicy(*requested, timezone)
+		if err != nil {
+			return RetentionPreview{}, err
+		}
+	}
+	plan, err := s.buildRetentionPlan(ctx, s.catalog.DB, jobID, sourceID, repositoryID, policy, time.Now().UTC())
+	if err != nil {
+		return RetentionPreview{}, err
+	}
+	return plan.Preview, nil
+}
+
+func (s *Service) SetJobRetention(ctx context.Context, jobID string, input JobRetention) (JobRetentionStatus, error) {
+	_, _, timezone, err := s.jobRetentionTarget(ctx, s.catalog.DB, jobID)
+	if err != nil {
+		return JobRetentionStatus{}, err
+	}
+	policy, err := normalizeRetentionPolicy(input, timezone)
+	if err != nil {
+		return JobRetentionStatus{}, err
+	}
+	tx, err := s.catalog.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return JobRetentionStatus{}, err
+	}
+	defer tx.Rollback()
+	oldPolicy, oldNext, err := loadStoredJobRetention(ctx, tx, jobID, timezone)
+	if err != nil {
+		return JobRetentionStatus{}, err
+	}
+	now := time.Now().UTC()
+	var next *time.Time
+	if policy.Enabled && policy.ScheduleIntervalHours > 0 {
+		if oldNext != nil && !oldNext.Before(now) && oldPolicy.Enabled &&
+			oldPolicy.ScheduleIntervalHours == policy.ScheduleIntervalHours {
+			next = oldNext
+		} else {
+			value := now.Add(time.Duration(policy.ScheduleIntervalHours) * time.Hour).Truncate(time.Millisecond)
+			next = &value
+		}
+	}
+	var nextArg any
+	if next != nil {
+		nextArg = next.UnixMilli()
+	}
+	updated := now.Format(time.RFC3339Nano)
+	if _, err = tx.ExecContext(ctx, `INSERT INTO job_retention_policies(job_id,enabled,keep_last,daily_days,weekly_weeks,monthly_months,yearly_years,min_age_days,timezone,schedule_interval_hours,next_run,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(job_id) DO UPDATE SET enabled=excluded.enabled,keep_last=excluded.keep_last,daily_days=excluded.daily_days,
+		 weekly_weeks=excluded.weekly_weeks,monthly_months=excluded.monthly_months,yearly_years=excluded.yearly_years,
+		 min_age_days=excluded.min_age_days,timezone=excluded.timezone,schedule_interval_hours=excluded.schedule_interval_hours,
+		 next_run=excluded.next_run,updated_at=excluded.updated_at`,
+		jobID, retentionBoolInt(policy.Enabled), policy.KeepLast, policy.DailyDays, policy.WeeklyWeeks, policy.MonthlyMonths,
+		policy.YearlyYears, policy.MinAgeDays, policy.Timezone, policy.ScheduleIntervalHours, nextArg, updated); err != nil {
+		return JobRetentionStatus{}, err
+	}
+	// A queued run represents an old policy; never let it execute after the
+	// user saved a different setting or disabled deletion.
+	if _, err = tx.ExecContext(ctx, `UPDATE retention_runs SET state='interrupted',finished_at=?,detail='Политика хранения изменена до запуска.'
+		WHERE job_id=? AND state='queued'`, now.UnixMilli(), jobID); err != nil {
+		return JobRetentionStatus{}, err
+	}
+	// Re-check that the job still exists in the same transaction.
+	var exists int
+	if err = tx.QueryRowContext(ctx, "SELECT 1 FROM schedule_entries WHERE id=? AND kind='backup'", jobID).Scan(&exists); err != nil {
+		return JobRetentionStatus{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return JobRetentionStatus{}, err
+	}
+	s.notifyRetention()
+	status, err := s.JobRetentionStatus(ctx, jobID)
+	if err == nil {
+		status.NextRun = next
+	}
+	return status, err
+}
+
+func (s *Service) queueRetentionRun(ctx context.Context, q retentionQueryer, jobID, sourceID, repositoryID, trigger string, policy JobRetention, now time.Time) (RetentionRun, error) {
+	plan, err := s.buildRetentionPlan(ctx, q, jobID, sourceID, repositoryID, policy, now)
+	if err != nil {
+		return RetentionRun{}, err
+	}
+	id, err := randomID()
+	if err != nil {
+		return RetentionRun{}, err
+	}
+	encoded, err := json.Marshal(policy)
+	if err != nil {
+		return RetentionRun{}, err
+	}
+	if _, err = q.ExecContext(ctx, `INSERT INTO retention_runs(id,job_id,repository_id,source_id,trigger,state,policy_json,created_at,planned_delete)
+		VALUES(?,?,?,?,?,'queued',?,?,?)`,
+		id, jobID, repositoryID, sourceID, trigger, string(encoded), now.UnixMilli(), len(plan.Delete)); err != nil {
+		return RetentionRun{}, err
+	}
+	for _, item := range plan.Delete {
+		if _, err = q.ExecContext(ctx, `INSERT INTO retention_items(run_id,snapshot_id,restic_id,marker_id,source_id,committed_at,state,updated_at)
+			VALUES(?,?,?,?,?,?,'planned',?)`, id, item.SnapshotID, item.ResticID, item.MarkerID, item.SourceID, item.CommittedAt, now.UnixMilli()); err != nil {
+			return RetentionRun{}, err
+		}
+	}
+	return s.loadRetentionRun(ctx, q, id)
+}
+
+func (s *Service) QueueJobRetention(ctx context.Context, jobID string) (RetentionRun, error) {
+	if !safeID(jobID) {
+		return RetentionRun{}, errors.New("invalid job ID")
+	}
+	tx, err := s.catalog.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return RetentionRun{}, err
+	}
+	defer tx.Rollback()
+	sourceID, repositoryID, timezone, err := s.jobRetentionTarget(ctx, tx, jobID)
+	if err != nil {
+		return RetentionRun{}, err
+	}
+	policy, _, err := loadStoredJobRetention(ctx, tx, jobID, timezone)
+	if err != nil {
+		return RetentionRun{}, err
+	}
+	if !policy.Enabled {
+		return RetentionRun{}, ErrRetentionDisabled
+	}
+	var active bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM retention_runs WHERE job_id=? AND state IN ('queued','running'))`, jobID).Scan(&active); err != nil {
+		return RetentionRun{}, err
+	}
+	if active {
+		return RetentionRun{}, ErrRetentionBusy
+	}
+	run, err := s.queueRetentionRun(ctx, tx, jobID, sourceID, repositoryID, "manual", policy, time.Now().UTC())
+	if err != nil {
+		return RetentionRun{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return RetentionRun{}, err
+	}
+	s.notifyRetention()
+	return run, nil
+}
+
+func (s *Service) retentionRuns(ctx context.Context, jobID string) ([]RetentionRun, error) {
+	rows, err := s.catalog.DB.QueryContext(ctx, `SELECT id FROM retention_runs WHERE job_id=? ORDER BY created_at DESC,id DESC LIMIT ?`, jobID, retentionHistoryLimit)
+	if err != nil {
+		return nil, err
+	}
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	runs := make([]RetentionRun, 0, len(ids))
+	for _, id := range ids {
+		run, err := s.loadRetentionRun(ctx, s.catalog.DB, id)
+		if err != nil {
+			return nil, err
+		}
+		runs = append(runs, run)
+	}
+	return runs, nil
+}
+
+func (s *Service) loadRetentionRun(ctx context.Context, q retentionQueryer, id string) (RetentionRun, error) {
+	var run RetentionRun
+	var encoded string
+	var created int64
+	var started, finished sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT id,job_id,repository_id,source_id,trigger,state,policy_json,created_at,started_at,finished_at,planned_delete,deleted_count,detail
+		FROM retention_runs WHERE id=?`, id).Scan(&run.ID, &run.JobID, &run.RepositoryID, &run.SourceID, &run.Trigger, &run.State, &encoded,
+		&created, &started, &finished, &run.PlannedDelete, &run.DeletedCount, &run.Detail)
+	if err != nil {
+		return run, err
+	}
+	run.CreatedAt = time.UnixMilli(created).UTC()
+	run.StartedAt = unixMillisPointer(started)
+	run.FinishedAt = unixMillisPointer(finished)
+	if err = json.Unmarshal([]byte(encoded), &run.Policy); err != nil {
+		return run, err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT snapshot_id,committed_at,state,detail,restic_id,marker_id,source_id FROM retention_items WHERE run_id=? ORDER BY committed_at DESC,snapshot_id DESC`, id)
+	if err != nil {
+		return run, err
+	}
+	defer rows.Close()
+	run.Items = []RetentionItem{}
+	for rows.Next() {
+		var item RetentionItem
+		if err = rows.Scan(&item.SnapshotID, &item.CommittedAt, &item.State, &item.Detail, &item.ResticID, &item.MarkerID, &item.SourceID); err != nil {
+			return run, err
+		}
+		run.Items = append(run.Items, item)
+	}
+	return run, rows.Err()
+}
+
+func retentionBoolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func unixMillisPointer(value sql.NullInt64) *time.Time {
+	if !value.Valid {
+		return nil
+	}
+	t := time.UnixMilli(value.Int64).UTC()
+	return &t
+}
+
+func (s *Service) JobRetentionStatus(ctx context.Context, jobID string) (JobRetentionStatus, error) {
+	var status JobRetentionStatus
+	sourceID, repositoryID, timezone, err := s.jobRetentionTarget(ctx, s.catalog.DB, jobID)
+	if err != nil {
+		return status, err
+	}
+	status.JobID = jobID
+	status.Policy, status.NextRun, err = loadStoredJobRetention(ctx, s.catalog.DB, jobID, timezone)
+	if err != nil {
+		return status, err
+	}
+	plan, err := s.buildRetentionPlan(ctx, s.catalog.DB, jobID, sourceID, repositoryID, status.Policy, time.Now().UTC())
+	if err != nil {
+		return status, err
+	}
+	status.Preview = plan.Preview
+	status.Runs, err = s.retentionRuns(ctx, jobID)
+	if err != nil {
+		return status, err
+	}
+	status.SpaceWarning, err = s.storageSpaceWarning(ctx, repositoryID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return status, err
+	}
+	for _, run := range status.Runs {
+		if run.State == "failed" || run.State == "interrupted" {
+			status.LastError = run.Detail
+			break
+		}
+	}
+	return status, nil
+}
+
+func (s *Service) SetSnapshotPinned(ctx context.Context, id string, pinned bool) (Snapshot, error) {
+	if !safeID(id) {
+		return Snapshot{}, errors.New("invalid snapshot ID")
+	}
+	result, err := s.catalog.DB.ExecContext(ctx, `UPDATE file_snapshots SET pinned=?
+		WHERE snapshot_id=? AND EXISTS(SELECT 1 FROM snapshots WHERE id=? AND state='committed')`,
+		retentionBoolInt(pinned), id, id)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if n == 0 {
+		return Snapshot{}, sql.ErrNoRows
+	}
+	return s.Snapshot(ctx, id)
+}
+
+func (s *Service) StoragePruneRuns(ctx context.Context, repositoryID string) ([]PruneRun, error) {
+	if !safeID(repositoryID) {
+		return nil, errors.New("invalid repository ID")
+	}
+	rows, err := s.catalog.DB.QueryContext(ctx, `SELECT id,repository_id,trigger,state,created_at,started_at,finished_at,detail
+		FROM prune_runs WHERE repository_id=? ORDER BY created_at DESC,id DESC LIMIT ?`, repositoryID, retentionHistoryLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PruneRun{}
+	for rows.Next() {
+		var run PruneRun
+		var created int64
+		var started, finished sql.NullInt64
+		if err = rows.Scan(&run.ID, &run.RepositoryID, &run.Trigger, &run.State, &created, &started, &finished, &run.Detail); err != nil {
+			return nil, err
+		}
+		run.CreatedAt = time.UnixMilli(created).UTC()
+		run.StartedAt = unixMillisPointer(started)
+		run.FinishedAt = unixMillisPointer(finished)
+		out = append(out, run)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) QueueStoragePrune(ctx context.Context, repositoryID string) (PruneRun, error) {
+	if !safeID(repositoryID) {
+		return PruneRun{}, errors.New("invalid repository ID")
+	}
+	id, err := randomID()
+	if err != nil {
+		return PruneRun{}, err
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	row, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO prune_runs(id,repository_id,trigger,state,created_at)
+		SELECT ?,id,'manual','queued',? FROM storage_repositories WHERE id=?
+		ON CONFLICT(repository_id) WHERE state IN ('queued','running') DO NOTHING`, id, now.UnixMilli(), repositoryID)
+	if err != nil {
+		return PruneRun{}, err
+	}
+	n, err := row.RowsAffected()
+	if err != nil {
+		return PruneRun{}, err
+	}
+	if n == 0 {
+		var exists bool
+		if err = s.catalog.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM storage_repositories WHERE id=?)`, repositoryID).Scan(&exists); err != nil {
+			return PruneRun{}, err
+		}
+		if !exists {
+			return PruneRun{}, sql.ErrNoRows
+		}
+		return PruneRun{}, ErrPruneBusy
+	}
+	s.notifyRetention()
+	return PruneRun{ID: id, RepositoryID: repositoryID, Trigger: "manual", State: "queued", CreatedAt: now}, nil
+}
+
+func storageSpaceWarning(free, total uint64) string {
+	if total == 0 {
+		return ""
+	}
+	var warnings []string
+	if free < total/10 {
+		percent := float64(free) / float64(total) * 100
+		warnings = append(warnings, fmt.Sprintf("свободно %.1f%% места", math.Round(percent*10)/10))
+	}
+	if free < 1<<30 {
+		warnings = append(warnings, "свободно менее 1 ГиБ")
+	}
+	if len(warnings) == 0 {
+		return ""
+	}
+	return "Внимание: " + strings.Join(warnings, ", ") + ". Выполните ротацию и отдельный prune после проверки."
+}
+
+func (s *Service) storageSpaceWarning(ctx context.Context, repositoryID string) (string, error) {
+	var path, mountPath string
+	if err := s.catalog.DB.QueryRowContext(ctx, `SELECT path,mount_path FROM storage_repositories WHERE id=?`, repositoryID).Scan(&path, &mountPath); err != nil {
+		return "", err
+	}
+	if mountPath != "" && !storagehelper.MountPresent(mountPath) {
+		return "Хранилище недоступно: том не смонтирован.", nil
+	}
+	if path == "" {
+		path = s.repo.path
+	}
+	var stats syscall.Statfs_t
+	if err := syscall.Statfs(path, &stats); err != nil {
+		return "Хранилище недоступно: невозможно определить свободное место.", nil
+	}
+	free := stats.Bavail * uint64(stats.Bsize)
+	total := stats.Blocks * uint64(stats.Bsize)
+	return storageSpaceWarning(free, total), nil
+}

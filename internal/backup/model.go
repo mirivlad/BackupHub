@@ -76,6 +76,7 @@ type Snapshot struct {
 	DurationMS     *int64      `json:"duration_ms,omitempty"`
 	RestoreCheck   CheckStatus `json:"restore_check"`
 	CanTestRestore bool        `json:"can_test_restore"`
+	Pinned         bool        `json:"pinned"`
 }
 type File struct {
 	Path     string    `json:"path"`
@@ -94,6 +95,7 @@ type Service struct {
 	stageDir         string
 	wake             chan struct{}
 	verificationWake chan struct{}
+	retentionWake    chan struct{}
 	stopped          chan struct{}
 	once             sync.Once
 	startErr         error
@@ -151,7 +153,7 @@ func New(ctx context.Context, c *catalog.Catalog, v *vault.Vault, repoPath, stag
 
 	svc := &Service{
 		catalog: c, vault: v, repo: repo, stageDir: stageDir, timeouts: timeouts,
-		wake: make(chan struct{}, 1), verificationWake: make(chan struct{}, 1), stopped: make(chan struct{}),
+		wake: make(chan struct{}, 1), verificationWake: make(chan struct{}, 1), retentionWake: make(chan struct{}, 1), stopped: make(chan struct{}),
 	}
 	svc.scheduler = scheduler.New(c, svc)
 	return svc, nil
@@ -171,6 +173,9 @@ func (s *Service) Start(ctx context.Context) error {
 		if err == nil {
 			err = s.recoverVerification(ctx)
 		}
+		if err == nil {
+			err = s.recoverRetention(ctx)
+		}
 		if err != nil {
 			s.startErr = err
 			_ = lease.Close()
@@ -186,6 +191,7 @@ func (s *Service) Start(ctx context.Context) error {
 			defer lease.Close()
 			var workers sync.WaitGroup
 			workers.Go(func() { s.runVerification(ctx) })
+			workers.Go(func() { s.runRetention(ctx) })
 			workers.Go(func() {
 				if err := s.cleanInterruptedStaging(ctx, ""); err != nil && ctx.Err() == nil {
 					slog.Warn("cannot clean interrupted staging", "error", err)

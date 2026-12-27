@@ -1,6 +1,6 @@
 export type Section = 'overview'|'jobs'|'sources'|'storages'|'history'|'runs'|'audit'|'settings'|'workload'|'service-journal'|'about';
 export type SourceTab = 'copies'|'jobs'|'runs'|'properties';
-export type Route = {path:string;section:Section;editor?:'new'|'edit';id?:string;sourceId?:string;sourceTab?:SourceTab;snapshotId?:string;storageCheck?:string;invalid?:boolean};
+export type Route = {path:string;section:Section;editor?:'new'|'edit';retention?:boolean;id?:string;sourceId?:string;sourceTab?:SourceTab;snapshotId?:string;storageCheck?:string;invalid?:boolean};
 const sections = ['overview','jobs','sources','storages','history','runs','audit','settings','workload','service-journal','about'];
 const idPattern=/^[a-zA-Z0-9_-]{1,128}$/;
 export function parseRoute(input:string):Route{
@@ -15,6 +15,7 @@ export function parseRoute(input:string):Route{
   if(id==='new'&&parts.length===2)return {path,section,editor:'new'};
   if(sub==='edit'&&parts.length===3)return {path,section,editor:'edit',id};
  }
+ if(section==='jobs'&&sub==='retention'&&parts.length===3)return {path,section,id,retention:true};
  if(section==='sources'&&['copies','jobs','runs','properties'].includes(sub)){
   if(parts.length===3)return {path,section,sourceId:id,sourceTab:sub as SourceTab};
   if(sub==='copies'&&extra==='snapshot'&&idPattern.test(snapshot)&&parts.length===5)return {path,section,sourceId:id,sourceTab:'copies',snapshotId:snapshot};
@@ -27,14 +28,14 @@ export function parseRoute(input:string):Route{
 export function parentPath(route:Route):string{
  if(route.snapshotId&&route.sourceId)return '/sources/'+route.sourceId+'/copies';
  if(route.snapshotId)return '/history';
- if(route.editor||route.sourceId||route.storageCheck)return '/'+route.section;
+ if(route.editor||route.sourceId||route.storageCheck||route.retention)return '/'+route.section;
  return '/overview';
 }
 export type NavigateOptions={replace?:boolean;returnTo?:string;force?:boolean};
 export type Navigate=(path:string,options?:NavigateOptions)=>void;
 export function routeAllowed(route:Route,role:string){
  if(route.invalid)return false;
- if(route.editor&&role!=='administrator')return false;
+ if((route.editor||route.retention)&&role!=='administrator')return false;
  if(['settings','service-journal'].includes(route.section)&&role!=='administrator')return false;
  if(route.section==='audit'&&!['administrator','auditor'].includes(role))return false;
  return true;

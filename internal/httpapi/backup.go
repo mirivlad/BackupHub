@@ -48,8 +48,12 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			jsonResponse(w, 409, map[string]string{"error": "Уже выполняется проверка или изменение источника. Повторите позже."})
 			return
 		}
-		if errors.Is(err, backup.ErrVerificationBusy) {
+		if errors.Is(err, backup.ErrVerificationBusy) || errors.Is(err, backup.ErrRetentionBusy) || errors.Is(err, backup.ErrPruneBusy) {
 			jsonResponse(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, backup.ErrRetentionDisabled) || errors.Is(err, backup.ErrRetentionInvalid) {
+			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		if errors.Is(err, backup.ErrRestoreCheckUnsupported) || errors.Is(err, backup.ErrRestoreCheckPath) {
@@ -255,6 +259,79 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, 200, map[string]any{"next_runs": next})
 		return
 	}
+	if len(path) >= 3 && path[0] == "jobs" && path[2] == "retention" {
+		id := path[1]
+		if len(path) == 3 {
+			switch r.Method {
+			case http.MethodGet:
+				status, err := s.backup.JobRetentionStatus(r.Context(), id)
+				if err != nil {
+					fail(err)
+					return
+				}
+				jsonResponse(w, http.StatusOK, status)
+			case http.MethodPut:
+				if !isAdmin {
+					jsonResponse(w, http.StatusForbidden, map[string]string{"error": "administrator required"})
+					return
+				}
+				var input backup.JobRetention
+				if !decode(w, r, &input) {
+					return
+				}
+				status, err := s.backup.SetJobRetention(r.Context(), id, input)
+				if err != nil {
+					fail(err)
+					return
+				}
+				s.backup.Audit(r.Context(), user.ID, "job.retention_updated", id)
+				jsonResponse(w, http.StatusOK, status)
+			default:
+				w.Header().Set("Allow", "GET, PUT")
+				jsonResponse(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			}
+			return
+		}
+		if len(path) == 4 {
+			switch path[3] {
+			case "preview":
+				if !isAdmin || !method(w, r, http.MethodPost) {
+					if !isAdmin {
+						jsonResponse(w, http.StatusForbidden, map[string]string{"error": "administrator required"})
+					}
+					return
+				}
+				var input backup.JobRetention
+				if !decode(w, r, &input) {
+					return
+				}
+				preview, err := s.backup.PreviewJobRetention(r.Context(), id, &input)
+				if err != nil {
+					fail(err)
+					return
+				}
+				jsonResponse(w, http.StatusOK, preview)
+				return
+			case "run":
+				if !isAdmin || !method(w, r, http.MethodPost) {
+					if !isAdmin {
+						jsonResponse(w, http.StatusForbidden, map[string]string{"error": "administrator required"})
+					}
+					return
+				}
+				run, err := s.backup.QueueJobRetention(r.Context(), id)
+				if err != nil {
+					fail(err)
+					return
+				}
+				s.backup.Audit(r.Context(), user.ID, "job.retention_queued", id)
+				jsonResponse(w, http.StatusAccepted, run)
+				return
+			}
+		}
+		jsonResponse(w, http.StatusNotFound, map[string]string{"error": "unknown retention operation"})
+		return
+	}
 	if len(path) == 3 && path[0] == "sources" && path[2] == "check" {
 		if !method(w, r, http.MethodPost) {
 			return
@@ -429,6 +506,24 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			s.backup.Audit(r.Context(), user.ID, "storage.check_schedule_updated", id)
 			jsonResponse(w, http.StatusOK, schedule)
 			return
+		case "prune":
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", "POST")
+				jsonResponse(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+				return
+			}
+			if !isAdmin {
+				jsonResponse(w, http.StatusForbidden, map[string]string{"error": "administrator required"})
+				return
+			}
+			run, err := s.backup.QueueStoragePrune(r.Context(), id)
+			if err != nil {
+				fail(err)
+				return
+			}
+			s.backup.Audit(r.Context(), user.ID, "storage.prune_queued", id)
+			jsonResponse(w, http.StatusAccepted, run)
+			return
 		}
 	}
 	if len(path) == 2 && path[0] == "storages" {
@@ -586,6 +681,28 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			}
 			s.backup.Audit(r.Context(), user.ID, "snapshot.restore_to_new", id)
 			jsonResponse(w, 201, map[string]any{"directory": destination, "in_place": false})
+			return
+		case "pin":
+			if !canBackup {
+				jsonResponse(w, 403, map[string]string{"error": "backup permission required"})
+				return
+			}
+			if !method(w, r, http.MethodPut) {
+				return
+			}
+			var req struct {
+				Pinned bool `json:"pinned"`
+			}
+			if !decode(w, r, &req) {
+				return
+			}
+			snapshot, err := s.backup.SetSnapshotPinned(r.Context(), id, req.Pinned)
+			if err != nil {
+				fail(err)
+				return
+			}
+			s.backup.Audit(r.Context(), user.ID, "snapshot.pin_changed", id)
+			jsonResponse(w, http.StatusOK, snapshot)
 			return
 		}
 	}

@@ -4,7 +4,13 @@ const job={id:'fixture-job',name:'Тестовое задание',source_id:sou
 const snapshot={id:'fixture-snapshot',source_id:source.id,source_name:source.name,repository_id:'primary',kind:'sftp',created_at:'2026-12-11T12:00:00Z',verification:'data_sha256_verified',fidelity:'basic_metadata',consistency:'metadata_incremental',can_test_restore:false,restore_check:{state:'not_run'}};
 const storage={id:'primary',name:'Тестовое хранилище',path:'/backup/test',status:'available',free_bytes:1000000000,password_mode:'password',metadata_check:{state:'not_run'},data_check:{state:'not_run'}};
 async function fixture(page,{role='administrator',offline=false,failCheck=false,failedRuns=[],auditEvents=[]}={}){
- let sources=[{...source}],jobs=[{...job}],created=0,restored=[];
+ let sources=[{...source}],jobs=[{...job}],created=0,restored=[],pinned=false;
+ const oldSnapshotId='fixture-old-snapshot';
+ const oldSnapshot={...snapshot,id:oldSnapshotId,created_at:'2026-11-01T12:00:00Z'};
+ let retentionPolicy={enabled:false,keep_last:0,daily_days:0,weekly_weeks:0,monthly_months:0,yearly_years:0,min_age_days:0,timezone:'UTC',schedule_interval_hours:0};
+ let retentionRuns=[],pruneRuns=[];
+ function retentionPreview(policy){return {policy:{...policy},keep:[{snapshot_id:snapshot.id,committed_at:snapshot.created_at,verification:snapshot.verification,pinned,action:'keep',reason:policy.enabled?'Последний проверенный снимок':'Режим без удаления: снимок сохраняется'}],delete:policy.enabled?[{snapshot_id:oldSnapshot.id,committed_at:oldSnapshot.created_at,verification:oldSnapshot.verification,pinned:false,action:'delete',reason:'Удаляется по политике хранения'}]:[],excluded_other_jobs:0};}
+ function retentionStatus(){return {job_id:job.id,policy:{...retentionPolicy},preview:retentionPreview(retentionPolicy),runs:retentionRuns,next_run:retentionPolicy.enabled&&retentionPolicy.schedule_interval_hours>0?'2099-01-01T01:00:00Z':undefined};}
  const routes={
  '/setup/status':{setup_required:false},'/auth/me':{id:'fixture',username:'fixture',role},
  '/health':{service:'running',version:'0.7.4',build_commit:'fixture-build',backups_available:true,timestamp:'2026-12-14T12:00:00Z'},
@@ -25,7 +31,16 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
   if(p==='/backup/sources'&&m==='POST'){
    created++;const data=req.postDataJSON();body={...source,...data,id:'new-source'};sources.push(body);
   }
+  if(p==='/backup/storages/primary/checks')body={schedule:{mode:'metadata',interval_hours:0},runs:[],prunes:pruneRuns};
+  if(p==='/backup/storages/primary/prune'&&m==='POST'){const run={id:'prune-1',repository_id:'primary',trigger:'manual',state:'queued',created_at:'2026-12-14T12:00:00Z',detail:''};pruneRuns=[run,...pruneRuns];body=run;}
+  if(p==='/backup/snapshots')body={snapshots:[{...snapshot,pinned}],total:1};
+  if(p==='/backup/snapshots/fixture-snapshot')body={...snapshot,pinned};
   if(p==='/backup/jobs/fixture-job'&&m==='PUT'){body={...jobs[0],...req.postDataJSON()};jobs[0]=body;}
+  if(p==='/backup/jobs/fixture-job/retention'&&m==='GET')body=retentionStatus();
+  if(p==='/backup/jobs/fixture-job/retention'&&m==='PUT'){retentionPolicy={...req.postDataJSON()};body=retentionStatus();}
+  if(p==='/backup/jobs/fixture-job/retention/preview'&&m==='POST')body=retentionPreview({...retentionPolicy,...req.postDataJSON()});
+  if(p==='/backup/jobs/fixture-job/retention/run'&&m==='POST'){const run={id:'retention-run-1',job_id:job.id,repository_id:'primary',source_id:source.id,trigger:'manual',state:'queued',policy:{...retentionPolicy},created_at:'2026-12-14T12:00:00Z',planned_delete:1,deleted_count:0,detail:'',items:[{snapshot_id:oldSnapshot.id,committed_at:oldSnapshot.created_at,state:'planned',detail:''}]};retentionRuns=[run,...retentionRuns];body=run;}
+  if(p==='/backup/snapshots/fixture-snapshot/pin'&&m==='PUT'){pinned=Boolean(req.postDataJSON().pinned);body={...snapshot,pinned};}
   if(p==='/backup/snapshots/fixture-snapshot/restore'&&m==='POST'){restored=req.postDataJSON().paths;body={directory:'/test-only/restores/fixture'};}
   if(p.endsWith('/check')&&m==='POST')body={access_status:failCheck?'auth_failed':'ok',access_hint:failCheck?'Неверный пароль':'Проверено',access_checked_at:'2026-12-14T12:00:00Z'};
   await route.fulfill({status:body===undefined?404:200,json:body??{error:'fixture endpoint unavailable'}});
@@ -229,4 +244,62 @@ test('long filename failure has a specific label and safe path details',async({p
  await expect(d).toContainText('errno: 36');
  await expect(d).toContainText('op-long');
  await expect(d).toContainText('байт 123456');
+});
+
+test('retention policy has dedicated route, exact preview, explicit enable and confirmation',async({page})=>{
+ await fixture(page);
+ await page.goto('/#/jobs');
+ await page.getByRole('button',{name:'Другие действия · '+job.name}).click();
+ await page.getByRole('button',{name:'Политика хранения',exact:true}).click();
+ await expect(page).toHaveURL(/#\/jobs\/fixture-job\/retention$/);
+ await expect(page.getByRole('heading',{level:1,name:'Политика хранения',exact:true})).toBeVisible();
+ await expect(page.getByText('Режим без удаления: все снимки сохраняются независимо от значений ниже.')).toBeVisible();
+ await expect(page.getByRole('button',{name:'Запустить ротацию сейчас'})).toBeDisabled();
+ await page.getByLabel('Явно включить удаление по политике хранения').check();
+ await page.getByLabel('Хранить последних снимков').fill('1');
+ await page.getByRole('button',{name:'Предпросмотр',exact:true}).click();
+ await expect(page.getByText('Будут удалены')).toBeVisible();
+ await expect(page.getByText('fixture-old-snapshot',{exact:true})).toBeVisible();
+ await page.getByRole('button',{name:'Сохранить политику'}).click();
+ await expect(page.getByRole('status').filter({hasText:'Политика сохранена'})).toBeVisible();
+ await expect(page.getByRole('button',{name:'Запустить ротацию сейчас'})).toBeEnabled();
+ page.once('dialog',d=>d.dismiss());
+ await page.getByRole('button',{name:'Запустить ротацию сейчас'}).click();
+ await expect(page.getByText('Ротация ещё не запускалась.')).toBeVisible();
+ page.once('dialog',d=>d.accept());
+ await page.getByRole('button',{name:'Запустить ротацию сейчас'}).click();
+ await expect(page.getByRole('status').filter({hasText:'Ротация поставлена в очередь'})).toBeVisible();
+ await expect(page.getByText('В очереди',{exact:true})).toBeVisible();
+ await page.getByText('Точные снимки (1)').click();
+ await expect(page.getByText('fixture-old-snapshot',{exact:true}).last()).toBeVisible();
+ await page.getByRole('navigation',{name:'Хлебные крошки'}).getByRole('link',{name:'Задания'}).click();
+ await expect(page).toHaveURL(/#\/jobs$/);
+});
+
+test('snapshot pin protects copies and is addressable from history',async({page})=>{
+ await fixture(page);
+ await page.goto('/#/history');
+ await page.getByRole('button',{name:'Закрепить снимок fixture-snapshot'}).click();
+ await expect(page.getByRole('button',{name:'Открепить снимок fixture-snapshot'})).toBeVisible();
+ await expect(page.getByText('Закреплён',{exact:true})).toBeVisible();
+});
+
+test('non-admin cannot open retention policy route',async({page})=>{
+ await fixture(page,{role:'backup_operator'});
+ await page.goto('/#/jobs/fixture-job/retention');
+ await expect(page.getByRole('heading',{name:'Нет доступа'})).toBeVisible();
+});
+
+test('storage maintenance exposes separate confirmed prune',async({page})=>{
+ await fixture(page);
+ await page.goto('/#/storages/primary/checks');
+ await expect(page.getByRole('heading',{name:'Проверки · Тестовое хранилище'})).toBeVisible();
+ await expect(page.getByText('Prune ещё не запускался.')).toBeVisible();
+ page.once('dialog',d=>d.dismiss());
+ await page.getByRole('button',{name:'Запустить prune'}).click();
+ await expect(page.getByText('Prune ещё не запускался.')).toBeVisible();
+ page.once('dialog',d=>d.accept());
+ await page.getByRole('button',{name:'Запустить prune'}).click();
+ await expect(page.getByRole('status').filter({hasText:'Prune поставлен в очередь'})).toBeVisible();
+ await expect(page.getByText('В очереди',{exact:true})).toBeVisible();
 });
