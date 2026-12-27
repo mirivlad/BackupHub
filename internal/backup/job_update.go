@@ -71,6 +71,13 @@ func (s *Service) UpdateJob(ctx context.Context, id string, in CreateBackupJob) 
 	if enabled != 0 && oldNext <= now.Unix() {
 		return empty, errors.New("cannot edit an already queued job; let it finish first")
 	}
+	var retentionRunning bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM retention_runs WHERE job_id=? AND state='running')`, id).Scan(&retentionRunning); err != nil {
+		return empty, err
+	}
+	if retentionRunning {
+		return empty, ErrRetentionRunning
+	}
 	retries, step, err = in.retrySettings(retries, step)
 	if err != nil {
 		return empty, err
@@ -92,6 +99,9 @@ func (s *Service) UpdateJob(ctx context.Context, id string, in CreateBackupJob) 
 	if err == nil && oldProfile.Valid {
 		_, err = tx.ExecContext(ctx, `DELETE FROM schedule_profiles WHERE id=? AND NOT EXISTS(SELECT 1 FROM schedule_entries WHERE profile_id=?)`, oldProfile.String, oldProfile.String)
 	}
+	// Queued retention runs preserve their durable intent and original IDs;
+	// the worker resolves them under the repository lock against actual Restic
+	// state after source/repository changes.
 	if err == nil {
 		err = tx.Commit()
 	}

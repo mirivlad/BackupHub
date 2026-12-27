@@ -163,14 +163,24 @@ func prepareRecoveredCatalog(ctx context.Context, staging string, manifest recov
 	if _, err = scheduler.New(c, nil).RecoverInterrupted(ctx); err != nil {
 		return err
 	}
+	finishedAt := time.Now().UnixMilli()
 	if _, err = c.DB.ExecContext(ctx, `UPDATE verification_runs SET state='interrupted',finished_at=?,
-	 detail='Операция остановлена при восстановлении каталога.' WHERE state IN ('queued','running')`, time.Now().UnixMilli()); err != nil {
+	 detail='Операция остановлена при восстановлении каталога.' WHERE state IN ('queued','running')`, finishedAt); err != nil {
+		return err
+	}
+	if _, err = c.DB.ExecContext(ctx, `UPDATE retention_runs SET state='interrupted',finished_at=?,
+	 detail='Операция остановлена при восстановлении каталога.' WHERE state IN ('queued','running')`, finishedAt); err != nil {
+		return err
+	}
+	if _, err = c.DB.ExecContext(ctx, `UPDATE prune_runs SET state='interrupted',finished_at=?,
+	 detail='Операция остановлена при восстановлении каталога.' WHERE state IN ('queued','running')`, finishedAt); err != nil {
 		return err
 	}
 	for _, statement := range []string{
 		"UPDATE schedule_entries SET enabled=0, manual_pending=0, manual_queued_unix=NULL",
 		"DELETE FROM backup_staging",
 		"UPDATE repository_check_schedules SET next_run=NULL",
+		"UPDATE job_retention_policies SET next_run=NULL",
 		"DELETE FROM sessions",
 		"DELETE FROM bootstrap",
 		"PRAGMA wal_checkpoint(TRUNCATE)",

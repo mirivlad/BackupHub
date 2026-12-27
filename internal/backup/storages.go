@@ -33,6 +33,8 @@ type Storage struct {
 	MountPath     string      `json:"mount_path,omitempty"`
 	PasswordMode  string      `json:"password_mode"`
 	FreeBytes     uint64      `json:"free_bytes"`
+	TotalBytes    uint64      `json:"total_bytes"`
+	SpaceWarning  string      `json:"space_warning,omitempty"`
 	Status        string      `json:"status"`
 	MetadataCheck CheckStatus `json:"metadata_check"`
 	DataCheck     CheckStatus `json:"data_check"`
@@ -116,6 +118,8 @@ func (s *Service) ListStorages(ctx context.Context) ([]Storage, error) {
 		if syscall.Statfs(x.Path, &stats) == nil {
 			if info, err := os.Lstat(filepath.Join(x.Path, "config")); err == nil && info.Mode().IsRegular() {
 				x.FreeBytes = stats.Bavail * uint64(stats.Bsize)
+				x.TotalBytes = stats.Blocks * uint64(stats.Bsize)
+				x.SpaceWarning = storageSpaceWarning(x.FreeBytes, x.TotalBytes)
 				x.Status = "available"
 			}
 		}

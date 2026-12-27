@@ -12,7 +12,7 @@ Each `Transaction.Put(name, stream)` stores one provisional encrypted Restic sna
 
 The manifest includes the application snapshot identity, consistency and metadata-fidelity declarations, verification state, optional restore recipe, required component list, SHA-256 digests, sizes, and Restic snapshot IDs. Every snapshot is logically identified by its stable BackupHub ID, not a SQLite row or an internal Restic UUID.
 
-**Only the manifest tag `bh-commit-<BackupHub snapshot ID>` constitutes a published BackupHub checkpoint.** Staging objects use `bh-pending` and remain **unpublished** if the operation fails or the process crashes. The current adapter intentionally does not delete abandoned objects. A future privileged, reference-aware garbage collector must guard against deleting a component used by any committed manifest. **Do not run restic forget/prune against such repositories using ad hoc tag policies.**
+**Only the manifest tag `bh-commit-<BackupHub snapshot ID>` constitutes a published BackupHub checkpoint.** Staging objects use `bh-pending` and remain **unpublished** if the operation fails or the process crashes. Abandoned objects are reported but not deleted automatically. The explicit retention executor deletes only exact planned snapshot IDs after validating the marker/native manifest, commits SQLite changes separately, and leaves unowned or external snapshots untouched; see docs/retention.md. **Do not run restic forget/prune against such repositories using ad hoc tag policies.**
 
 This format is an interim testable v1. It must be signed off for compatibility and disaster recovery before declaring P0 ready.
 

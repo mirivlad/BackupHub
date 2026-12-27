@@ -3,7 +3,8 @@
  import VerificationHistory from './VerificationHistory.svelte';
  import {checkActive, checkDate, type CheckMode, type CheckSchedule, type VerificationRun} from './verification';
 
- type Checks = {schedule: CheckSchedule; runs: VerificationRun[]};
+ type PruneRun={id:string;repository_id:string;trigger:string;state:string;created_at:string;started_at?:string;finished_at?:string;detail:string};
+ type Checks = {schedule: CheckSchedule; runs: VerificationRun[]; prunes?: PruneRun[]};
  let {id, name, canConfigure, canRun, request, refreshStorages}:{
   id: string;
   name: string;
@@ -62,6 +63,19 @@
    busy = false;
   }
  }
+ async function queuePrune(){
+  if(!window.confirm('Запустить Restic prune этого хранилища? Он освобождает неиспользуемые данные и требует эксклюзивной блокировки репозитория. Живые снимки не удаляются.'))return;
+  busy=true;error='';notice='';
+  try{
+   await request(path+'/prune',{method:'POST',headers:{'X-BackupHub-CSRF':csrf()},signal:controller.signal});
+   notice='Prune поставлен в очередь. Он выполнится при отсутствии активных копирований.';
+   await Promise.all([refresh(),refreshStorages()]);
+  }catch(e){if(!controller.signal.aborted)error=e instanceof Error?e.message:'Prune не запущен';}
+  finally{busy=false;}
+ }
+ function pruneLabel(state:string){return ({queued:'В очереди',running:'Выполняется',passed:'Завершено',failed:'Ошибка',interrupted:'Прервано'} as Record<string,string>)[state]??state;}
+ function pruneTone(state:string){return state==='passed'?'good-state':state==='queued'||state==='running'?'info-state':'warn-state';}
+ function pruneDate(value:string){return new Date(value).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});}
 
  onMount(() => {
   void refresh();
@@ -107,6 +121,21 @@
  {#if error}<p class="error" role="alert">{error}</p>{/if}
  {#if notice}<p class="notice" role="status">{notice}</p>{/if}
  {#if data}<VerificationHistory runs={data.runs}/>{:else if loading}<p class="secondary">Загрузка проверок…</p>{/if}
+ <div class="prune-panel">
+  <h3>Освобождение места · prune</h3>
+  <p class="secondary">Restic prune выполняется отдельно от ротации и проверок. Он удаляет только неиспользуемые данные репозитория; перед запуском убедитесь, что свободного места достаточно для временных файлов Restic.</p>
+  {#if canConfigure}<div class="heading-actions"><button class="outline" type="button" disabled={!data||busy||!!data.prunes?.some(run=>run.state==='queued'||run.state==='running')} onclick={()=>void queuePrune()}>Запустить prune</button></div>{/if}
+  {#if data?.prunes?.length}
+   <ul class="prune-runs">
+    {#each data.prunes as run(run.id)}
+     <li>
+      <div class="prune-run"><strong>{pruneDate(run.started_at??run.created_at)}</strong><span class={'check-badge '+pruneTone(run.state)}>{pruneLabel(run.state)}</span></div>
+      {#if run.detail}<details open={run.state==='failed'}><summary>Подробности</summary><pre>{run.detail}</pre></details>{/if}
+     </li>
+    {/each}
+   </ul>
+  {:else if data}<p class="secondary">Prune ещё не запускался.</p>{/if}
+ </div>
 </div>
 
 <style>
@@ -116,4 +145,10 @@
  label{display:grid;gap:6px}
  input,select{padding:8px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--text)}
  button{min-height:36px}
+ .prune-panel{border-top:1px solid var(--line);margin-top:16px;padding-top:14px}
+ .prune-panel h3{margin:0 0 8px}
+ .prune-runs{margin:10px 0 0;padding:0;list-style:none;max-height:280px;overflow:auto}
+ .prune-runs li{border-top:1px solid var(--line);padding:9px 0}
+ .prune-run{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+ .prune-run strong{font-size:12px}
 </style>

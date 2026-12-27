@@ -42,11 +42,13 @@ func resultFor(action string) string {
 		return "failed"
 	case "source.access_checked":
 		return "unknown" // older events did not record result
-	case "backup.queued", "backup.retry", "storage.check_queued", "snapshot.restore_check_queued":
+	case "backup.queued", "backup.retry", "storage.check_queued", "snapshot.restore_check_queued", "job.retention_queued", "storage.prune_queued":
 		return "queued"
 	case "snapshot.export_requested":
 		return "requested"
-	case "admin.created", "auth.login", "auth.logout", "source.created", "source.updated", "job.created", "job.updated", "job.storage_changed", "job.pause", "job.resume", "backup.cancel-retry", "storage.created", "storage.check_schedule_updated", "snapshot.restore_to_new", "system.default_storage_mode_changed":
+	case "job.retention_failed", "storage.prune_failed", "storage.prune_interrupted":
+		return "failed"
+	case "admin.created", "auth.login", "auth.logout", "source.created", "source.updated", "job.created", "job.updated", "job.storage_changed", "job.pause", "job.resume", "backup.cancel-retry", "storage.created", "storage.check_schedule_updated", "snapshot.restore_to_new", "system.default_storage_mode_changed", "job.retention_updated", "job.retention_completed", "snapshot.pin_changed", "storage.prune_completed":
 		return "success"
 	default:
 		return "unknown"

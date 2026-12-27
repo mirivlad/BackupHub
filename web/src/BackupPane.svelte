@@ -2,6 +2,7 @@
  import {onMount,tick,untrack} from 'svelte';
  import {viewState,listState,type Route,type Navigate,type SourceTab,type Section as AppSection} from './navigation';
  import StoragePane from './StoragePane.svelte';
+ import RetentionPane from './RetentionPane.svelte';
  import ActionMenu from './ActionMenu.svelte';
  import NavIcon from './NavIcon.svelte';
  import StatusHint from './StatusHint.svelte';
@@ -13,8 +14,8 @@
  type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;domain?:string;database:string;access_status?:string;access_hint?:string;access_checked_at?:string;auth_method?:string;host_key_fingerprint?:string;capture_mode?:string;full_interval_days?:number;smb_dialect?:string;last_smb_dialect?:string;};
  type Storage={id:string;name:string;path:string;free_bytes:number;status:string;password_mode:string};
  type Profile={mode:'interval'|'daily'|'weekly'|'cron';interval_value:number;interval_unit:string;days_of_week:string;hour:number;minute:number;timezone:string;first_run:string;cron_expression?:string};
- type Job={id:string;name:string;source_id:string;source_name:string;repository_id:string;schedule:Profile;enabled:boolean;next_run:string;last_copy?:string;copy_due?:string;copy_status?:string;running:boolean;manual_queued:boolean;current_state?:string; retry_count:number; retry_interval_minutes:number; operation_id?:string; attempt?:number; next_retry?:string; wait_reason?:string; reconciling?:boolean};
- type Snapshot={id:string;source_id:string;source_name:string;repository_id:string;kind:string;created_at:string;verification:string;fidelity:string;consistency:string;duration_ms?:number;restore_check:CheckStatus;can_test_restore:boolean};
+ type Job={id:string;name:string;source_id:string;source_name:string;repository_id:string;schedule:Profile;enabled:boolean;next_run:string;last_copy?:string;copy_due?:string;copy_status?:string;running:boolean;manual_queued:boolean;current_state?:string; retry_count:number; retry_interval_minutes:number; operation_id?:string; attempt?:number; next_retry?:string; wait_reason?:string; reconciling?:boolean; retention_enabled?:boolean};
+ type Snapshot={id:string;source_id:string;source_name:string;repository_id:string;kind:string;created_at:string;verification:string;fidelity:string;consistency:string;duration_ms?:number;restore_check:CheckStatus;can_test_restore:boolean;pinned?:boolean;partial_deletion?:boolean};
  type Run={id:string;task_id:string;state:string;started_at:string;finished_at?:string;failure_code?:string;snapshot_id?:string; operation_id?:string; attempt:number; failure_stage?:string; failure_detail?:string; operation_state?:string; operation_failure?:string; next_retry?:string};
  let {route,role,onNavigate,navigatePath,backTo,registerGuard,onPageTitle}:{route:Route;role:string;onNavigate:(section:AppSection)=>void;navigatePath:Navigate;backTo:(fallback?:string,force?:boolean)=>void;registerGuard:(guard:()=>boolean,dirty:()=>boolean)=>()=>void;onPageTitle:(title:string)=>void}=$props();
  let section=$derived(route.section as Section);
@@ -438,6 +439,13 @@
   });
  }
  async function jobAction(id:string,op:'run'|'pause'|'resume'){await runAction(async()=>{await api('/jobs/'+encodeURIComponent(id)+'/'+op,actionBody());notice=op==='run'?'Запуск в очереди. Результат появится в журнале выполнения.':op==='pause'?'Задание приостановлено':'Задание включено';});}
+ async function togglePin(s:Snapshot){
+  if(s.pinned&&!window.confirm('Снять закрепление снимка? Он снова сможет быть удалён политикой хранения.'))return;
+  await runAction(async()=>{
+   await api('/snapshots/'+encodeURIComponent(s.id)+'/pin',{...jsonBody({pinned:!s.pinned}),method:'PUT'});
+   notice=s.pinned?'Закрепление снимка снято.':'Снимок закреплён: политика хранения не удалит его.';
+  });
+ }
  function weekdayToggle(day:number,checked:boolean){scheduleForm.weekdays=checked?[...scheduleForm.weekdays,day]:scheduleForm.weekdays.filter(n=>n!==day);}
  onMount(()=>{
   const unregister=registerGuard(canLeave,dirty);
@@ -475,6 +483,9 @@
     }
     editorBaseline=editing?editorValue():'';
     if(editing)void tick().then(()=>document.querySelector<HTMLElement>('.editor-card input')?.focus({preventScroll:true}));
+   }else if(current.retention){
+    const item=jobs.find(j=>j.id===current.id);
+    onPageTitle(item?'Политика хранения · '+item.name:'Политика хранения');
    }else if(current.snapshotId){
     sourceID=current.sourceId??'';void loadSnapshot(current.snapshotId);
    }else if(current.sourceId){
@@ -491,13 +502,13 @@
 <section class="work-area">
  {#if section!=='storages'||!loaded}<header class="workspace-header">
   <div>
-   <h1>{route.snapshotId?'Содержимое резервной копии':route.storageCheck?'Проверки хранилища':route.editor&&section==='storages'?'Новое хранилище':route.editor&&section!=='storages'?(route.editor==='new'?(section==='jobs'?'Новое задание':'Новый источник'):(section==='jobs'?'Редактирование задания':'Редактирование источника')):({overview:'Обзор',jobs:'Задания',sources:'Источники',storages:'Хранилища',history:'История копий',runs:'Журнал выполнения'} as Record<Section,string>)[section]} {#if loaded&&!route.editor&&!route.sourceId&&!route.snapshotId&&!route.storageCheck}{#if section==='sources'}<span class="count">{visibleSources.length} / {sources.length}</span>{:else if section==='jobs'}<span class="count">{visibleJobs.length} / {jobs.length}</span>{:else if section==='runs'}<span class="count">{runs.length}</span>{/if}{/if}</h1>
+   <h1>{route.retention?'Политика хранения':route.snapshotId?'Содержимое резервной копии':route.storageCheck?'Проверки хранилища':route.editor&&section==='storages'?'Новое хранилище':route.editor&&section!=='storages'?(route.editor==='new'?(section==='jobs'?'Новое задание':'Новый источник'):(section==='jobs'?'Редактирование задания':'Редактирование источника')):({overview:'Обзор',jobs:'Задания',sources:'Источники',storages:'Хранилища',history:'История копий',runs:'Журнал выполнения'} as Record<Section,string>)[section]} {#if loaded&&!route.editor&&!route.sourceId&&!route.snapshotId&&!route.storageCheck&&!route.retention}{#if section==='sources'}<span class="count">{visibleSources.length} / {sources.length}</span>{:else if section==='jobs'}<span class="count">{visibleJobs.length} / {jobs.length}</span>{:else if section==='runs'}<span class="count">{runs.length}</span>{/if}{/if}</h1>
 
   </div>
   <div class="heading-actions">
-   {#if route.editor||route.snapshotId||route.sourceId||route.storageCheck}<button class="outline" disabled={saving} onclick={()=>backTo()}>← Назад</button>{/if}
+   {#if route.editor||route.snapshotId||route.sourceId||route.storageCheck||route.retention}<button class="outline" disabled={saving} onclick={()=>backTo()}>← Назад</button>{/if}
    {#if !route.editor&&!route.snapshotId}<button class="outline" onclick={()=>void refresh()} disabled={busy}>Обновить</button>{/if}
-   {#if canConfigure&&!route.editor&&!route.sourceId&&!route.snapshotId&&['sources','jobs'].includes(section)}<button class="primary" disabled={busy} onclick={()=>startNew(section as 'sources'|'jobs')}>＋ {section==='sources'?'Источник':'Задание'}</button>{/if}
+   {#if canConfigure&&!route.editor&&!route.sourceId&&!route.snapshotId&&!route.retention&&!route.storageCheck&&['sources','jobs'].includes(section)}<button class="primary" disabled={busy} onclick={()=>startNew(section as 'sources'|'jobs')}>＋ {section==='sources'?'Источник':'Задание'}</button>{/if}
   </div>
  </header>{/if}
  {#if error}<div class="error" role="alert">{error}</div>{/if}
@@ -687,7 +698,11 @@
   </section>
   {/if}
  {:else if section==='jobs'}
-  {#if route.editor&&editing&&canConfigure}
+  {#if route.retention}
+   {#if jobs.some(j=>j.id===route.id)}
+    {#key route.id}<RetentionPane jobId={route.id!} jobName={jobs.find(j=>j.id===route.id)?.name??route.id!}/>{/key}
+   {:else}<section class="detail-card"><p class="secondary">Задание не найдено или недоступно.</p></section>{/if}
+  {:else if route.editor&&editing&&canConfigure}
    <section class="detail-card editor-card">
 
     {#if sources.length===0||availableStorages.length===0}
@@ -747,7 +762,7 @@
    {:else}<div class="table-scroll"><table class="compact-table"><thead><tr><th>Задание</th><th>Хранилище</th><th>Расписание</th><th>Состояние</th><th>Действия</th></tr></thead><tbody>
     {#each visibleJobs as j(j.id)}<tr><td><strong>{j.name}</strong><small class="subline"><button class="text-button" onclick={()=>void goToSource(j.source_id)}>{j.source_name}</button></small></td>
      <td>{storages.find(s=>s.id===j.repository_id)?.name??j.repository_id}</td>
-     <td class="wrap-cell">{scheduleText(j.schedule)}<small class="subline">Следующий: {j.enabled?fmt(j.next_run):'—'}</small></td>
+     <td class="wrap-cell">{scheduleText(j.schedule)}<small class="subline">Следующий: {j.enabled?fmt(j.next_run):'—'}</small>{#if j.retention_enabled}<small class="subline">Политика хранения включена</small>{/if}</td>
      <td>
       <span class:muted={!j.enabled} class:active-state={j.running} class:warn-state={j.enabled&&!j.running&&(!!j.next_retry||j.manual_queued||j.reconciling)} class:good-state={j.enabled&&!j.running&&!j.operation_id&&!j.manual_queued} class="status">{jobState(j)}</span>
       {#if j.attempt}<small class="subline">Попытка {j.attempt} из {j.retry_count+1}</small>{/if}
@@ -770,6 +785,7 @@
        {/if}
       {/if}
       {#if canConfigure}<button class="text-button" onclick={()=>beginEditJob(j)} disabled={busy||j.running||!!j.operation_id}><NavIcon name="edit" size={16}/>Изменить</button>
+       <button class="text-button" onclick={()=>navigatePath('/jobs/'+encodeURIComponent(j.id)+'/retention')} disabled={busy}><NavIcon name="settings" size={16}/>Политика хранения</button>
       {/if}
        {#if canRun&&j.next_retry}<button class="text-button" onclick={()=>void changeRetry(j,true)} disabled={busy}><NavIcon name="cancel" size={16}/>Отменить ожидающий повтор</button>{/if}
        {#if canConfigure}<button class="text-button" onclick={()=>void jobAction(j.id,j.enabled?'pause':'resume')} disabled={busy} ><NavIcon name={j.enabled?'pause':'play'} size={16}/>{j.enabled?'Пауза':'Включить'}</button>{/if}
@@ -921,7 +937,7 @@
   {:else if !snapshots.length}<div class="empty-state"><strong>Нет резервных копий по выбранным условиям</strong></div>
   {:else}
    <div class="table-scroll"><table><thead><tr><th>Дата</th>{#if global}<th>Источник</th>{/if}<th>Хранилище</th><th>Длительность</th><th>Целостность при записи</th><th>Пробное восстановление</th><th></th></tr></thead><tbody>
-   {#each snapshots as s(s.id)}<tr><td>{fmt(s.created_at)}{#if s.consistency==='metadata_incremental'}<small class="subline" title="Целостность сохранённых данных не подтверждает свежесть источника">Инкрементальный по метаданным</small>{/if}</td>{#if global}<td><strong>{s.source_name}</strong></td>{/if}<td>{storageName(s.repository_id)}<small class="subline">{storages.find(st=>st.id===s.repository_id)?.status==='available'?'Доступно при последней проверке':storages.find(st=>st.id===s.repository_id)?'Недоступно или не проверено':'Состояние неизвестно'}</small></td><td>{formatDuration(s.duration_ms)}</td><td><span class:good-state={s.verification==='data_sha256_verified'} class:warn-state={s.verification!=='data_sha256_verified'} class="status">{s.verification==='data_sha256_verified'?'Проверено':'Требует проверки'}</span></td><td>{#if s.can_test_restore}<span class={'check-badge '+checkTone(s.restore_check.state)} title={s.restore_check.finished_at?checkDate(s.restore_check.finished_at):''}>{restoreCheckLabel(s.restore_check.state)}</span>{:else}<span class="secondary">Для файловых источников</span>{/if}</td><td><button class="outline" disabled={busy||snapshotLoading} onclick={()=>void showSnapshot(s)}>Открыть снимок</button></td></tr>{/each}
+   {#each snapshots as s(s.id)}<tr><td>{fmt(s.created_at)}{#if s.partial_deletion}<small class="subline"><span class="status warn-state">Удаление не завершено</span></small>{/if}{#if s.pinned}<small class="subline"><span class="status good-state">Закреплён</span></small>{/if}{#if s.consistency==='metadata_incremental'}<small class="subline" title="Целостность сохранённых данных не подтверждает свежесть источника">Инкрементальный по метаданным</small>{/if}</td>{#if global}<td><strong>{s.source_name}</strong></td>{/if}<td>{storageName(s.repository_id)}<small class="subline">{storages.find(st=>st.id===s.repository_id)?.status==='available'?'Доступно при последней проверке':storages.find(st=>st.id===s.repository_id)?'Недоступно или не проверено':'Состояние неизвестно'}</small></td><td>{formatDuration(s.duration_ms)}</td><td><span class:good-state={s.verification==='data_sha256_verified'} class:warn-state={s.verification!=='data_sha256_verified'} class="status">{s.verification==='data_sha256_verified'?'Проверено':'Требует проверки'}</span></td><td>{#if s.can_test_restore}<span class={'check-badge '+checkTone(s.restore_check.state)} title={s.restore_check.finished_at?checkDate(s.restore_check.finished_at):''}>{restoreCheckLabel(s.restore_check.state)}</span>{:else}<span class="secondary">Для файловых источников</span>{/if}</td><td><div class="row-actions">{#if canRun}<button class="outline" disabled={busy||snapshotLoading||s.partial_deletion} title={s.partial_deletion?'Сначала завершите ранее начатое удаление ротацией':''} aria-label={(s.pinned?'Открепить':'Закрепить')+' снимок '+s.id} onclick={()=>void togglePin(s)}>{(s.pinned?'Открепить':'Закрепить')}</button>{/if}<button class="outline" disabled={busy||snapshotLoading} onclick={()=>void showSnapshot(s)}>Открыть снимок</button></div></td></tr>{/each}
    </tbody></table></div>
    <div class="heading-actions"><button class="outline" disabled={page===0||snapshotLoading} onclick={()=>movePage(page-1)}>Назад</button><span>{page*pageSize+1}–{Math.min((page+1)*pageSize,snapshotTotal)} из {snapshotTotal}</span><button class="outline" disabled={(page+1)*pageSize>=snapshotTotal||snapshotLoading} onclick={()=>movePage(page+1)}>Далее</button></div>
   {/if}
