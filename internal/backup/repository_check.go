@@ -13,6 +13,7 @@ func (r *repository) check(ctx context.Context, allData bool) error {
 }
 
 func (r *repository) checkWithProgress(ctx context.Context, allData bool, progress func(float64)) error {
+	r.prepareResticLock(ctx)
 	args := []string{"check"}
 	if allData {
 		args = append(args, "--read-data")
@@ -24,7 +25,7 @@ func (r *repository) checkWithProgress(ctx context.Context, allData bool, progre
 	stdout := checkOutput{output: boundedOutput{max: 4096}, progress: progress}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("restic check: %w\n%s", err, strings.TrimSpace(stderr.String()+"\n"+stdout.output.String()))
+		return resticLockError(fmt.Errorf("restic check: %w\n%s", err, strings.TrimSpace(stderr.String()+"\n"+stdout.output.String())))
 	}
 	return nil
 }

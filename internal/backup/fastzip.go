@@ -83,6 +83,7 @@ func (r *repository) zipFromResticTar(ctx context.Context, snapshotID, root, dir
 	if !filepath.IsAbs(absolute) {
 		return errors.New("invalid archive directory")
 	}
+	r.prepareResticLock(ctx)
 	cmd := r.command(ctx, nil, "dump", "--archive", "tar", snapshotID, absolute)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {

@@ -81,7 +81,7 @@ func seedLockFixture(t *testing.T, ctx context.Context, repo *repository) {
 
 func TestScheduledBackupPreservesActiveAndStaleResticLocks(t *testing.T) {
 	requireIntegrationRestic(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	service := serviceFixture(t)
 	dir := privateDir(t)
@@ -114,10 +114,11 @@ func TestScheduledBackupPreservesActiveAndStaleResticLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	if ran, err := service.scheduler.RunDue(ctx); !ran || !errors.Is(err, errResticRepositoryLocked) {
-		t.Fatalf("a live lock must survive an attempted backup: ran=%v err=%v", ran, err)
+		t.Fatalf("a live lock must not be removed by an attempted backup: ran=%v err=%v", ran, err)
 	}
 	runs, err := service.RecentRuns(ctx)
-	if err != nil || len(runs) != 1 || runs[0].FailureCode != "restic_repository_locked" || runs[0].SnapshotID != "" {
+	if err != nil || len(runs) != 1 || runs[0].FailureCode != "restic_repository_locked" || runs[0].SnapshotID != "" ||
+		runs[0].OperationState != "waiting" || runs[0].NextRetry == nil {
 		t.Fatalf("unexpected journal result for a live lock: %#v %v", runs, err)
 	}
 
@@ -126,41 +127,62 @@ func TestScheduledBackupPreservesActiveAndStaleResticLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.executeVerification(ctx, check)
-	if done := waitVerification(t, service, check.ID, terminalVerification); done.State != "failed" ||
-		!strings.Contains(done.Detail, "заблокирован") {
-		t.Fatalf("maintenance did not report the live lock: %+v", done)
+	waiting := waitVerification(t, service, check.ID, func(state string) bool { return state == "queued" })
+	if waiting.Attempts != 1 || waiting.NextAttemptAt == nil || !strings.Contains(waiting.Detail, "заблокирован") {
+		t.Fatalf("maintenance did not queue a clear lock retry: %+v", waiting)
 	}
 	if err = holder.Process.Signal(syscall.Signal(0)); err != nil {
 		t.Fatalf("live Restic lock holder was touched: %v", err)
 	}
 	waitForResticLock(t, service.repo)
 
-	// An uncatchable termination leaves the real Restic lock on disk.
+	// An uncatchable termination leaves a real stale Restic lock on disk.
 	if err = holder.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	_ = holder.Wait()
 	waitForResticLock(t, service.repo)
-	if err = service.Manual(ctx, job.ID); err != nil {
+
+	// The queued check retries after the dead process left its stale lock and
+	// removes only that stale lock through standard Restic unlock.
+	service.executeVerification(ctx, waiting)
+	done := waitVerification(t, service, check.ID, terminalVerification)
+	if done.State != "passed" || !strings.Contains(done.Notes, "Автоматически снята устаревшая блокировка Restic") {
+		t.Fatalf("the queued check did not recover after safe stale unlock: %+v", done)
+	}
+
+	// Leave another stale lock and verify the waiting backup retry recovers too.
+	seedLockFixture(t, ctx, service.repo)
+	second := service.repo.command(ctx, nil, "check", "--read-data", "--limit-download", "256")
+	ready = observeCheckLock(t, second)
+	if err = second.Start(); err != nil {
 		t.Fatal(err)
 	}
-	if ran, err := service.scheduler.RunDue(ctx); !ran || !errors.Is(err, errResticRepositoryLocked) {
-		t.Fatalf("an abandoned lock requires operator review: ran=%v err=%v", ran, err)
-	}
+	waitCheckReady(t, ready)
 	waitForResticLock(t, service.repo)
-	// The fixture owns the only lock and has reaped its holder.
-	if _, err := service.repo.run(ctx, nil, "unlock"); err != nil {
+	if err = second.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	if err = service.Manual(ctx, job.ID); err != nil {
+	_ = second.Wait()
+	waitForResticLock(t, service.repo)
+	if _, err = service.catalog.DB.ExecContext(ctx, `UPDATE backup_operations SET ready_unix=1 WHERE state='waiting'`); err != nil {
 		t.Fatal(err)
 	}
 	if ran, err := service.scheduler.RunDue(ctx); !ran || err != nil {
-		t.Fatalf("the next backup must work after the lock is cleared: ran=%v err=%v", ran, err)
+		t.Fatalf("waiting backup did not recover after safe stale unlock: ran=%v err=%v", ran, err)
 	}
 	snapshots, err := service.ListSnapshots(ctx, source.ID)
 	if err != nil || len(snapshots) != 1 {
 		t.Fatalf("expected one verified snapshot, got %#v %v", snapshots, err)
+	}
+	allRuns, err := service.RecentRuns(ctx)
+	if err != nil || len(allRuns) < 2 {
+		t.Fatalf("backup retry run missing: %#v %v", allRuns, err)
+	}
+	var notes string
+	if err = service.catalog.DB.QueryRowContext(ctx, `SELECT notes FROM schedule_runs WHERE state='completed' ORDER BY started_at DESC LIMIT 1`).Scan(&notes); err != nil ||
+		!strings.Contains(notes, "Автоматически снята устаревшая блокировка Restic") {
+		t.Fatalf("backup retry unlock was not recorded in details: %q %v", notes, err)
 	}
 }
 

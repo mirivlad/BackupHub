@@ -164,15 +164,20 @@ func prepareRecoveredCatalog(ctx context.Context, staging string, manifest recov
 		return err
 	}
 	finishedAt := time.Now().UnixMilli()
-	if _, err = c.DB.ExecContext(ctx, `UPDATE verification_runs SET state='interrupted',finished_at=?,
+	if _, err = c.DB.ExecContext(ctx, `UPDATE verification_runs SET state='interrupted',finished_at=?,next_attempt_at=NULL,
 	 detail='Операция остановлена при восстановлении каталога.' WHERE state IN ('queued','running')`, finishedAt); err != nil {
 		return err
 	}
-	if _, err = c.DB.ExecContext(ctx, `UPDATE retention_runs SET state='interrupted',finished_at=?,
+	if _, err = c.DB.ExecContext(ctx, `UPDATE retention_runs SET state='interrupted',finished_at=?,next_attempt_at=NULL,
 	 detail='Операция остановлена при восстановлении каталога.' WHERE state IN ('queued','running')`, finishedAt); err != nil {
 		return err
 	}
-	if _, err = c.DB.ExecContext(ctx, `UPDATE prune_runs SET state='interrupted',finished_at=?,
+	if _, err = c.DB.ExecContext(ctx, `UPDATE prune_runs SET state='interrupted',finished_at=?,next_attempt_at=NULL,retry_pending=0,
+	 detail='Операция остановлена при восстановлении каталога.'
+	 WHERE state IN ('queued','running') OR (state='failed' AND retry_pending=1)`, finishedAt); err != nil {
+		return err
+	}
+	if _, err = c.DB.ExecContext(ctx, `UPDATE restore_runs SET state='interrupted',finished_at=?,
 	 detail='Операция остановлена при восстановлении каталога.' WHERE state IN ('queued','running')`, finishedAt); err != nil {
 		return err
 	}

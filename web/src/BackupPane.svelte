@@ -3,12 +3,14 @@
  import {viewState,listState,type Route,type Navigate,type SourceTab,type Section as AppSection} from './navigation';
  import StoragePane from './StoragePane.svelte';
  import RetentionPane from './RetentionPane.svelte';
+ import ExecutionJournal from './ExecutionJournal.svelte';
  import ActionMenu from './ActionMenu.svelte';
  import NavIcon from './NavIcon.svelte';
  import StatusHint from './StatusHint.svelte';
  import CronRuleEditor from './CronRuleEditor.svelte';
  import SnapshotBrowser from './SnapshotBrowser.svelte';
  import {formatDuration} from './duration';
+ import {failureText} from './failure';
  import {checkDate,restoreCheckLabel,checkTone,type CheckStatus} from './verification';
  type Section='overview'|'jobs'|'sources'|'storages'|'history'|'runs';
  type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;domain?:string;database:string;access_status?:string;access_hint?:string;access_checked_at?:string;auth_method?:string;host_key_fingerprint?:string;capture_mode?:string;full_interval_days?:number;smb_dialect?:string;last_smb_dialect?:string;};
@@ -143,43 +145,6 @@
   if(p.mode==='weekly')return p.days_of_week.split(',').map(n=>weekdays.find(x=>x.id===Number(n))?.label??n).join(', ')+' в '+at+' · '+p.timezone;
   const units:Record<string,string>={minutes:'мин.',hours:'ч.',days:'дн.'};
   return 'Каждые '+p.interval_value+' '+(units[p.interval_unit]??p.interval_unit)+' с '+p.first_run.replace('T',' ')+' · '+p.timezone;
- }
- function failureText(code:string){
-  const descriptions:Record<string,string>={
-   source_permission_denied:'Нет прав на чтение источника (ACL / ограничения systemd)',
-   ssh_host_key_changed:'Ключ SSH-сервера изменился: соединение заблокировано. Сверьте отпечаток сервера.',
-   source_unavailable:'Источник отсутствует или скрыт ограничениями службы',
-   storage_unavailable:'Хранилище недоступно. Проверьте состояние тома и репозитория',
-   executor_error:'Ошибка во время копирования (подробности в журнале службы)',
-   capture_failed:'Не удалось прочитать или подготовить данные источника',
-   restic_interrupted:'Процесс Restic завершился во время попытки',
-   restic_backup_failed:'Restic не смог записать резервную копию в хранилище',
-   restic_partial_backup:'Restic прочитал не все данные. Снимок не добавлен в историю',
-   restic_verification_failed:'Не удалось проверить целостность данных в хранилище',
-   repository_busy:'Хранилище занято другой операцией. Задание будет повторено.',
-   restic_repository_locked:'Хранилище занято другой операцией Restic или блокировка недоступна для снятия',
-   restic_manifest_failed:'Не удалось сохранить или проверить метаданные снимка',
-   snapshot_catalog_failed:'Снимок записан, но его не удалось добавить в каталог',
-   process_restart:'Копирование прервано остановкой службы',
-   retry_exhausted:'Лимит повторов исчерпан',
-   retry_cancelled:'Ожидающий повтор отменён',
-   network_unavailable:'Соединение с источником прервано',
-   source_name_too_long:'Имя или путь слишком длинные',
-   staging_write_failed:'Ошибка записи временной копии',
-   operation_timeout:'Истекло время ожидания подключения или передачи данных',
-   storage_full:'Недостаточно места на целевом диске',
-   repository_integrity:'Нарушена целостность репозитория',
-   source_authentication_failed:'Источник отклонил учётные данные',
-   storage_authentication_failed:'Не удалось открыть репозиторий с сохранёнными ключами',
-   mount_protocol:'Сервер отклонил версию SMB или параметры протокола (errno 95)',
-   mount_configuration:'Не удалось подготовить монтирование. Проверьте CIFS/SSHFS и настройки',
-   mount_path:'Сетевая папка или подкаталог не найдены',
-   mount_identity:'Монтирование недоступно или не прошло проверку идентичности',
-   mount_failed:'Монтирование не удалось. Проверьте журнал backuphub-remote',
-   source_configuration:'Проверьте настройки источника и наличие программ для копирования',
-   storage_configuration:'Проверьте настройки хранилища и наличие Restic'
-  };
-  return descriptions[code]??(code||'—');
  }
  function jobState(j:Job){
   if(j.running||j.reconciling)return stateLabel(j.current_state||'queued');
@@ -502,7 +467,7 @@
 <section class="work-area">
  {#if section!=='storages'||!loaded}<header class="workspace-header">
   <div>
-   <h1>{route.retention?'Политика хранения':route.snapshotId?'Содержимое резервной копии':route.storageCheck?'Проверки хранилища':route.editor&&section==='storages'?'Новое хранилище':route.editor&&section!=='storages'?(route.editor==='new'?(section==='jobs'?'Новое задание':'Новый источник'):(section==='jobs'?'Редактирование задания':'Редактирование источника')):({overview:'Обзор',jobs:'Задания',sources:'Источники',storages:'Хранилища',history:'История копий',runs:'Журнал выполнения'} as Record<Section,string>)[section]} {#if loaded&&!route.editor&&!route.sourceId&&!route.snapshotId&&!route.storageCheck&&!route.retention}{#if section==='sources'}<span class="count">{visibleSources.length} / {sources.length}</span>{:else if section==='jobs'}<span class="count">{visibleJobs.length} / {jobs.length}</span>{:else if section==='runs'}<span class="count">{runs.length}</span>{/if}{/if}</h1>
+   <h1>{route.retention?'Политика хранения':route.snapshotId?'Содержимое резервной копии':route.storageCheck?'Проверки хранилища':route.editor&&section==='storages'?'Новое хранилище':route.editor&&section!=='storages'?(route.editor==='new'?(section==='jobs'?'Новое задание':'Новый источник'):(section==='jobs'?'Редактирование задания':'Редактирование источника')):({overview:'Обзор',jobs:'Задания',sources:'Источники',storages:'Хранилища',history:'История копий',runs:'Журнал выполнения'} as Record<Section,string>)[section]} {#if loaded&&!route.editor&&!route.sourceId&&!route.snapshotId&&!route.storageCheck&&!route.retention}{#if section==='sources'}<span class="count">{visibleSources.length} / {sources.length}</span>{:else if section==='jobs'}<span class="count">{visibleJobs.length} / {jobs.length}</span>{/if}{/if}</h1>
 
   </div>
   <div class="heading-actions">
@@ -700,7 +665,7 @@
  {:else if section==='jobs'}
   {#if route.retention}
    {#if jobs.some(j=>j.id===route.id)}
-    {#key route.id}<RetentionPane jobId={route.id!} jobName={jobs.find(j=>j.id===route.id)?.name??route.id!}/>{/key}
+    {#key route.id}<RetentionPane jobId={route.id!} jobName={jobs.find(j=>j.id===route.id)?.name??route.id!} {navigatePath}/>{/key}
    {:else}<section class="detail-card"><p class="secondary">Задание не найдено или недоступно.</p></section>{/if}
   {:else if route.editor&&editing&&canConfigure}
    <section class="detail-card editor-card">
@@ -796,37 +761,7 @@
  {:else if section==='storages'}
   <StoragePane onCreated={refresh} {canConfigure} {canRun} {route} {navigatePath} {backTo} registerGuard={setStorageGuard}/>
  {:else if section==='runs'}
-  <section class="detail-card">
-   {#if runs.length===0}<div class="empty-state"><strong>Журнал пуст</strong><p>Результаты запусков появятся здесь.</p></div>
-   {:else}<div class="table-scroll"><table><thead><tr><th>Начало</th><th>Задание</th><th>Результат</th><th>Завершение</th><th>Длительность</th><th>Подробности</th></tr></thead><tbody>
-    {#each runs as r(r.id)}
-     <tr>
-      <td>{fmt(r.started_at)}</td>
-      <td>{jobs.find(j=>j.id===r.task_id)?.name??r.task_id.slice(0,8)}
-       {#if r.operation_id}<small class="subline" title={r.operation_id}>Операция {r.operation_id.slice(0,8)} · попытка {r.attempt}</small>{/if}
-      </td>
-      <td><span class={'status '+runTone(r.state)}>{stateLabel(r.state)}</span></td>
-      <td>{fmt(r.finished_at??'')}</td>
-      <td>{runDuration(r)}</td>
-      <td class="run-detail">
-       {#if r.failure_code}
-        {@render runFailure(r)}
-       {/if}
-       {#if r.operation_failure==='retry_exhausted'||r.operation_failure==='retry_cancelled'}
-        <small class="subline">{failureText(r.operation_failure)}</small>
-       {/if}
-       {#if r.snapshot_id&&(r.state==='completed'||r.operation_state==='completed')}
-        {#if r.attempt>1||r.state!=='completed'}<small class="subline">Копирование завершено после сбоя</small>{/if}
-        <button class="text-button" onclick={()=>void openRunSnapshot(r.snapshot_id!)}>Открыть снимок</button>
-       {/if}
-       {#if r.next_retry&&!r.snapshot_id&&r.operation_state==='waiting'}
-        <small class="subline">Следующий повтор {fmt(r.next_retry)}</small>
-       {/if}
-      </td>
-     </tr>
-    {/each}
-   </tbody></table></div>{/if}
-  </section>
+  <ExecutionJournal jobs={jobs} sources={sources} storages={storages} {navigatePath}/>
  {:else if section==='history'}
   {@render snapshotList(true)}
  {/if}

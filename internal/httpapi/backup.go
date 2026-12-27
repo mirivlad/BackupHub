@@ -61,6 +61,10 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if backup.IsRepositoryLocked(err) {
+			jsonResponse(w, http.StatusConflict, map[string]string{"error": "Репозиторий занят другим процессом Restic. Повторите операцию позже."})
+			return
+		}
 		if errors.Is(err, backup.ErrJobAlreadyRunning) {
 			jsonResponse(w, http.StatusConflict, map[string]string{"error": "Задание уже выполняется или ожидает запуска. Повторный запуск невозможен до завершения."})
 			return
@@ -202,6 +206,38 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			jsonResponse(w, 200, map[string]any{"runs": runs})
+			return
+		case "journal":
+			if !method(w, r, http.MethodGet) {
+				return
+			}
+			q := r.URL.Query()
+			filter := backup.ExecutionJournalFilter{
+				Type: q.Get("type"), State: q.Get("state"), From: q.Get("from"), To: q.Get("to"),
+				JobID: q.Get("job_id"), SourceID: q.Get("source_id"), RepositoryID: q.Get("repository_id"),
+				Sort: q.Get("sort"), Order: q.Get("order"), Limit: 50,
+			}
+			var err error
+			if q.Has("limit") {
+				filter.Limit, err = strconv.Atoi(q.Get("limit"))
+				if err != nil || filter.Limit < 1 || filter.Limit > 100 {
+					jsonResponse(w, 400, map[string]string{"error": "Некорректные параметры журнала выполнения"})
+					return
+				}
+			}
+			if q.Has("offset") {
+				filter.Offset, err = strconv.Atoi(q.Get("offset"))
+				if err != nil || filter.Offset < 0 {
+					jsonResponse(w, 400, map[string]string{"error": "Некорректные параметры журнала выполнения"})
+					return
+				}
+			}
+			page, err := s.backup.ExecutionJournal(r.Context(), filter)
+			if err != nil {
+				fail(err)
+				return
+			}
+			jsonResponse(w, http.StatusOK, page)
 			return
 		case "snapshot-summary":
 			if !method(w, r, http.MethodGet) {
@@ -723,6 +759,9 @@ func publicError(err error) string {
 	}
 	if errors.Is(err, backup.ErrBrowseDirectoryNotFound) {
 		return "Папка не найдена в выбранном снимке"
+	}
+	if strings.HasPrefix(err.Error(), "invalid journal") {
+		return "Некорректные параметры журнала выполнения"
 	}
 	if errors.Is(err, backup.ErrPasswordlessResticUnsupported) {
 		return "Для хранения без пароля нужен Restic версии 0.17.0 или новее"

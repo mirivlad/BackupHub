@@ -155,6 +155,7 @@ func (r *tarInput) Read(p []byte) (int, error) {
 func (r *repository) readStream(ctx context.Context, consume func(io.Reader) error, args ...string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	r.prepareResticLock(ctx)
 	cmd := r.command(ctx, nil, args...)
 	var stderr boundedOutput
 	stderr.max = 8192
@@ -172,7 +173,7 @@ func (r *repository) readStream(ctx context.Context, consume func(io.Reader) err
 	}
 	waitErr := cmd.Wait()
 	if waitErr != nil && (readErr == nil || stderr.String() != "") {
-		return errors.Join(readErr, fmt.Errorf("restic %s: %w: %s", args[0], waitErr, stderr.String()))
+		return errors.Join(readErr, resticLockError(fmt.Errorf("restic %s: %w: %s", args[0], waitErr, stderr.String())))
 	}
 	return readErr
 }

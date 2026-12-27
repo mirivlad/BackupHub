@@ -24,20 +24,24 @@ var ErrVerificationBusy = errors.New("для этого хранилища уж�
 var ErrRestoreCheckUnsupported = errors.New("пробное восстановление доступно только для файловых снимков")
 
 type VerificationRun struct {
-	ID           string     `json:"id"`
-	RepositoryID string     `json:"repository_id"`
-	SnapshotID   string     `json:"snapshot_id,omitempty"`
-	Kind         string     `json:"kind"`
-	State        string     `json:"state"`
-	QueuedAt     time.Time  `json:"queued_at"`
-	StartedAt    *time.Time `json:"started_at,omitempty"`
-	FinishedAt   *time.Time `json:"finished_at,omitempty"`
-	DurationMS   *int64     `json:"duration_ms,omitempty"`
-	Selection    string     `json:"selection,omitempty"`
-	Detail       string     `json:"detail,omitempty"`
-	Progress     *float64   `json:"progress,omitempty"`
-	Files        *int64     `json:"files,omitempty"`
-	Bytes        *int64     `json:"bytes,omitempty"`
+	ID            string     `json:"id"`
+	RepositoryID  string     `json:"repository_id"`
+	SnapshotID    string     `json:"snapshot_id,omitempty"`
+	Kind          string     `json:"kind"`
+	State         string     `json:"state"`
+	Trigger       string     `json:"trigger"`
+	QueuedAt      time.Time  `json:"queued_at"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
+	Attempts      int        `json:"attempts,omitempty"`
+	DurationMS    *int64     `json:"duration_ms,omitempty"`
+	Selection     string     `json:"selection,omitempty"`
+	Detail        string     `json:"detail,omitempty"`
+	Notes         string     `json:"notes,omitempty"`
+	Progress      *float64   `json:"progress,omitempty"`
+	Files         *int64     `json:"files,omitempty"`
+	Bytes         *int64     `json:"bytes,omitempty"`
 }
 
 type CheckSchedule struct {
@@ -57,14 +61,15 @@ type StorageChecks struct {
 	Prunes   []PruneRun        `json:"prunes"`
 }
 
-const verificationColumns = `id,repository_id,COALESCE(snapshot_id,''),kind,state,queued_at,started_at,finished_at,detail,progress,files,bytes,selection`
+const verificationColumns = `id,repository_id,COALESCE(snapshot_id,''),kind,state,queued_at,started_at,finished_at,detail,progress,files,bytes,selection,trigger,attempts,next_attempt_at,notes`
 
 func scanVerification(row interface{ Scan(...any) error }) (VerificationRun, error) {
 	var run VerificationRun
 	var queued int64
-	var started, finished sql.NullInt64
+	var started, finished, nextAttempt sql.NullInt64
 	if err := row.Scan(&run.ID, &run.RepositoryID, &run.SnapshotID, &run.Kind, &run.State, &queued,
-		&started, &finished, &run.Detail, &run.Progress, &run.Files, &run.Bytes, &run.Selection); err != nil {
+		&started, &finished, &run.Detail, &run.Progress, &run.Files, &run.Bytes, &run.Selection,
+		&run.Trigger, &run.Attempts, &nextAttempt, &run.Notes); err != nil {
 		return run, err
 	}
 	run.QueuedAt = time.UnixMilli(queued).UTC()
@@ -79,6 +84,10 @@ func scanVerification(row interface{ Scan(...any) error }) (VerificationRun, err
 			elapsed := max(int64(0), finished.Int64-started.Int64)
 			run.DurationMS = &elapsed
 		}
+	}
+	if nextAttempt.Valid {
+		at := time.UnixMilli(nextAttempt.Int64).UTC()
+		run.NextAttemptAt = &at
 	}
 	return run, nil
 }
@@ -198,8 +207,8 @@ func (s *Service) queueVerification(ctx context.Context, repoID, snapshotID, kin
 		return VerificationRun{}, err
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	row, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO verification_runs(id,repository_id,snapshot_id,kind,state,queued_at,selection)
-	 SELECT ?,id,NULLIF(?,''),?,'queued',?,? FROM storage_repositories WHERE id=?
+	row, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO verification_runs(id,repository_id,snapshot_id,kind,state,queued_at,selection,trigger)
+	 SELECT ?,id,NULLIF(?,''),?,'queued',?,?,'manual' FROM storage_repositories WHERE id=?
 	 ON CONFLICT(repository_id) WHERE state IN ('queued','running') DO NOTHING`, id, snapshotID, kind, now.UnixMilli(), selection, repoID)
 	if err != nil {
 		return VerificationRun{}, err
@@ -219,7 +228,7 @@ func (s *Service) queueVerification(ctx context.Context, repoID, snapshotID, kin
 		return VerificationRun{}, ErrVerificationBusy
 	}
 	s.notifyVerification()
-	return VerificationRun{ID: id, RepositoryID: repoID, SnapshotID: snapshotID, Kind: kind, Selection: selection, QueuedAt: now, State: "queued"}, nil
+	return VerificationRun{ID: id, RepositoryID: repoID, SnapshotID: snapshotID, Kind: kind, Selection: selection, QueuedAt: now, State: "queued", Trigger: "manual"}, nil
 }
 
 func (s *Service) notifyVerification() {
@@ -292,8 +301,8 @@ func (s *Service) enqueueDueChecks(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `INSERT INTO verification_runs(id,repository_id,kind,state,queued_at)
-	 SELECT lower(hex(randomblob(16))),c.repository_id,c.mode,'queued',?
+	rows, err := tx.QueryContext(ctx, `INSERT INTO verification_runs(id,repository_id,kind,state,queued_at,trigger)
+	 SELECT lower(hex(randomblob(16))),c.repository_id,c.mode,'queued',?,'scheduled'
 	 FROM repository_check_schedules c WHERE c.next_run<=? AND c.interval_hours>0
 	 AND NOT EXISTS(SELECT 1 FROM verification_runs r WHERE r.repository_id=c.repository_id AND r.state IN ('queued','running'))
 	 RETURNING repository_id`, now, now)
@@ -323,7 +332,7 @@ func (s *Service) enqueueDueChecks(ctx context.Context) error {
 
 func (s *Service) queuedChecks(ctx context.Context) ([]VerificationRun, error) {
 	rows, err := s.catalog.DB.QueryContext(ctx, `SELECT `+verificationColumns+` FROM verification_runs
-	 WHERE state='queued' AND NOT EXISTS (
+	 WHERE state='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?) AND NOT EXISTS (
 	  SELECT 1 FROM schedule_repositories dest JOIN schedule_entries task ON task.id=dest.schedule_id
 	  WHERE dest.repository_id=verification_runs.repository_id AND task.enabled=1 AND task.active_run_id IS NULL
 	  AND (
@@ -331,7 +340,7 @@ func (s *Service) queuedChecks(ctx context.Context) ([]VerificationRun, error) {
 	   OR ((task.manual_pending=1 OR task.next_run_unix<=?) AND NOT EXISTS(
 	     SELECT 1 FROM backup_operations o WHERE o.schedule_id=task.id AND o.state IN ('running','waiting')))
 	  )
-	 ) ORDER BY queued_at,id`, time.Now().Unix(), time.Now().Unix())
+	 ) ORDER BY queued_at,id`, time.Now().UnixMilli(), time.Now().Unix(), time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -400,16 +409,18 @@ func (s *Service) runVerification(ctx context.Context) {
 
 func (s *Service) executeVerification(parent context.Context, run VerificationRun) {
 	started := time.Now()
-	result, err := s.catalog.DB.ExecContext(parent, `UPDATE verification_runs SET state='running',started_at=? WHERE id=? AND state='queued'`, started.UnixMilli(), run.ID)
+	result, err := s.catalog.DB.ExecContext(parent, `UPDATE verification_runs SET state='running',started_at=?,
+		attempts=attempts+1,next_attempt_at=NULL,finished_at=NULL WHERE id=? AND state='queued'`, started.UnixMilli(), run.ID)
 	if err != nil {
 		if parent.Err() == nil {
-			slog.Error("cannot start verification", "run_id", run.ID, "error", err)
+			slog.Error("cannot start verification", "run_id", run.ID, "error", "catalog unavailable")
 		}
 		return
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return
 	}
+	run.Attempts++
 	timeout := 30 * time.Minute
 	switch run.Kind {
 	case "data":
@@ -419,13 +430,16 @@ func (s *Service) executeVerification(parent context.Context, run VerificationRu
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	ctx, resticNotes := withResticNotes(ctx)
+	defer func() { s.updateVerificationNotes(run.ID, resticNotes.String()) }()
 	progress := func(fraction float64) {
 		if _, err := s.catalog.DB.ExecContext(ctx, `UPDATE verification_runs SET progress=? WHERE id=? AND state='running'`, fraction, run.ID); err != nil && ctx.Err() == nil {
-			slog.Warn("cannot save verification progress", "run_id", run.ID, "error", err)
+			slog.Warn("cannot save verification progress", "run_id", run.ID, "error", "catalog unavailable")
 		}
 	}
 
 	repo, err := s.repositoryFor(ctx, run.RepositoryID)
+	unavailable := err != nil
 	var restoredFiles, restoredBytes *int64
 	detail := "Restic завершил проверку без ошибок."
 	if err == nil && run.Kind == "restore" {
@@ -440,29 +454,54 @@ func (s *Service) executeVerification(parent context.Context, run VerificationRu
 		}
 	} else if err == nil {
 		err = repo.checkWithProgress(ctx, run.Kind == "data", progress)
-	} else {
-		err = fmt.Errorf("хранилище недоступно: %w", err)
 	}
 	state := "passed"
 	if err = resticLockError(err); err != nil {
-		state, detail = "failed", err.Error()
-		switch {
-		case parent.Err() != nil:
+		if parent.Err() != nil {
 			state, detail = "interrupted", "Служба остановлена во время проверки."
-		case errors.Is(ctx.Err(), context.DeadlineExceeded):
-			detail = "Превышено время проверки. " + detail
-		case errors.Is(err, errResticRepositoryLocked):
-			detail = "Репозиторий заблокирован. Проверьте выполняющиеся процессы Restic. " + detail
+		} else if errors.Is(err, errResticRepositoryLocked) && run.Attempts < maxLockRetries {
+			next := time.Now().UTC().Add(lockRetryDelay(run.Attempts))
+			finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, _ = s.catalog.DB.ExecContext(finishCtx, `UPDATE verification_runs SET state='queued',started_at=NULL,finished_at=NULL,
+				next_attempt_at=?,progress=NULL,detail=? WHERE id=? AND state='running'`,
+				next.UnixMilli(), "Репозиторий заблокирован другим процессом Restic. Операция ожидает повтора.", run.ID)
+			finishCancel()
+			s.notifyVerification()
+			return
+		} else {
+			state = "failed"
+			detail = verificationFailureDetail(err, unavailable, run.Attempts)
 		}
 	}
 	const diagnosticLimit = 6144
 	detail = strings.ToValidUTF8(detail[:min(len(detail), diagnosticLimit)], "�")
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer finishCancel()
-	if _, err = s.catalog.DB.ExecContext(finishCtx, `UPDATE verification_runs SET state=?,finished_at=?,detail=?,files=?,bytes=?
+	if _, err = s.catalog.DB.ExecContext(finishCtx, `UPDATE verification_runs SET state=?,finished_at=?,detail=?,files=?,bytes=?,next_attempt_at=NULL
 	 WHERE id=? AND state='running'`, state, time.Now().UnixMilli(), detail, restoredFiles, restoredBytes, run.ID); err != nil {
-		slog.Error("cannot save verification result", "run_id", run.ID, "error", err)
+		slog.Error("cannot save verification result", "run_id", run.ID, "error", "catalog unavailable")
 		return
 	}
 	slog.Info("BackupHub verification finished", "run_id", run.ID, "repository_id", run.RepositoryID, "kind", run.Kind, "state", state)
+}
+
+func verificationFailureDetail(err error, unavailable bool, attempts int) string {
+	switch {
+	case unavailable:
+		return "Хранилище недоступно."
+	case errors.Is(err, errResticRepositoryLocked):
+		return fmt.Sprintf("Репозиторий остаётся заблокированным другим процессом Restic после %d попыток.", attempts)
+	case errors.Is(err, context.DeadlineExceeded):
+		return "Превышено время проверки."
+	default:
+		raw := err.Error()
+		lower := strings.ToLower(raw)
+		if strings.Contains(lower, "restic") || strings.Contains(lower, "exit status") || strings.Contains(lower, "/") {
+			return "Операция Restic завершилась с ошибкой."
+		}
+		if raw == "" {
+			return "Операция проверки завершилась с ошибкой."
+		}
+		return safeRetentionDetail(raw)
+	}
 }
