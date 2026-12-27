@@ -4,7 +4,7 @@
 
  type Policy={enabled:boolean;keep_last:number;daily_days:number;weekly_weeks:number;monthly_months:number;yearly_years:number;min_age_days:number;timezone:string;schedule_interval_hours:number};
  type PreviewItem={snapshot_id:string;committed_at:string;verification:string;pinned:boolean;action:string;reason:string};
- type Preview={policy:Policy;keep:PreviewItem[];delete:PreviewItem[];excluded_other_jobs:number};
+ type Preview={policy:Policy;keep:PreviewItem[];delete:PreviewItem[];excluded?:PreviewItem[];excluded_other_jobs:number};
  type RunItem={snapshot_id:string;committed_at:string;state:string;detail:string};
  type RetentionRun={id:string;job_id:string;repository_id:string;source_id:string;trigger:string;state:string;policy:Policy;created_at:string;started_at?:string;finished_at?:string;planned_delete:number;deleted_count:number;detail:string;items:RunItem[]};
  type Status={job_id:string;policy:Policy;next_run?:string;preview:Preview;runs:RetentionRun[];space_warning?:string;last_error?:string};
@@ -122,7 +122,7 @@
    <div class="form-actions full">
     <button type="button" class="outline" disabled={busy} onclick={()=>void runPreview()}>Предпросмотр</button>
     <button type="submit" class="primary" disabled={busy}>{saving?'Сохранение…':'Сохранить политику'}</button>
-    <button type="button" class="outline" disabled={busy||!data.policy.enabled||activeRun} onclick={()=>void runRotation()}>Запустить ротацию сейчас</button>
+    <button type="button" class="outline" disabled={busy||activeRun||(!data.policy.enabled&&data.preview.delete.length===0)} onclick={()=>void runRotation()}>Запустить ротацию сейчас</button>
    </div>
   </form>
 
@@ -133,7 +133,8 @@
      {#if previewStale}<span class="status warn-state">Форма изменена — обновите предпросмотр</span>{/if}
     </div>
     <p class="secondary">Будет удалено: <strong>{preview.delete.length}</strong>. Будет сохранено: <strong>{preview.keep.length}</strong>. {#if preview.excluded_other_jobs>0}Снимков других заданий вне области действия: {preview.excluded_other_jobs}.{/if}</p>
-    {#if !preview.policy.enabled}<p class="notice">Политика выключена: удаление не запланировано.</p>{/if}
+    {#if !preview.policy.enabled && preview.delete.length>0}<p class="notice">Политика выключена, но обнаружено ранее начатое удаление: ручной запуск только безопасно завершит его.</p>
+    {:else if !preview.policy.enabled}<p class="notice">Политика выключена: удаление не запланировано.</p>{/if}
     {#if preview.policy.enabled && preview.delete.length===0}<p class="secondary">Текущие условия не требуют удаления снимков.</p>{/if}
     {#if preview.delete.length>0}
      <h4>Будут удалены</h4>
@@ -142,6 +143,15 @@
        <tr><td><code title={item.snapshot_id}>{item.snapshot_id}</code></td><td>{fmtFull(item.committed_at)}</td><td>{verificationLabel(item.verification)}</td><td>{item.pinned?'Да':'Нет'}</td><td>{item.reason}</td></tr>
       {/each}
      </tbody></table></div>
+    {/if}
+    {#if preview.excluded && preview.excluded.length>0}
+     <details class="keep-details" open><summary>Исключено из политики ({preview.excluded.length})</summary>
+      <div class="table-scroll"><table><thead><tr><th>Снимок</th><th>Дата</th><th>Проверка</th><th>Закреплён</th><th>Причина исключения</th></tr></thead><tbody>
+       {#each preview.excluded as item(item.snapshot_id)}
+        <tr><td><code title={item.snapshot_id}>{item.snapshot_id}</code></td><td>{fmtFull(item.committed_at)}</td><td>{verificationLabel(item.verification)}</td><td>{item.pinned?'Да':'Нет'}</td><td>{item.reason}</td></tr>
+       {/each}
+      </tbody></table></div>
+     </details>
     {/if}
     {#if preview.keep.length>0}
      <details class="keep-details"><summary>Снимки, которые останутся ({preview.keep.length})</summary>

@@ -219,7 +219,7 @@ func (s *Service) runRetention(ctx context.Context) {
 				if claim.kind == "prune" {
 					s.executePrune(ctx, claim.id)
 				} else {
-					s.executeRetention(ctx, claim.id)
+					s.executeRetentionLocked(ctx, claim.id)
 				}
 			})
 		}
@@ -364,7 +364,159 @@ func (s *Service) countOrphanSourceSnapshots(ctx context.Context, repositoryID, 
 	return orphans
 }
 
+func (s *Service) partialDeletionReasonFromState(ctx context.Context, snapshotID, resticID, markerID string, current map[string]resticRecoverySnapshot) (string, error) {
+	_, markerPresent := current[markerID]
+	_, nativePresent := current[resticID]
+	switch {
+	case !markerPresent && !nativePresent:
+		return "манифест и данные Restic уже удалены", nil
+	case !markerPresent:
+		return "манифест снимка уже удалён, данные Restic ещё остаются", nil
+	case !nativePresent:
+		return "данные Restic уже удалены, манифест ещё остаётся", nil
+	}
+	var journalStarted bool
+	if err := s.catalog.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM retention_items
+		WHERE snapshot_id=? AND state IN ('marker_removed','restic_removed'))`, snapshotID).Scan(&journalStarted); err != nil {
+		return "", err
+	}
+	if journalStarted {
+		return "журнал фиксирует начатое удаление снимка; требуется завершить ротацию", nil
+	}
+	return "", nil
+}
+
+// snapshotPartialDeletionReason must be called while holding repositoryWork
+// for repositoryID. It combines the durable retention journal with the actual
+// Restic state to resolve crashes between forget and the state write.
+func (s *Service) snapshotPartialDeletionReason(ctx context.Context, repositoryID, snapshotID, resticID, markerID string) (string, error) {
+	repo, err := s.repositoryFor(ctx, repositoryID)
+	if err != nil {
+		return "", err
+	}
+	current, err := s.listResticSnapshots(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	return s.partialDeletionReasonFromState(ctx, snapshotID, resticID, markerID, current)
+}
+
+func (s *Service) retentionPolicyMatchesRun(ctx context.Context, run RetentionRun) (bool, error) {
+	_, _, timezone, err := s.jobRetentionTarget(ctx, s.catalog.DB, run.JobID)
+	if err != nil {
+		return false, err
+	}
+	policy, _, err := loadStoredJobRetention(ctx, s.catalog.DB, run.JobID, timezone)
+	if err != nil {
+		return false, err
+	}
+	return policy == run.Policy, nil
+}
+
+// executeRetention is the direct entry point used by tests and embedded
+// callers. The background worker already holds repositoryWork from its claim
+// and calls executeRetentionLocked without acquiring it twice.
 func (s *Service) executeRetention(parent context.Context, runID string) {
+	var repositoryID string
+	if err := s.catalog.DB.QueryRowContext(parent, `SELECT repository_id FROM retention_runs WHERE id=?`, runID).Scan(&repositoryID); err != nil {
+		return
+	}
+	release, ok := s.tryRepositoryWork(repositoryID)
+	if !ok {
+		return
+	}
+	defer release()
+	s.executeRetentionLocked(parent, runID)
+}
+
+func (s *Service) addStartedDeletionItemsLocked(ctx context.Context, run *RetentionRun, current map[string]resticRecoverySnapshot) (int, error) {
+	existing := map[string]bool{}
+	for _, item := range run.Items {
+		existing[item.SnapshotID] = true
+	}
+	rows, err := s.catalog.DB.QueryContext(ctx, `SELECT f.snapshot_id,f.restic_id,sp.manifest_ref,f.source_id,f.committed_at,
+		EXISTS(SELECT 1 FROM retention_items i2 WHERE i2.snapshot_id=f.snapshot_id AND i2.state IN ('marker_removed','restic_removed'))
+		FROM file_snapshots f JOIN snapshots sp ON sp.id=f.snapshot_id
+		WHERE sp.state='committed' AND f.source_id=? AND sp.repository_id=?
+		AND EXISTS(SELECT 1 FROM retention_items i JOIN retention_runs r ON r.id=i.run_id
+		 WHERE i.snapshot_id=f.snapshot_id AND r.repository_id=? AND r.job_id=? AND i.state IN ('planned','marker_removed','restic_removed','failed'))`,
+		run.SourceID, run.RepositoryID, run.RepositoryID, run.JobID)
+	if err != nil {
+		return 0, err
+	}
+	type pendingItem struct {
+		snapshotID, resticID, markerID, sourceID, committedAt string
+		journalStarted                                        bool
+	}
+	var pending []pendingItem
+	for rows.Next() {
+		var item pendingItem
+		var journal int
+		if err = rows.Scan(&item.snapshotID, &item.resticID, &item.markerID, &item.sourceID, &item.committedAt, &journal); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		item.journalStarted = journal != 0
+		pending = append(pending, item)
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, err
+	}
+	added := 0
+	now := time.Now().UnixMilli()
+	for _, item := range pending {
+		if existing[item.snapshotID] {
+			continue
+		}
+		_, markerPresent := current[item.markerID]
+		_, nativePresent := current[item.resticID]
+		started := item.journalStarted || !markerPresent || !nativePresent
+		if !started {
+			// Both Restic objects exist: this is an untouched snapshot from a
+			// cancelled or changed policy. Retire its stale planned/failed
+			// intent instead of deleting it.
+			if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE retention_items SET state='skipped',
+				detail='Снимок не затронут; удаление после изменения политики не продолжается.',updated_at=?
+				WHERE snapshot_id=? AND state IN ('planned','failed')
+				AND run_id IN (SELECT id FROM retention_runs WHERE job_id=? AND repository_id=?)`,
+				now, item.snapshotID, run.JobID, run.RepositoryID); err != nil {
+				return added, err
+			}
+			continue
+		}
+		result, err := s.catalog.DB.ExecContext(ctx, `INSERT OR IGNORE INTO retention_items
+			(run_id,snapshot_id,restic_id,marker_id,source_id,committed_at,state,detail,updated_at)
+			VALUES(?,?,?,?,?,?,'planned','Завершение ранее начатого удаления снимка',?)`,
+			run.ID, item.snapshotID, item.resticID, item.markerID, item.sourceID, item.committedAt, now)
+		if err != nil {
+			return added, err
+		}
+		if n, _ := result.RowsAffected(); n == 1 {
+			added++
+			run.Items = append(run.Items, RetentionItem{
+				SnapshotID: item.snapshotID, CommittedAt: item.committedAt, State: "planned",
+				ResticID: item.resticID, MarkerID: item.markerID, SourceID: item.sourceID,
+			})
+		}
+	}
+	if added > 0 {
+		run.PlannedDelete += added
+		if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET planned_delete=planned_delete+? WHERE id=?`, added, run.ID); err != nil {
+			return added, err
+		}
+	}
+	return added, nil
+}
+
+func (s *Service) supersedeRetentionItems(runID, snapshotID, detail string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _ = s.catalog.DB.ExecContext(ctx, `UPDATE retention_items SET state='skipped',detail=?,updated_at=?
+		WHERE snapshot_id=? AND run_id<>? AND state IN ('planned','marker_removed','restic_removed','failed')`,
+		detail, time.Now().UnixMilli(), snapshotID, runID)
+}
+
+func (s *Service) executeRetentionLocked(parent context.Context, runID string) {
 	ctx, cancel := context.WithTimeout(parent, 6*time.Hour)
 	defer cancel()
 	started := time.Now().UTC().Truncate(time.Millisecond)
@@ -391,6 +543,15 @@ func (s *Service) executeRetention(parent context.Context, runID string) {
 	current, err := s.listResticSnapshots(ctx, repo)
 	if err != nil {
 		s.finishRetentionFailure(parent, run, fmt.Errorf("не удалось прочитать список снимков Restic: %w", err))
+		return
+	}
+	policyMatches, err := s.retentionPolicyMatchesRun(ctx, run)
+	if err != nil {
+		s.finishRetentionFailure(parent, run, fmt.Errorf("не удалось проверить текущую политику хранения: %w", err))
+		return
+	}
+	if _, err = s.addStartedDeletionItemsLocked(ctx, &run, current); err != nil {
+		s.finishRetentionFailure(parent, run, fmt.Errorf("не удалось согласовать начатые удаления: %w", err))
 		return
 	}
 	skipped := 0
@@ -429,8 +590,17 @@ func (s *Service) executeRetention(parent context.Context, runID string) {
 			s.finishRetentionFailure(parent, run, errors.New("каталог снимка изменился после планирования; удаление остановлено"))
 			return
 		}
-		if pinned != 0 {
+		_, markerPresent := current[markerID]
+		_, nativePresent := current[resticID]
+		journalStarted := item.State == "marker_removed" || item.State == "restic_removed"
+		started := journalStarted || !markerPresent || !nativePresent
+		if !started && pinned != 0 {
 			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "skipped", "Снимок закреплён после планирования; удаление отменено.")
+			skipped++
+			continue
+		}
+		if !started && !policyMatches && (item.State == "planned" || item.State == "failed") {
+			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "skipped", "Политика хранения изменена до начала удаления снимка; снимок сохранён.")
 			skipped++
 			continue
 		}
@@ -448,7 +618,7 @@ func (s *Service) executeRetention(parent context.Context, runID string) {
 		if err := s.forgetRetentionSnapshot(ctx, repo, current, resticID, func(snap resticRecoverySnapshot) bool {
 			return validRetentionNative(snap, sourceID, root)
 		}); err != nil {
-			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "failed", "Снимок данных: "+err.Error())
+			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "marker_removed", "Манифест удалён; ошибка удаления данных: "+err.Error())
 			s.finishRetentionFailure(parent, run, fmt.Errorf("удаление снимка данных %s: %w", item.SnapshotID, err))
 			return
 		}
@@ -457,6 +627,7 @@ func (s *Service) executeRetention(parent context.Context, runID string) {
 			return
 		}
 		if err := s.deleteSnapshotCatalog(ctx, item.SnapshotID, run.RepositoryID); err != nil {
+			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "restic_removed", "Данные Restic удалены; ошибка удаления записи каталога: "+err.Error())
 			s.finishRetentionFailure(parent, run, fmt.Errorf("удаление записи каталога %s: %w", item.SnapshotID, err))
 			return
 		}
@@ -464,6 +635,7 @@ func (s *Service) executeRetention(parent context.Context, runID string) {
 			s.finishRetentionFailure(parent, run, err)
 			return
 		}
+		s.supersedeRetentionItems(run.ID, item.SnapshotID, "Снимок удалён в другом запуске ротации.")
 	}
 	orphans := s.countOrphanSourceSnapshots(context.Background(), run.RepositoryID, run.SourceID, current)
 	deleted := 0

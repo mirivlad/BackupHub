@@ -16,7 +16,8 @@ import (
 )
 
 const snapshotQuery = `SELECT f.snapshot_id,f.source_id,s.display_name,s.kind,f.restic_id,f.root_path,f.committed_at,f.verification,
- f.fidelity,f.consistency,sp.repository_id,f.capture_duration_ms,r.started_at,r.finished_at,COALESCE(vc.state,''),vc.finished_at,f.pinned
+ f.fidelity,f.consistency,sp.repository_id,f.capture_duration_ms,r.started_at,r.finished_at,COALESCE(vc.state,''),vc.finished_at,f.pinned,
+ EXISTS(SELECT 1 FROM retention_items ri WHERE ri.snapshot_id=f.snapshot_id AND ri.state IN ('marker_removed','restic_removed'))
  FROM file_snapshots f JOIN sources s ON f.source_id=s.id JOIN snapshots sp ON sp.id=f.snapshot_id
  LEFT JOIN schedule_runs r ON r.id=f.run_id
  LEFT JOIN verification_runs vc ON vc.id=(
@@ -162,10 +163,12 @@ func scanSnapshot(row interface{ Scan(...any) error }) (Snapshot, error) {
 	var duration, checkFinished sql.NullInt64
 	var checkState string
 	var started, finished sql.NullString
+	var partial int
 	if err := row.Scan(&s.ID, &s.SourceID, &s.SourceName, &s.Kind, &s.ResticID, &s.Root, &s.At, &s.Verification,
-		&s.Fidelity, &s.Consistency, &s.RepositoryID, &duration, &started, &finished, &checkState, &checkFinished, &s.Pinned); err != nil {
+		&s.Fidelity, &s.Consistency, &s.RepositoryID, &duration, &started, &finished, &checkState, &checkFinished, &s.Pinned, &partial); err != nil {
 		return s, err
 	}
+	s.PartialDeletion = partial != 0
 	start, startErr := time.Parse(time.RFC3339Nano, started.String)
 	end, endErr := time.Parse(time.RFC3339Nano, finished.String)
 	if startErr == nil && endErr == nil && !end.Before(start) {

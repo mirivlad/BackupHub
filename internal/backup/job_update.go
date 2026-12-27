@@ -93,6 +93,11 @@ func (s *Service) UpdateJob(ctx context.Context, id string, in CreateBackupJob) 
 		_, err = tx.ExecContext(ctx, `DELETE FROM schedule_profiles WHERE id=? AND NOT EXISTS(SELECT 1 FROM schedule_entries WHERE profile_id=?)`, oldProfile.String, oldProfile.String)
 	}
 	if err == nil {
+		_, err = tx.ExecContext(ctx, `UPDATE retention_items SET state='skipped',detail='Задание изменено до начала удаления; снимок сохранён.',updated_at=?
+			WHERE state='planned' AND run_id IN (SELECT id FROM retention_runs WHERE job_id=? AND state='queued')`,
+			now.UnixMilli(), id)
+	}
+	if err == nil {
 		_, err = tx.ExecContext(ctx, `UPDATE retention_runs SET state='interrupted',finished_at=?,detail='Задание изменено до запуска ротации.'
 			WHERE job_id=? AND state='queued'`, now.UnixMilli(), id)
 	}

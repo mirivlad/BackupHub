@@ -127,6 +127,15 @@ func TestRetentionRotationProtectsPinnedSchedulesPruneAndRestores(t *testing.T) 
 	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 0, Timezone: "UTC"}); !errors.Is(err, ErrRetentionInvalid) {
 		t.Fatalf("enabled empty policy accepted: %v", err)
 	}
+	release, locked := s.tryRepositoryWork(PrimaryStorageID)
+	if !locked {
+		t.Fatal("could not reserve repository for pin conflict test")
+	}
+	if _, err = s.SetSnapshotPinned(ctx, ids[1], true); !errors.Is(err, ErrSnapshotBusy) {
+		release()
+		t.Fatalf("pin succeeded while repository work was active: %v", err)
+	}
+	release()
 	if pinned, err := s.SetSnapshotPinned(ctx, ids[1], true); err != nil || !pinned.Pinned {
 		t.Fatalf("pin failed: %+v %v", pinned, err)
 	}
@@ -412,11 +421,36 @@ func TestRetentionContinuesIdempotentlyAfterPartialResticFailure(t *testing.T) {
 	if !strings.Contains(failed.Detail, "удаление снимка данных") {
 		t.Fatalf("wrong failure detail: %s", failed.Detail)
 	}
+	if len(failed.Items) != 1 || failed.Items[0].State != "marker_removed" {
+		t.Fatalf("partial deletion state was not preserved: %+v", failed.Items)
+	}
+	partialSnap, err := s.Snapshot(ctx, ids[0])
+	if err != nil || !partialSnap.PartialDeletion {
+		t.Fatalf("partial snapshot status not exposed: %+v %v", partialSnap, err)
+	}
+	if _, err = s.SetSnapshotPinned(ctx, ids[0], true); !errors.Is(err, ErrSnapshotPartial) {
+		t.Fatalf("partially deleted snapshot accepted for pin: %v", err)
+	}
+	partialSnap, err = s.Snapshot(ctx, ids[0])
+	if err != nil || partialSnap.Pinned {
+		t.Fatalf("failed pin changed pinned state: %+v %v", partialSnap, err)
+	}
 	if _, err = ReconcileRecoveryRepository(ctx, s.catalog, PrimaryStorageID); err != nil {
 		t.Fatalf("recovery reconcile rejected pending retention deletion: %v", err)
 	}
 	if err = os.Setenv("PATH", oldPath); err != nil {
 		t.Fatal(err)
+	}
+	// Disabling the policy must not resurrect an already-started deletion or
+	// delete the untouched snapshot that the changed policy keeps. Only the
+	// already-started cleanup remains eligible for the manual run.
+	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: false, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.JobRetentionStatus(ctx, job.ID)
+	if err != nil || len(status.Preview.Delete) != 1 || status.Preview.Delete[0].SnapshotID != ids[0] ||
+		!strings.Contains(status.Preview.Delete[0].Reason, "ранее начатого удаления") {
+		t.Fatalf("disabled policy must show only completion of started deletion: %+v %v", status.Preview, err)
 	}
 	second, err := s.QueueJobRetention(ctx, job.ID)
 	if err != nil {
@@ -424,7 +458,7 @@ func TestRetentionContinuesIdempotentlyAfterPartialResticFailure(t *testing.T) {
 	}
 	s.executeRetention(ctx, second.ID)
 	passed, err := s.loadRetentionRun(ctx, s.catalog.DB, second.ID)
-	if err != nil || passed.State != "passed" || passed.DeletedCount != 1 {
+	if err != nil || passed.State != "passed" || passed.DeletedCount != 1 || passed.PlannedDelete != 1 {
 		t.Fatalf("idempotent retry failed: %+v %v", passed, err)
 	}
 	snaps, err = s.ListSnapshots(ctx, source.ID)
@@ -446,6 +480,212 @@ func TestRetentionContinuesIdempotentlyAfterPartialResticFailure(t *testing.T) {
 
 func strconvQuote(value string) string {
 	return `"` + strings.ReplaceAll(strings.ReplaceAll(value, `\`, `\\`), `"`, `\"`) + `"`
+}
+
+func TestRetentionOwnershipIsolationForSameSourceAndLegacySnapshots(t *testing.T) {
+	requireIntegrationRestic(t)
+	s := serviceFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	started := false
+	defer func() {
+		cancel()
+		if started {
+			s.WaitStopped()
+		}
+	}()
+	source, jobA, idsA := backupRetentionFixture(t, s, 3)
+	jobB := createTestBackupJob(t, s, ctx, source, PrimaryStorageID)
+	runBackup(t, s, jobB.ID)
+	snapsBefore, err := s.ListSnapshots(ctx, source.ID)
+	if err != nil || len(snapsBefore) != 4 {
+		t.Fatalf("baseline snapshots: %+v %v", snapsBefore, err)
+	}
+	var idB string
+	for _, snap := range snapsBefore {
+		if snap.ID != idsA[0] && snap.ID != idsA[1] && snap.ID != idsA[2] {
+			idB = snap.ID
+		}
+	}
+	if idB == "" {
+		t.Fatal("job B snapshot not found")
+	}
+	// Simulate an old/recovered snapshot without confirmed job ownership.
+	if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE file_snapshots SET run_id=NULL WHERE snapshot_id=?`, idsA[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.SetJobRetention(ctx, jobA.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.JobRetentionStatus(ctx, jobA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Preview.Delete) != 1 || status.Preview.Delete[0].SnapshotID != idsA[1] ||
+		len(status.Preview.Keep) != 1 || status.Preview.Keep[0].SnapshotID != idsA[2] {
+		t.Fatalf("ownership scope selected wrong candidates: %+v", status.Preview)
+	}
+	if len(status.Preview.Excluded) != 2 || status.Preview.ExcludedOtherJobs != 1 {
+		t.Fatalf("excluded snapshots not explained: %+v", status.Preview)
+	}
+	reasons := map[string]string{}
+	for _, item := range status.Preview.Excluded {
+		reasons[item.SnapshotID] = item.Reason
+	}
+	if !strings.Contains(reasons[idsA[0]], "не подтверждена") || !strings.Contains(reasons[idB], "другого задания") {
+		t.Fatalf("missing exclusion reasons: %+v", status.Preview.Excluded)
+	}
+	if _, err = s.QueueJobRetention(ctx, jobA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	started = true
+	runs := waitRetentionRuns(t, s, jobA.ID, func(runs []RetentionRun) bool {
+		return len(runs) == 1 && runs[0].State == "passed"
+	})
+	if runs[0].DeletedCount != 1 {
+		t.Fatalf("unexpected deletion count: %+v", runs[0])
+	}
+	remaining, err := s.ListSnapshots(ctx, source.ID)
+	if err != nil || len(remaining) != 3 {
+		t.Fatalf("legacy/other-job snapshots were removed: %+v %v", remaining, err)
+	}
+	present := map[string]bool{}
+	for _, snap := range remaining {
+		present[snap.ID] = true
+	}
+	for _, keep := range []string{idsA[0], idsA[2], idB} {
+		if !present[keep] {
+			t.Fatalf("protected snapshot %s missing: %+v", keep, remaining)
+		}
+	}
+	if present[idsA[1]] {
+		t.Fatalf("owned old snapshot %s was not deleted", idsA[1])
+	}
+}
+
+func TestPartialDeletionPinConflictAndCrashRecoveryWithChangedPolicy(t *testing.T) {
+	requireIntegrationRestic(t)
+	s := serviceFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	started := false
+	defer func() {
+		cancel()
+		if started {
+			s.WaitStopped()
+		}
+	}()
+	source, job, ids := backupRetentionFixture(t, s, 3)
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := s.QueueJobRetention(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshotID, markerID, resticID string
+	if err = s.catalog.DB.QueryRowContext(ctx, `SELECT snapshot_id,marker_id,restic_id FROM retention_items
+		WHERE run_id=? ORDER BY committed_at DESC,snapshot_id DESC LIMIT 1`, queued.ID).
+		Scan(&snapshotID, &markerID, &resticID); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash after Restic forgot the manifest but before the journal
+	// state and run state were updated.
+	if _, err = s.repo.run(ctx, nil, "forget", markerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='running',started_at=? WHERE id=?`,
+		time.Now().UnixMilli(), queued.ID); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := s.Snapshot(ctx, snapshotID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if partial.Pinned || partial.PartialDeletion {
+		t.Fatalf("unexpected snapshot state before pin check: %+v", partial)
+	}
+	if _, err = s.SetSnapshotPinned(ctx, snapshotID, true); !errors.Is(err, ErrSnapshotPartial) {
+		t.Fatalf("crash-partial snapshot accepted for pin: %v", err)
+	}
+	partial, err = s.Snapshot(ctx, snapshotID)
+	if err != nil || partial.Pinned {
+		t.Fatalf("partial snapshot became pinned: %+v %v", partial, err)
+	}
+	if _, err = ReconcileRecoveryRepository(ctx, s.catalog, PrimaryStorageID); err != nil {
+		t.Fatalf("recovery reconcile rejected crash-between-forget-and-state-write: %v", err)
+	}
+	// Change policy to keep every snapshot. Recovery must finish only the
+	// already-started deletion and preserve the untouched planned snapshot.
+	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 3, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	started = true
+	runs := waitRetentionRuns(t, s, job.ID, func(runs []RetentionRun) bool {
+		if len(runs) != 1 || runs[0].State != "passed" {
+			return false
+		}
+		return runs[0].ID == queued.ID
+	})
+	if runs[0].DeletedCount != 1 || runs[0].PlannedDelete != 2 {
+		t.Fatalf("recovered run did not finish only started item: %+v", runs[0])
+	}
+	remaining, err := s.ListSnapshots(ctx, source.ID)
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("wrong remaining snapshots after recovered deletion: %+v %v", remaining, err)
+	}
+	present := map[string]bool{}
+	for _, snap := range remaining {
+		present[snap.ID] = true
+	}
+	untouched := ""
+	for _, id := range ids {
+		if id != snapshotID && id != ids[2] {
+			untouched = id
+		}
+	}
+	if present[snapshotID] || !present[untouched] || !present[ids[2]] {
+		t.Fatalf("started/untouched selection wrong: present=%+v snapshot=%s untouched=%s newest=%s", present, snapshotID, untouched, ids[2])
+	}
+	resticSnaps := resticSnapshotSet(t, s.repo)
+	if _, ok := resticSnaps[resticID]; ok {
+		t.Fatalf("native snapshot %s was not finished", resticID)
+	}
+	if _, ok := resticSnaps[markerID]; ok {
+		t.Fatalf("marker snapshot %s still exists", markerID)
+	}
+	if _, ok := resticSnaps[expectedResticID(t, s, untouched)]; !ok {
+		t.Fatal("untouched snapshot native object disappeared")
+	}
+	if _, ok := resticSnaps[expectedResticID(t, s, ids[2])]; !ok {
+		t.Fatal("newest snapshot native object disappeared")
+	}
+	if _, err = ReconcileRecoveryRepository(ctx, s.catalog, PrimaryStorageID); err != nil {
+		t.Fatalf("recovery reconcile after completion: %v", err)
+	}
+	for id, want := range map[string]string{untouched: "version 1", ids[2]: "version 3"} {
+		dest, err := s.RestoreToNewDirectory(ctx, id, []string{"proof.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(dest, "proof.txt"))
+		if err != nil || string(data) != want {
+			t.Fatalf("restore %s: %q %v", id, data, err)
+		}
+	}
+}
+
+func expectedResticID(t *testing.T, s *Service, snapshotID string) string {
+	t.Helper()
+	var resticID string
+	if err := s.catalog.DB.QueryRow(`SELECT restic_id FROM file_snapshots WHERE snapshot_id=?`, snapshotID).Scan(&resticID); err != nil {
+		t.Fatal(err)
+	}
+	return resticID
 }
 
 func TestRetentionMigrationFromV16KeepsSnapshotsAndDisablesDeletion(t *testing.T) {

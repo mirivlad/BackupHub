@@ -22,6 +22,8 @@ var (
 	ErrRetentionDisabled = errors.New("политика хранения выключена; включите её явно")
 	ErrRetentionInvalid  = errors.New("некорректная политика хранения")
 	ErrPruneBusy         = errors.New("для этого хранилища уже выполняется обслуживание")
+	ErrSnapshotBusy      = errors.New("хранилище снимка занято другой операцией; повторите позже")
+	ErrSnapshotPartial   = errors.New("снимок частично удалён и не может быть закреплён как полноценная копия")
 )
 
 // JobRetention is both the stored policy and the API payload. Enabled=false is
@@ -48,10 +50,11 @@ type RetentionPreviewItem struct {
 }
 
 type RetentionPreview struct {
-	Policy   JobRetention           `json:"policy"`
-	Keep     []RetentionPreviewItem `json:"keep"`
-	Delete   []RetentionPreviewItem `json:"delete"`
-	Excluded int                    `json:"excluded_other_jobs"`
+	Policy            JobRetention           `json:"policy"`
+	Keep              []RetentionPreviewItem `json:"keep"`
+	Delete            []RetentionPreviewItem `json:"delete"`
+	Excluded          []RetentionPreviewItem `json:"excluded"`
+	ExcludedOtherJobs int                    `json:"excluded_other_jobs"`
 }
 
 type RetentionItem struct {
@@ -109,15 +112,16 @@ type retentionQueryer interface {
 }
 
 type retentionCandidate struct {
-	SnapshotID   string
-	ResticID     string
-	MarkerID     string
-	SourceID     string
-	CommittedAt  string
-	Verification string
-	Pinned       bool
-	At           time.Time
-	Verified     bool
+	SnapshotID      string
+	ResticID        string
+	MarkerID        string
+	SourceID        string
+	CommittedAt     string
+	Verification    string
+	Pinned          bool
+	PartialDeletion bool
+	At              time.Time
+	Verified        bool
 }
 
 type retentionPlan struct {
@@ -209,55 +213,81 @@ func loadStoredJobRetention(ctx context.Context, q retentionQueryer, jobID, fall
 	return policy, nextAt, nil
 }
 
-func (s *Service) retentionCandidates(ctx context.Context, q retentionQueryer, jobID, sourceID, repositoryID string) ([]retentionCandidate, int, error) {
-	rows, err := q.QueryContext(ctx, `SELECT f.snapshot_id,f.restic_id,sp.manifest_ref,f.source_id,f.committed_at,f.verification,f.pinned,
-		CASE WHEN r.schedule_id=? THEN 1 WHEN f.run_id IS NULL THEN 1 ELSE 0 END
+func (s *Service) retentionCandidates(ctx context.Context, q retentionQueryer, jobID, sourceID, repositoryID string) ([]retentionCandidate, []RetentionPreviewItem, int, error) {
+	rows, err := q.QueryContext(ctx, `SELECT f.snapshot_id,f.restic_id,sp.manifest_ref,f.source_id,f.committed_at,f.verification,f.pinned,f.run_id,r.schedule_id,
+		EXISTS(SELECT 1 FROM retention_items ri WHERE ri.snapshot_id=f.snapshot_id AND ri.state IN ('marker_removed','restic_removed'))
 		FROM file_snapshots f
 		JOIN snapshots sp ON sp.id=f.snapshot_id
 		LEFT JOIN schedule_runs r ON r.id=f.run_id
 		WHERE sp.state='committed' AND f.source_id=? AND sp.repository_id=?
-		ORDER BY f.committed_at DESC,f.snapshot_id DESC`, jobID, sourceID, repositoryID)
+		ORDER BY f.committed_at DESC,f.snapshot_id DESC`, sourceID, repositoryID)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	defer rows.Close()
-	out := []retentionCandidate{}
-	excluded := 0
+	candidates := []retentionCandidate{}
+	excluded := []RetentionPreviewItem{}
+	excludedOtherJobs := 0
 	for rows.Next() {
 		var item retentionCandidate
-		var pinned, inScope int
+		var pinned, partial int
+		var runID, scheduleID sql.NullString
 		if err = rows.Scan(&item.SnapshotID, &item.ResticID, &item.MarkerID, &item.SourceID,
-			&item.CommittedAt, &item.Verification, &pinned, &inScope); err != nil {
-			return nil, 0, err
+			&item.CommittedAt, &item.Verification, &pinned, &runID, &scheduleID, &partial); err != nil {
+			return nil, nil, 0, err
 		}
-		if inScope == 0 {
-			excluded++
+		item.PartialDeletion = partial != 0
+		if !runID.Valid || !scheduleID.Valid {
+			excluded = append(excluded, RetentionPreviewItem{
+				SnapshotID: item.SnapshotID, CommittedAt: item.CommittedAt, Verification: item.Verification,
+				Pinned: pinned != 0, Action: "exclude",
+				Reason: "Принадлежность заданию не подтверждена (старый или восстановленный снимок) — снимок сохранён",
+			})
+			continue
+		}
+		if scheduleID.String != jobID {
+			excludedOtherJobs++
+			excluded = append(excluded, RetentionPreviewItem{
+				SnapshotID: item.SnapshotID, CommittedAt: item.CommittedAt, Verification: item.Verification,
+				Pinned: pinned != 0, Action: "exclude", Reason: "Снимок другого задания — снимок сохранён",
+			})
 			continue
 		}
 		at, parseErr := time.Parse(time.RFC3339Nano, item.CommittedAt)
 		if parseErr != nil || at.IsZero() {
-			return nil, 0, fmt.Errorf("snapshot %s has invalid committed time", item.SnapshotID)
+			return nil, nil, 0, fmt.Errorf("snapshot %s has invalid committed time", item.SnapshotID)
 		}
 		item.At = at
 		item.Pinned = pinned != 0
 		item.Verified = item.Verification == "data_sha256_verified" &&
 			validResticID(item.ResticID) && validResticID(item.MarkerID)
-		out = append(out, item)
+		candidates = append(candidates, item)
 	}
-	return out, excluded, rows.Err()
+	return candidates, excluded, excludedOtherJobs, rows.Err()
 }
 
 func (s *Service) buildRetentionPlan(ctx context.Context, q retentionQueryer, jobID, sourceID, repositoryID string, policy JobRetention, now time.Time) (retentionPlan, error) {
 	plan := retentionPlan{Preview: RetentionPreview{
 		Policy: policy, Keep: []RetentionPreviewItem{}, Delete: []RetentionPreviewItem{},
+		Excluded: []RetentionPreviewItem{},
 	}}
-	candidates, excluded, err := s.retentionCandidates(ctx, q, jobID, sourceID, repositoryID)
+	candidates, excluded, excludedOtherJobs, err := s.retentionCandidates(ctx, q, jobID, sourceID, repositoryID)
 	if err != nil {
 		return plan, err
 	}
 	plan.Preview.Excluded = excluded
-	points := make([]domain.Point, 0, len(candidates))
+	plan.Preview.ExcludedOtherJobs = excludedOtherJobs
+	usable := make([]retentionCandidate, 0, len(candidates))
+	partial := make([]retentionCandidate, 0)
 	for _, item := range candidates {
+		if item.PartialDeletion {
+			partial = append(partial, item)
+		} else {
+			usable = append(usable, item)
+		}
+	}
+	points := make([]domain.Point, 0, len(usable))
+	for _, item := range usable {
 		held := item.Pinned || !validResticID(item.ResticID) || !validResticID(item.MarkerID)
 		points = append(points, domain.Point{ID: item.SnapshotID, At: item.At, Verified: item.Verified, Held: held})
 	}
@@ -271,16 +301,16 @@ func (s *Service) buildRetentionPlan(ctx context.Context, q retentionQueryer, jo
 	}
 	newest := ""
 	newestVerified := ""
-	if len(candidates) > 0 {
-		newest = candidates[0].SnapshotID
-		for _, item := range candidates {
+	if len(usable) > 0 {
+		newest = usable[0].SnapshotID
+		for _, item := range usable {
 			if item.Verified {
 				newestVerified = item.SnapshotID
 				break
 			}
 		}
 	}
-	for _, item := range candidates {
+	for _, item := range usable {
 		action := "delete"
 		if keepSet[item.SnapshotID] {
 			action = "keep"
@@ -310,6 +340,14 @@ func (s *Service) buildRetentionPlan(ctx context.Context, q retentionQueryer, jo
 		} else {
 			plan.Preview.Keep = append(plan.Preview.Keep, previewItem)
 		}
+	}
+	for _, item := range partial {
+		plan.Preview.Delete = append(plan.Preview.Delete, RetentionPreviewItem{
+			SnapshotID: item.SnapshotID, CommittedAt: item.CommittedAt, Verification: item.Verification,
+			Pinned: item.Pinned, Action: "delete",
+			Reason: "Завершение ранее начатого удаления частично удалённого снимка",
+		})
+		plan.Delete = append(plan.Delete, item)
 	}
 	return plan, nil
 }
@@ -381,7 +419,13 @@ func (s *Service) SetJobRetention(ctx context.Context, jobID string, input JobRe
 		return JobRetentionStatus{}, err
 	}
 	// A queued run represents an old policy; never let it execute after the
-	// user saved a different setting or disabled deletion.
+	// user saved a different setting or disabled deletion. Its untouched
+	// planned items are explicitly skipped, not silently retained as pending.
+	if _, err = tx.ExecContext(ctx, `UPDATE retention_items SET state='skipped',detail='Политика хранения изменена до начала удаления; снимок сохранён.',updated_at=?
+		WHERE state='planned' AND run_id IN (SELECT id FROM retention_runs WHERE job_id=? AND state='queued')`,
+		now.UnixMilli(), jobID); err != nil {
+		return JobRetentionStatus{}, err
+	}
 	if _, err = tx.ExecContext(ctx, `UPDATE retention_runs SET state='interrupted',finished_at=?,detail='Политика хранения изменена до запуска.'
 		WHERE job_id=? AND state='queued'`, now.UnixMilli(), jobID); err != nil {
 		return JobRetentionStatus{}, err
@@ -447,7 +491,13 @@ func (s *Service) QueueJobRetention(ctx context.Context, jobID string) (Retentio
 		return RetentionRun{}, err
 	}
 	if !policy.Enabled {
-		return RetentionRun{}, ErrRetentionDisabled
+		plan, planErr := s.buildRetentionPlan(ctx, tx, jobID, sourceID, repositoryID, policy, time.Now().UTC())
+		if planErr != nil {
+			return RetentionRun{}, planErr
+		}
+		if len(plan.Delete) == 0 {
+			return RetentionRun{}, ErrRetentionDisabled
+		}
 	}
 	var active bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM retention_runs WHERE job_id=? AND state IN ('queued','running'))`, jobID).Scan(&active); err != nil {
@@ -580,9 +630,40 @@ func (s *Service) SetSnapshotPinned(ctx context.Context, id string, pinned bool)
 	if !safeID(id) {
 		return Snapshot{}, errors.New("invalid snapshot ID")
 	}
+	var repositoryID string
+	err := s.catalog.DB.QueryRowContext(ctx, `SELECT repository_id FROM snapshots WHERE id=? AND state='committed'`, id).Scan(&repositoryID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// Pin shares the same per-repository admission lock as backups, checks and
+	// retention. A deletion in progress yields a clear conflict instead of a
+	// false success; a successful pin before deletion makes executeRetention
+	// skip the snapshot under this same lock.
+	release, ok := s.tryRepositoryWork(repositoryID)
+	if !ok {
+		return Snapshot{}, ErrSnapshotBusy
+	}
+	defer release()
+	var resticID, markerID string
+	err = s.catalog.DB.QueryRowContext(ctx, `SELECT f.restic_id,sp.manifest_ref
+		FROM file_snapshots f JOIN snapshots sp ON sp.id=f.snapshot_id
+		WHERE f.snapshot_id=? AND sp.repository_id=? AND sp.state='committed'`, id, repositoryID).
+		Scan(&resticID, &markerID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if pinned {
+		reason, err := s.snapshotPartialDeletionReason(ctx, repositoryID, id, resticID, markerID)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if reason != "" {
+			return Snapshot{}, fmt.Errorf("%w: %s", ErrSnapshotPartial, reason)
+		}
+	}
 	result, err := s.catalog.DB.ExecContext(ctx, `UPDATE file_snapshots SET pinned=?
-		WHERE snapshot_id=? AND EXISTS(SELECT 1 FROM snapshots WHERE id=? AND state='committed')`,
-		retentionBoolInt(pinned), id, id)
+		WHERE snapshot_id=? AND EXISTS(SELECT 1 FROM snapshots WHERE id=? AND repository_id=? AND state='committed')`,
+		retentionBoolInt(pinned), id, id, repositoryID)
 	if err != nil {
 		return Snapshot{}, err
 	}

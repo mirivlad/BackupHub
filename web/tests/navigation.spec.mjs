@@ -9,7 +9,7 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
  const oldSnapshot={...snapshot,id:oldSnapshotId,created_at:'2026-11-01T12:00:00Z'};
  let retentionPolicy={enabled:false,keep_last:0,daily_days:0,weekly_weeks:0,monthly_months:0,yearly_years:0,min_age_days:0,timezone:'UTC',schedule_interval_hours:0};
  let retentionRuns=[],pruneRuns=[];
- function retentionPreview(policy){return {policy:{...policy},keep:[{snapshot_id:snapshot.id,committed_at:snapshot.created_at,verification:snapshot.verification,pinned,action:'keep',reason:policy.enabled?'Последний проверенный снимок':'Режим без удаления: снимок сохраняется'}],delete:policy.enabled?[{snapshot_id:oldSnapshot.id,committed_at:oldSnapshot.created_at,verification:oldSnapshot.verification,pinned:false,action:'delete',reason:'Удаляется по политике хранения'}]:[],excluded_other_jobs:0};}
+ function retentionPreview(policy){return {policy:{...policy},keep:[{snapshot_id:snapshot.id,committed_at:snapshot.created_at,verification:snapshot.verification,pinned,action:'keep',reason:policy.enabled?'Последний проверенный снимок':'Режим без удаления: снимок сохраняется'}],delete:policy.enabled?[{snapshot_id:oldSnapshot.id,committed_at:oldSnapshot.created_at,verification:oldSnapshot.verification,pinned:false,action:'delete',reason:'Удаляется по политике хранения'}]:[],excluded:[{snapshot_id:'fixture-legacy-snapshot',committed_at:'2026-10-01T12:00:00Z',verification:snapshot.verification,pinned:false,action:'exclude',reason:'Принадлежность заданию не подтверждена (старый или восстановленный снимок) — снимок сохранён'}],excluded_other_jobs:0};}
  function retentionStatus(){return {job_id:job.id,policy:{...retentionPolicy},preview:retentionPreview(retentionPolicy),runs:retentionRuns,next_run:retentionPolicy.enabled&&retentionPolicy.schedule_interval_hours>0?'2099-01-01T01:00:00Z':undefined};}
  const routes={
  '/setup/status':{setup_required:false},'/auth/me':{id:'fixture',username:'fixture',role},
@@ -260,6 +260,7 @@ test('retention policy has dedicated route, exact preview, explicit enable and c
  await page.getByRole('button',{name:'Предпросмотр',exact:true}).click();
  await expect(page.getByText('Будут удалены')).toBeVisible();
  await expect(page.getByText('fixture-old-snapshot',{exact:true})).toBeVisible();
+ await expect(page.getByText('Принадлежность заданию не подтверждена (старый или восстановленный снимок) — снимок сохранён')).toBeVisible();
  await page.getByRole('button',{name:'Сохранить политику'}).click();
  await expect(page.getByRole('status').filter({hasText:'Политика сохранена'})).toBeVisible();
  await expect(page.getByRole('button',{name:'Запустить ротацию сейчас'})).toBeEnabled();

@@ -112,6 +112,22 @@ func TestRetentionAndPruneHTTPContracts(t *testing.T) {
 	if audit.Code != 200 || !strings.Contains(audit.Body.String(), "job.retention_queued") || !strings.Contains(audit.Body.String(), "storage.prune_queued") {
 		t.Fatalf("retention actions missing from audit: %d %s", audit.Code, audit.Body.String())
 	}
+	// A snapshot whose manifest/data are already absent from Restic cannot be
+	// pinned as a complete copy; the API returns a clear 409 conflict.
+	fakeResticID := strings.Repeat("a", 64)
+	fakeMarkerID := strings.Repeat("b", 64)
+	if _, err = c.DB.ExecContext(ctx, `INSERT INTO snapshots(id,dataset_id,repository_id,state,manifest_ref,created_at)
+		VALUES('pin-http-snapshot',?, 'primary','committed',?,'2026-12-14T12:00:00Z')`, source.ID, fakeMarkerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.DB.ExecContext(ctx, `INSERT INTO file_snapshots(snapshot_id,source_id,restic_id,root_path,committed_at,verification,fidelity,consistency)
+		VALUES('pin-http-snapshot',?,?, '/tmp/fixture','2026-12-14T12:00:00Z','data_sha256_verified','basic_metadata','best_effort')`, source.ID, fakeResticID); err != nil {
+		t.Fatal(err)
+	}
+	pinConflict := send("PUT", "/api/v1/backup/snapshots/pin-http-snapshot/pin", `{"pinned":true}`, true, true, http.StatusConflict)
+	if !strings.Contains(pinConflict.Body.String(), "частично удалён") {
+		t.Fatalf("unclear partial pin conflict: %s", pinConflict.Body.String())
+	}
 	if _, err = c.DB.ExecContext(ctx, "UPDATE users SET role='backup_operator' WHERE id=?", user.ID); err != nil {
 		t.Fatal(err)
 	}

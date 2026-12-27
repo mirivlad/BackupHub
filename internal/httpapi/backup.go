@@ -48,7 +48,8 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			jsonResponse(w, 409, map[string]string{"error": "Уже выполняется проверка или изменение источника. Повторите позже."})
 			return
 		}
-		if errors.Is(err, backup.ErrVerificationBusy) || errors.Is(err, backup.ErrRetentionBusy) || errors.Is(err, backup.ErrPruneBusy) {
+		if errors.Is(err, backup.ErrVerificationBusy) || errors.Is(err, backup.ErrRetentionBusy) || errors.Is(err, backup.ErrPruneBusy) ||
+			errors.Is(err, backup.ErrSnapshotBusy) || errors.Is(err, backup.ErrSnapshotPartial) {
 			jsonResponse(w, http.StatusConflict, map[string]string{"error": err.Error()})
 			return
 		}

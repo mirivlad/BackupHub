@@ -62,21 +62,22 @@ type Source struct {
 	LastSMBDialect     string `json:"last_smb_dialect,omitempty"`
 }
 type Snapshot struct {
-	RepositoryID   string      `json:"repository_id"`
-	ID             string      `json:"id"`
-	SourceID       string      `json:"source_id"`
-	SourceName     string      `json:"source_name"`
-	Kind           string      `json:"kind"`
-	ResticID       string      `json:"-"`
-	Root           string      `json:"-"`
-	At             string      `json:"created_at"`
-	Verification   string      `json:"verification"`
-	Fidelity       string      `json:"fidelity"`
-	Consistency    string      `json:"consistency"`
-	DurationMS     *int64      `json:"duration_ms,omitempty"`
-	RestoreCheck   CheckStatus `json:"restore_check"`
-	CanTestRestore bool        `json:"can_test_restore"`
-	Pinned         bool        `json:"pinned"`
+	RepositoryID    string      `json:"repository_id"`
+	ID              string      `json:"id"`
+	SourceID        string      `json:"source_id"`
+	SourceName      string      `json:"source_name"`
+	Kind            string      `json:"kind"`
+	ResticID        string      `json:"-"`
+	Root            string      `json:"-"`
+	At              string      `json:"created_at"`
+	Verification    string      `json:"verification"`
+	Fidelity        string      `json:"fidelity"`
+	Consistency     string      `json:"consistency"`
+	DurationMS      *int64      `json:"duration_ms,omitempty"`
+	RestoreCheck    CheckStatus `json:"restore_check"`
+	CanTestRestore  bool        `json:"can_test_restore"`
+	Pinned          bool        `json:"pinned"`
+	PartialDeletion bool        `json:"partial_deletion,omitempty"`
 }
 type File struct {
 	Path     string    `json:"path"`
