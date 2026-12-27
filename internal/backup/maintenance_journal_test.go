@@ -350,7 +350,7 @@ func TestExecutionJournalUnifiedFiltersSortingAndPagination(t *testing.T) {
 	checkFilter(ExecutionJournalFilter{Type: "retention"}, 1)
 	checkFilter(ExecutionJournalFilter{Type: "check"}, 1)
 	checkFilter(ExecutionJournalFilter{State: "passed"}, 8)
-	checkFilter(ExecutionJournalFilter{JobID: job.ID}, 5)
+	checkFilter(ExecutionJournalFilter{JobID: job.ID}, 7)
 	checkFilter(ExecutionJournalFilter{SourceID: source.ID}, 7)
 	checkFilter(ExecutionJournalFilter{RepositoryID: PrimaryStorageID}, 8)
 	checkFilter(ExecutionJournalFilter{From: start.Format(time.RFC3339Nano)}, 8)

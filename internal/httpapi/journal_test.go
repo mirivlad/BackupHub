@@ -83,6 +83,33 @@ func TestExecutionJournalAPIFiltersPaginationAndAuth(t *testing.T) {
 		now, now, now+1000); err != nil {
 		t.Fatal(err)
 	}
+	started := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339Nano)
+	finished := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
+	for _, statement := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO sources(id,kind,display_name,endpoint,settings_json,created_at) VALUES('hist-source','local','Current source name','','{}',?)`, []any{started}},
+		{`INSERT INTO datasets(id,source_id,display_name,locator) VALUES('hist-dataset','hist-source','Current dataset','')`, nil},
+		{`INSERT INTO schedule_entries(id,dataset_id,kind,interval_seconds,next_run_unix,enabled,created_at,display_name,retry_count,retry_interval_minutes)
+			VALUES('hist-job','hist-dataset','backup',300,1,1,?,'Current changed job',3,30)`, []any{started}},
+		{`INSERT INTO schedule_repositories(schedule_id,repository_id) VALUES('hist-job','primary')`, nil},
+		{`INSERT INTO backup_operations(id,schedule_id,trigger,requested_unix,planned_unix,state,attempt,ready_unix,failure_code)
+			VALUES('hist-op','hist-job','manual',?,?,'waiting',1,?, 'source_unavailable')`, []any{time.Now().Unix() - 120, time.Now().Unix() - 120, time.Now().Unix() + 60}},
+		{`INSERT INTO schedule_runs(id,schedule_id,state,started_at,finished_at,failure_code,operation_id,attempt,failure_stage,failure_detail,
+			job_name,source_id,source_name,repository_id,repository_name)
+			VALUES('hist-run','hist-job','waiting_for_source',?,?,'source_unavailable','hist-op',1,'preflight','Источник временно недоступен.',
+			'Historical job','hist-source','Historical source','primary','Historical storage')`, []any{started, finished}},
+		{`UPDATE backup_operations SET last_run_id='hist-run' WHERE id='hist-op'`, nil},
+		{`INSERT INTO verification_runs(id,repository_id,snapshot_id,kind,state,queued_at,started_at,finished_at,detail,files,bytes,selection,trigger,
+			job_id,job_name,source_id,source_name,repository_name)
+			VALUES('hist-check','primary','gone-snapshot','restore','passed',?,?,?,'ok',1,10,'proof.txt','manual',
+			'hist-job','Historical job','hist-source','Historical source','Historical storage')`, []any{now, now, now + 1000}},
+	} {
+		if _, err = c.DB.ExecContext(ctx, statement.query, statement.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
 	res = request(t, h, http.MethodGet, path+"?type=prune&state=failed&sort=time&order=asc&limit=1&offset=0", "", cookies...)
 	if res.Code != http.StatusOK {
 		t.Fatalf("journal page: %d %s", res.Code, res.Body.String())
@@ -99,6 +126,56 @@ func TestExecutionJournalAPIFiltersPaginationAndAuth(t *testing.T) {
 		item.Origin != "retention" || item.Attempts != 2 || item.Detail != "Restic prune не выполнен: тест." ||
 		item.Notes != "Ожидание повтора." {
 		t.Fatalf("unexpected journal item: %+v", item)
+	}
+	backupPage := request(t, h, http.MethodGet, path+"?type=backup&job_id=hist-job&sort=time&order=asc&limit=1&offset=0", "", cookies...)
+	if backupPage.Code != http.StatusOK {
+		t.Fatalf("historical backup journal response: %d %s", backupPage.Code, backupPage.Body.String())
+	}
+	var history backup.ExecutionJournalPage
+	if err = json.Unmarshal(backupPage.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if history.Total != 2 || len(history.Items) != 1 || history.Items[0].ID != "hist-run" || history.Items[0].State != "failed" ||
+		history.Items[0].RetryPending || history.Items[0].NextAttemptAt != nil ||
+		history.Items[0].JobID != "hist-job" || history.Items[0].JobName != "Historical job" ||
+		history.Items[0].SourceID != "hist-source" || history.Items[0].SourceName != "Historical source" ||
+		history.Items[0].RepositoryID != "primary" || history.Items[0].RepositoryName != "Historical storage" {
+		t.Fatalf("historical failed attempt was rewritten or used current job settings: %+v", history)
+	}
+	nextPage := request(t, h, http.MethodGet, path+"?type=backup&job_id=hist-job&sort=time&order=asc&limit=1&offset=1", "", cookies...)
+	if nextPage.Code != http.StatusOK {
+		t.Fatalf("second journal page response: %d %s", nextPage.Code, nextPage.Body.String())
+	}
+	if err = json.Unmarshal(nextPage.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if history.Total != 2 || len(history.Items) != 1 || history.Items[0].ID != "waiting:hist-op" {
+		t.Fatalf("pagination did not preserve stable order/count: %+v", history)
+	}
+	waitingPage := request(t, h, http.MethodGet, path+"?type=backup&job_id=hist-job&state=waiting&limit=10&offset=0", "", cookies...)
+	if waitingPage.Code != http.StatusOK {
+		t.Fatalf("waiting journal response: %d %s", waitingPage.Code, waitingPage.Body.String())
+	}
+	if err = json.Unmarshal(waitingPage.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if history.Total != 1 || len(history.Items) != 1 || history.Items[0].ID != "waiting:hist-op" ||
+		!history.Items[0].RetryPending || history.Items[0].NextAttemptAt == nil || history.Items[0].OperationID != "hist-op" ||
+		history.Items[0].JobName != "Historical job" || history.Items[0].RepositoryName != "Historical storage" {
+		t.Fatalf("waiting retry row is missing historical metadata: %+v", history)
+	}
+	restorePage := request(t, h, http.MethodGet, path+"?type=restore&job_id=hist-job&limit=10", "", cookies...)
+	if restorePage.Code != http.StatusOK {
+		t.Fatalf("historical restore journal response: %d %s", restorePage.Code, restorePage.Body.String())
+	}
+	if err = json.Unmarshal(restorePage.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if history.Total != 1 || len(history.Items) != 1 || history.Items[0].ID != "hist-check" ||
+		history.Items[0].SnapshotID != "gone-snapshot" || history.Items[0].SnapshotAvailable ||
+		history.Items[0].JobName != "Historical job" || history.Items[0].SourceName != "Historical source" ||
+		history.Items[0].RepositoryName != "Historical storage" {
+		t.Fatalf("deleted snapshot history or labels were lost: %+v", history)
 	}
 	res = request(t, h, http.MethodGet, path+"?limit=101", "", cookies...)
 	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "Некорректные параметры журнала выполнения") {

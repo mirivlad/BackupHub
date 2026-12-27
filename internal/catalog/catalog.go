@@ -95,6 +95,13 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if version == SchemaVersion {
 		return nil
 	}
+	rebuild := version < 18
+	if rebuild {
+		if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+			return err
+		}
+		defer func() { _, _ = db.ExecContext(context.Background(), "PRAGMA foreign_keys=ON") }()
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -425,7 +432,31 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", SchemaVersion)); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if rebuild {
+		if _, err = db.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
+			return err
+		}
+		rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		if rows.Next() {
+			var table, parent string
+			var rowid, fkid any
+			if scanErr := rows.Scan(&table, &rowid, &parent, &fkid); scanErr == nil {
+				return fmt.Errorf("foreign key check failed after migration: %s -> %s", table, parent)
+			}
+			return errors.New("foreign key check failed after migration")
+		}
+		if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func newUUID() (string, error) {

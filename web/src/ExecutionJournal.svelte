@@ -16,7 +16,7 @@
   detail?:string;failure_code?:string;failure_reason?:string;
   planned_delete?:number;deleted_count?:number;not_deleted?:number;skipped_count?:number;failed_count?:number;items?:RetentionItem[];
   reported_blobs:number|null;reported_size:string|null;origin?:string;retention_run_id?:string;retention_job_id?:string;prune_run_id?:string;prune_state?:string;prune_reported_blobs:number|null;prune_reported_size:string|null;prune_attempts?:number;
-  snapshot_id?:string;selection?:string;files?:number;bytes?:number;progress?:number;notes?:string;
+  snapshot_id?:string;snapshot_available?:boolean;selection?:string;files?:number;bytes?:number;progress?:number;notes?:string;
  };
  type Page={items:Item[];total:number;limit:number;offset:number};
  let {jobs,sources,storages,navigatePath}:{jobs:Job[];sources:Source[];storages:Storage[];navigatePath:Navigate}=$props();
@@ -179,9 +179,9 @@
      <td class="wrap-cell">{fmt(item.started_at??item.created_at)}{#if item.finished_at}<small class="subline">Завершено {fmt(item.finished_at)}</small>{:else if item.next_attempt_at}<small class="subline">Повтор {fmt(item.next_attempt_at)}</small>{/if}</td>
      <td class="wrap-cell"><strong>{typeLabel(item.type,item.kind)}</strong>{#if item.operation_id}<small class="subline" title={item.operation_id}>Операция {item.operation_id.slice(0,8)}{#if item.attempts&&item.attempts>1} · попытка {item.attempts}{/if}</small>{:else if item.attempts&&item.attempts>1}<small class="subline">Попыток: {item.attempts}</small>{/if}</td>
      <td class="wrap-cell">
-      {#if item.job_name}<strong>{item.job_name}</strong>{:else if item.source_name}<strong>{item.source_name}</strong>{:else if item.repository_name}<strong>{item.repository_name}</strong>{:else}<span class="secondary">—</span>{/if}
-      {#if item.job_name&&item.source_name}<small class="subline">{item.source_name}</small>{/if}
-      {#if item.repository_name}<small class="subline">{item.repository_name}</small>{/if}
+      {#if item.job_name}<strong>{item.job_name}</strong>{:else if item.job_id}<strong><code title={item.job_id}>{item.job_id}</code></strong>{:else if item.source_name}<strong>{item.source_name}</strong>{:else if item.source_id}<strong><code title={item.source_id}>{item.source_id}</code></strong>{:else if item.repository_name}<strong>{item.repository_name}</strong>{:else if item.repository_id}<strong><code title={item.repository_id}>{item.repository_id}</code></strong>{:else}<span class="secondary">—</span>{/if}
+      {#if item.source_id && (item.source_name || item.source_id!==item.job_id)}<small class="subline">{item.source_name || item.source_id}</small>{/if}
+      {#if item.repository_id || item.repository_name}<small class="subline">{item.repository_name || item.repository_id}</small>{/if}
      </td>
      <td class="wrap-cell">{triggerLabel(item)}</td>
      <td><span class={'status '+stateTone(item)}>{stateLabel(item)}</span>{#if item.retry_pending&&item.next_attempt_at}<small class="subline">Повтор {fmt(item.next_attempt_at)}</small>{/if}</td>
@@ -199,25 +199,25 @@
        {#if item.prune_run_id}
         <div class="linked-maintenance">
          <small title="Показатель Restic total prune — логический объём данных, обработанных prune; не гарантирует освобождение места на диске">Очистка (prune): <strong>{pruneStateLabel(item.prune_state??'')}</strong> · {pruneReportLabel(item.prune_reported_blobs,item.prune_reported_size)}{#if item.prune_attempts&&item.prune_attempts>1} · попыток {item.prune_attempts}{/if}</small>
-         {#if item.repository_id}<button class="text-button" type="button" onclick={()=>navigatePath('/storages/'+encodeURIComponent(item.repository_id!)+'/checks')}>Проверки хранилища</button>{/if}
+         {#if item.repository_id && storages.some(storage=>storage.id===item.repository_id)}<button class="text-button" type="button" onclick={()=>navigatePath('/storages/'+encodeURIComponent(item.repository_id!)+'/checks')}>Проверки хранилища</button>{/if}
         </div>
        {/if}
       {:else if item.type==='prune'}
        <span class="metric-line" title="Логический объём данных, обработанных prune по отчёту Restic; не гарантирует освобождение места на диске"><strong>{pruneReportLabel(item.reported_blobs,item.reported_size)}</strong></span>
        {#if item.detail}<p class="run-detail-text">{item.detail}</p>{/if}
        {#if item.retention_run_id}
-        <small class="subline">Связана с ротацией <code title={item.retention_run_id}>{item.retention_run_id.slice(0,12)}</code>{#if item.retention_job_id} <button class="text-button" type="button" onclick={()=>navigatePath('/jobs/'+encodeURIComponent(item.retention_job_id!)+'/retention')}>Политика хранения</button>{/if}</small>
+        <small class="subline">Связана с ротацией <code title={item.retention_run_id}>{item.retention_run_id.slice(0,12)}</code>{#if item.retention_job_id && jobs.some(job=>job.id===item.retention_job_id)} <button class="text-button" type="button" onclick={()=>navigatePath('/jobs/'+encodeURIComponent(item.retention_job_id!)+'/retention')}>Политика хранения</button>{:else if item.retention_job_id} · задание <code title={item.retention_job_id}>{item.retention_job_id}</code>{/if}</small>
        {/if}
       {:else if item.type==='check'||item.type==='restore'}
-       {#if item.snapshot_id}<small class="subline">Снимок <code title={item.snapshot_id}>{item.snapshot_id.slice(0,12)}</code>{#if item.selection} · путь <code>{item.selection}</code>{/if}</small>{/if}
+       {#if item.snapshot_id}<small class="subline">Снимок <code title={item.snapshot_id}>{item.snapshot_id.slice(0,12)}</code>{#if !item.snapshot_available} · отсутствует в текущем каталоге{/if}{#if item.selection} · путь <code>{item.selection}</code>{/if}</small>{/if}
        {#if item.files!==undefined}<small class="subline">Файлов: {byteNumber.format(item.files??0)} · байт: {byteNumber.format(item.bytes??0)}</small>{/if}
        {#if item.detail}<p class="run-detail-text">{item.detail}</p>{/if}
-       {#if item.snapshot_id&&item.state==='passed'}<button class="text-button" type="button" onclick={()=>navigatePath('/history/'+encodeURIComponent(item.snapshot_id!))}>Открыть снимок</button>{/if}
+       {#if item.snapshot_id&&item.snapshot_available&&item.state==='passed'}<button class="text-button" type="button" onclick={()=>navigatePath('/history/'+encodeURIComponent(item.snapshot_id!))}>Открыть снимок</button>{/if}
       {:else}
        {#if item.failure_code}
         <span class="run-failure">{failureText(item.failure_code)}<button class="outline run-info" type="button" aria-label="Подробности ошибки" title="Подробности ошибки" onclick={()=>showError(item)}><NavIcon name="info" size={17}/></button></span>
        {:else if item.failure_reason}<p class="run-detail-text">{item.failure_reason}</p>{:else if item.detail}<p class="run-detail-text">{item.detail}</p>{/if}
-       {#if item.snapshot_id&&item.state==='passed'}<button class="text-button" type="button" onclick={()=>navigatePath('/history/'+encodeURIComponent(item.snapshot_id!))}>Открыть снимок</button>{/if}
+       {#if item.snapshot_id&&item.snapshot_available&&item.state==='passed'}<button class="text-button" type="button" onclick={()=>navigatePath('/history/'+encodeURIComponent(item.snapshot_id!))}>Открыть снимок</button>{/if}
       {/if}
       {#if item.notes}<details class="journal-notes"><summary>Ожидания, повторы и unlock</summary><pre>{item.notes}</pre></details>{/if}
      </td>

@@ -800,9 +800,6 @@ func (s *Service) deleteSnapshotCatalog(ctx context.Context, snapshotID, reposit
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `DELETE FROM verification_runs WHERE snapshot_id=?`, snapshotID); err != nil {
-		return err
-	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM file_snapshots WHERE snapshot_id=?`, snapshotID); err != nil {
 		return err
 	}

@@ -58,9 +58,17 @@ func (s *Service) RestoreToNewDirectory(ctx context.Context, id string, selectio
 	if len(selectionLabel) > 4096 {
 		selectionLabel = selectionLabel[:4096]
 	}
-	if _, err = s.catalog.DB.ExecContext(ctx, `INSERT INTO restore_runs(id,snapshot_id,source_id,repository_id,trigger,state,created_at,started_at,selection)
-		VALUES(?,?,?,?, 'manual', 'running', ?, ?, ?)`, runID, snap.ID, snap.SourceID, snap.RepositoryID,
-		now.UnixMilli(), now.UnixMilli(), selectionLabel); err != nil {
+	jobID, jobName, sourceID, sourceName, repositoryName := s.operationSnapshotLabels(ctx, snap.ID, snap.RepositoryID)
+	if sourceID == "" {
+		sourceID = snap.SourceID
+	}
+	if sourceName == "" {
+		sourceName = snap.SourceName
+	}
+	if _, err = s.catalog.DB.ExecContext(ctx, `INSERT INTO restore_runs(id,snapshot_id,source_id,repository_id,trigger,state,created_at,started_at,selection,
+		job_id,job_name,source_name,repository_name)
+		VALUES(?,?,?,?, 'manual', 'running', ?, ?, ?, ?, ?, ?, ?)`, runID, snap.ID, sourceID, snap.RepositoryID,
+		now.UnixMilli(), now.UnixMilli(), selectionLabel, jobID, jobName, sourceName, repositoryName); err != nil {
 		return "", err
 	}
 	ctx, resticNotes := withResticNotes(ctx)

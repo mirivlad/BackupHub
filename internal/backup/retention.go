@@ -486,9 +486,20 @@ func (s *Service) queueRetentionRun(ctx context.Context, q retentionQueryer, job
 	if err != nil {
 		return RetentionRun{}, err
 	}
-	if _, err = q.ExecContext(ctx, `INSERT INTO retention_runs(id,job_id,repository_id,source_id,trigger,state,policy_json,created_at,planned_delete)
-		VALUES(?,?,?,?,?,'queued',?,?,?)`,
-		id, jobID, repositoryID, sourceID, trigger, string(encoded), now.UnixMilli(), len(plan.Delete)); err != nil {
+	var jobName, sourceName, repositoryName string
+	if err = q.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(e.display_name,''),src.display_name,''),
+		COALESCE(src.display_name,''),COALESCE(NULLIF(st.display_name,''),?)
+		FROM schedule_entries e
+		LEFT JOIN sources src ON src.id=?
+		LEFT JOIN storage_repositories st ON st.id=?
+		WHERE e.id=?`, repositoryID, sourceID, repositoryID, jobID).Scan(&jobName, &sourceName, &repositoryName); err != nil {
+		return RetentionRun{}, err
+	}
+	if _, err = q.ExecContext(ctx, `INSERT INTO retention_runs(id,job_id,repository_id,source_id,trigger,state,policy_json,created_at,planned_delete,
+		job_name,source_name,repository_name)
+		VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?)`,
+		id, jobID, repositoryID, sourceID, trigger, string(encoded), now.UnixMilli(), len(plan.Delete),
+		jobName, sourceName, repositoryName); err != nil {
 		return RetentionRun{}, err
 	}
 	for _, item := range plan.Delete {
@@ -782,8 +793,9 @@ func (s *Service) QueueStoragePrune(ctx context.Context, repositoryID string) (P
 		return PruneRun{}, err
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	row, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO prune_runs(id,repository_id,trigger,origin,state,created_at)
-		SELECT ?,id,'manual','manual','queued',? FROM storage_repositories WHERE id=?
+	row, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO prune_runs(id,repository_id,trigger,origin,state,created_at,repository_name)
+		SELECT ?,st.id,'manual','manual','queued',?,COALESCE(NULLIF(st.display_name,''),st.id)
+		FROM storage_repositories st WHERE st.id=?
 		ON CONFLICT DO NOTHING`, id, now.UnixMilli(), repositoryID)
 	if err != nil {
 		return PruneRun{}, err

@@ -133,8 +133,8 @@ func (s *Scheduler) RecentSourceRuns(ctx context.Context, sourceID string, limit
  LEFT JOIN file_snapshots f ON f.run_id=r.id`
 	args := []any{}
 	if sourceID != "" {
-		query += " WHERE (f.source_id=? OR (f.snapshot_id IS NULL AND EXISTS (SELECT 1 FROM schedule_entries e JOIN datasets ds ON ds.id=e.dataset_id WHERE e.id=r.schedule_id AND e.kind='backup' AND ds.source_id=?)))"
-		args = append(args, sourceID, sourceID)
+		query += " WHERE (f.source_id=? OR (f.snapshot_id IS NULL AND (r.source_id=? OR (r.source_id='' AND EXISTS (SELECT 1 FROM schedule_entries e JOIN datasets ds ON ds.id=e.dataset_id WHERE e.id=r.schedule_id AND e.kind='backup' AND ds.source_id=?)))))"
+		args = append(args, sourceID, sourceID, sourceID)
 	}
 	rows, err := s.db.QueryContext(ctx, query+" ORDER BY r.started_at DESC,r.id DESC LIMIT ?", append(args, limit)...)
 	if err != nil {

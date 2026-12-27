@@ -380,7 +380,7 @@ test('unified execution journal supports filters, sorting, pagination and state 
  journalItems.push({id:'restore-1',type:'restore',kind:'restore',state:'passed',trigger:'manual',
   source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
   created_at:'2026-12-20T12:00:00Z',started_at:'2026-12-20T12:00:00Z',finished_at:'2026-12-20T12:00:01Z',duration_ms:1000,
-  snapshot_id:'fixture-snapshot',selection:'report.txt',files:2,bytes:1234,
+  snapshot_id:'fixture-snapshot',snapshot_available:true,selection:'report.txt',files:2,bytes:1234,
   detail:'Восстановлено файлов: 2; байт: 1234.',reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null});
  journalItems.push({id:'backup-wait',type:'backup',kind:'backup',state:'waiting',trigger:'manual',
   job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
@@ -438,4 +438,55 @@ test('unified execution journal supports filters, sorting, pagination and state 
  await expect(page.getByLabel('Тип операции',{exact:true})).toHaveValue('retention');
  await expect(page.getByLabel('Сортировка',{exact:true})).toHaveValue('time_asc');
  await expect(page.locator('tbody tr')).toHaveCount(1);
+});
+
+
+test('journal keeps historical metadata, deleted snapshot history and separate retry rows',async({page})=>{
+ const historical={job_id:'deleted-job',job_name:'Historical job',source_id:'deleted-source',source_name:'Historical source',repository_id:'primary',repository_name:'Historical storage'};
+ const items=[
+  {id:'hist-backup',type:'backup',kind:'backup',state:'passed',trigger:'manual',...historical,
+   created_at:'2026-12-18T10:00:00Z',started_at:'2026-12-18T10:00:00Z',finished_at:'2026-12-18T10:01:00Z',duration_ms:60000,
+   snapshot_id:'deleted-snapshot',snapshot_available:false,attempts:1,reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null},
+  {id:'hist-restore',type:'restore',kind:'restore',state:'passed',trigger:'manual',...historical,
+   created_at:'2026-12-18T11:00:00Z',started_at:'2026-12-18T11:00:00Z',finished_at:'2026-12-18T11:00:01Z',duration_ms:1000,
+   snapshot_id:'deleted-snapshot',snapshot_available:false,selection:'proof.txt',files:1,bytes:20,
+   detail:'Размеры и SHA-256 файлов совпали.',reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null},
+  {id:'hist-prune',type:'prune',kind:'prune',state:'passed',trigger:'manual',origin:'retention',...historical,
+   created_at:'2026-12-18T12:00:00Z',started_at:'2026-12-18T12:00:00Z',finished_at:'2026-12-18T12:00:02Z',duration_ms:2000,
+   reported_blobs:1,reported_size:'1.000 KiB',prune_reported_blobs:null,prune_reported_size:null,
+   retention_run_id:'old-run',retention_job_id:'deleted-job',detail:'Restic prune завершён без ошибок.'},
+  {id:'retry-run-1',type:'backup',kind:'backup',state:'failed',trigger:'manual',operation_id:'retry-op',
+   job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
+   created_at:'2099-01-01T00:00:00Z',started_at:'2099-01-01T00:00:00Z',finished_at:'2099-01-01T00:00:05Z',duration_ms:5000,
+   attempts:1,failure_code:'source_unavailable',failure_reason:'Источник временно недоступен.',
+   reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null},
+  {id:'waiting:retry-op',type:'backup',kind:'backup',state:'waiting',trigger:'manual',operation_id:'retry-op',
+   job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
+   created_at:'2099-01-01T00:00:05Z',started_at:'2099-01-01T00:00:05Z',next_attempt_at:'2099-01-01T00:01:05Z',
+   attempts:1,retry_pending:true,detail:'Ожидает следующую попытку после ошибки.',
+   reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null}
+ ];
+ await fixture(page,{journalItems:items});
+ await page.goto('/#/runs');
+ await expect(page.getByText('1–5 из 5')).toBeVisible();
+ const historicalRow=page.locator('tbody tr').filter({hasText:'deleted-snap'}).first();
+ await expect(historicalRow).toContainText('Historical job');
+ await expect(historicalRow).toContainText('Historical source');
+ await expect(historicalRow).toContainText('Historical storage');
+ await expect(historicalRow).toContainText('отсутствует в текущем каталоге');
+ await expect(historicalRow.getByRole('button',{name:'Открыть снимок'})).toHaveCount(0);
+ const pruneRow=page.locator('tbody tr').filter({hasText:'Restic total prune: 1 блобов / 1.000 KiB'});
+ await expect(pruneRow).toContainText('Historical job');
+ await expect(pruneRow.getByRole('button',{name:'Политика хранения'})).toHaveCount(0);
+ await expect(pruneRow).toContainText('deleted-job');
+ await page.getByLabel('Состояние',{exact:true}).selectOption('failed');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+ await expect(page.locator('tbody').getByText('Ошибка',{exact:true})).toBeVisible();
+ await expect(page.locator('tbody').getByText('Источник отсутствует или скрыт ограничениями службы')).toBeVisible();
+ await expect(page.locator('tbody').getByText('Ожидает',{exact:true})).toHaveCount(0);
+ await page.getByLabel('Состояние',{exact:true}).selectOption('waiting');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+ await expect(page.locator('tbody').getByText('Ожидает',{exact:true})).toBeVisible();
+ await expect(page.locator('tbody').getByText('Повтор',{exact:false}).first()).toBeVisible();
+ await expect(page.locator('tbody').getByText('Ошибка',{exact:true})).toHaveCount(0);
 });

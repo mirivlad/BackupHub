@@ -131,10 +131,10 @@ func ensurePendingPruneTx(ctx context.Context, tx *sql.Tx, repositoryID, retenti
 			trigger = "scheduled"
 		}
 		now := time.Now().UTC().Truncate(time.Millisecond).UnixMilli()
-		if _, err = tx.ExecContext(ctx, `INSERT INTO prune_runs(id,repository_id,trigger,state,created_at,detail,origin,retention_run_id)
-			VALUES(?,?,?,'queued',?,?,'retention',?)`,
+		if _, err = tx.ExecContext(ctx, `INSERT INTO prune_runs(id,repository_id,trigger,state,created_at,detail,origin,retention_run_id,repository_name)
+			VALUES(?,?,?,'queued',?,?,'retention',?,(SELECT COALESCE(NULLIF(display_name,''),id) FROM storage_repositories WHERE id=?))`,
 			pruneID, repositoryID, trigger, now,
-			"Автоматический prune после ротации: ожидает завершения удаления снимков.", retentionRunID); err != nil {
+			"Автоматический prune после ротации: ожидает завершения удаления снимков.", retentionRunID, repositoryID); err != nil {
 			return "", false, false, err
 		}
 		created, changed = true, true

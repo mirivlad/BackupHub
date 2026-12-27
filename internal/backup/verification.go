@@ -201,15 +201,31 @@ func (s *Service) QueueRestoreCheck(ctx context.Context, id, selection string) (
 	return s.queueVerification(ctx, snap.RepositoryID, id, "restore", selection)
 }
 
+// operationSnapshotLabels captures historical labels at operation launch.
+// Missing rows remain empty rather than borrowing current assignments.
+func (s *Service) operationSnapshotLabels(ctx context.Context, snapshotID, repositoryID string) (jobID, jobName, sourceID, sourceName, repositoryName string) {
+	_ = s.catalog.DB.QueryRowContext(ctx, `SELECT
+		COALESCE((SELECT r.schedule_id FROM file_snapshots f JOIN schedule_runs r ON r.id=f.run_id WHERE f.snapshot_id=?),''),
+		COALESCE((SELECT NULLIF(e.display_name,'') FROM file_snapshots f JOIN schedule_runs r ON r.id=f.run_id JOIN schedule_entries e ON e.id=r.schedule_id WHERE f.snapshot_id=?),''),
+		COALESCE((SELECT COALESCE(f.source_id,s.dataset_id) FROM snapshots s LEFT JOIN file_snapshots f ON f.snapshot_id=s.id WHERE s.id=?),''),
+		COALESCE((SELECT src.display_name FROM snapshots s LEFT JOIN file_snapshots f ON f.snapshot_id=s.id LEFT JOIN sources src ON src.id=COALESCE(f.source_id,s.dataset_id) WHERE s.id=?),''),
+		COALESCE((SELECT COALESCE(NULLIF(st.display_name,''),st.id) FROM storage_repositories st WHERE st.id=?),'')`,
+		snapshotID, snapshotID, snapshotID, snapshotID, repositoryID).Scan(&jobID, &jobName, &sourceID, &sourceName, &repositoryName)
+	return
+}
+
 func (s *Service) queueVerification(ctx context.Context, repoID, snapshotID, kind, selection string) (VerificationRun, error) {
 	id, err := randomID()
 	if err != nil {
 		return VerificationRun{}, err
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	row, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO verification_runs(id,repository_id,snapshot_id,kind,state,queued_at,selection,trigger)
-	 SELECT ?,id,NULLIF(?,''),?,'queued',?,?,'manual' FROM storage_repositories WHERE id=?
-	 ON CONFLICT(repository_id) WHERE state IN ('queued','running') DO NOTHING`, id, snapshotID, kind, now.UnixMilli(), selection, repoID)
+	jobID, jobName, sourceID, sourceName, repositoryName := s.operationSnapshotLabels(ctx, snapshotID, repoID)
+	row, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO verification_runs(id,repository_id,snapshot_id,kind,state,queued_at,selection,trigger,
+		job_id,job_name,source_id,source_name,repository_name)
+	 SELECT ?,id,NULLIF(?,''),?,'queued',?,?,'manual',?,?,?,?,? FROM storage_repositories WHERE id=?
+	 ON CONFLICT(repository_id) WHERE state IN ('queued','running') DO NOTHING`,
+		id, snapshotID, kind, now.UnixMilli(), selection, jobID, jobName, sourceID, sourceName, repositoryName, repoID)
 	if err != nil {
 		return VerificationRun{}, err
 	}
@@ -301,9 +317,10 @@ func (s *Service) enqueueDueChecks(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `INSERT INTO verification_runs(id,repository_id,kind,state,queued_at,trigger)
-	 SELECT lower(hex(randomblob(16))),c.repository_id,c.mode,'queued',?,'scheduled'
-	 FROM repository_check_schedules c WHERE c.next_run<=? AND c.interval_hours>0
+	rows, err := tx.QueryContext(ctx, `INSERT INTO verification_runs(id,repository_id,kind,state,queued_at,trigger,repository_name)
+	 SELECT lower(hex(randomblob(16))),c.repository_id,c.mode,'queued',?,'scheduled',COALESCE(NULLIF(st.display_name,''),c.repository_id)
+	 FROM repository_check_schedules c JOIN storage_repositories st ON st.id=c.repository_id
+	 WHERE c.next_run<=? AND c.interval_hours>0
 	 AND NOT EXISTS(SELECT 1 FROM verification_runs r WHERE r.repository_id=c.repository_id AND r.state IN ('queued','running'))
 	 RETURNING repository_id`, now, now)
 	if err != nil {

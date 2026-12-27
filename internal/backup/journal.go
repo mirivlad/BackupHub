@@ -64,6 +64,7 @@ type ExecutionJournalItem struct {
 	Notes              string                 `json:"notes,omitempty"`
 	OperationID        string                 `json:"operation_id,omitempty"`
 	Kind               string                 `json:"kind,omitempty"`
+	SnapshotAvailable  bool                   `json:"snapshot_available,omitempty"`
 }
 
 type ExecutionJournalPage struct {
@@ -85,35 +86,51 @@ const journalCTE = `WITH journal(
    WHEN r.state='queued' THEN 'waiting'
    WHEN r.state='completed' THEN 'passed'
    WHEN r.state='completed_with_warnings' THEN 'partial'
-   WHEN r.state='failed' AND o.state='waiting' THEN 'waiting'
    WHEN r.state='failed' THEN 'failed'
    WHEN r.state='cancelled' THEN 'cancelled'
    WHEN r.state='interrupted' THEN 'interrupted'
+   WHEN r.finished_at IS NOT NULL OR COALESCE(r.failure_code,'')<>'' THEN 'failed'
    ELSE 'running'
   END,
   COALESCE(o.trigger,''),
-  e.id,COALESCE(NULLIF(e.display_name,''),src.display_name),
-  COALESCE(src.id,''),COALESCE(src.display_name,''),
-  COALESCE(sr.repository_id,''),COALESCE(st.display_name,COALESCE(sr.repository_id,'')),
+  r.schedule_id,r.job_name,
+  r.source_id,r.source_name,
+  r.repository_id,COALESCE(NULLIF(r.repository_name,''),r.repository_id),
   CAST((julianday(r.started_at)-2440587.5)*86400000 AS INTEGER),
   CAST((julianday(r.started_at)-2440587.5)*86400000 AS INTEGER),
   CASE WHEN r.finished_at IS NOT NULL THEN CAST((julianday(r.finished_at)-2440587.5)*86400000 AS INTEGER) END,
-  CASE WHEN o.state='waiting' AND o.ready_unix IS NOT NULL THEN o.ready_unix*1000 END,
+  NULL,
   COALESCE(r.attempt,1),
-  CASE WHEN o.state='waiting' THEN 1 ELSE 0 END,
-  CASE WHEN r.state='failed' AND o.state='waiting' THEN 'Попытка завершилась ошибкой; операция ожидает повтора.' ELSE COALESCE(r.failure_detail,'') END,
+  0,
+  COALESCE(r.failure_detail,''),
   COALESCE(r.failure_code,''),
   COALESCE(r.failure_detail,''),
   0,0,0,0,0,NULL,NULL,'','','','','',NULL,NULL,0,
-  COALESCE(f.snapshot_id,''),'',NULL,NULL,NULL,COALESCE(r.notes,''),COALESCE(r.operation_id,''),'backup'
+  COALESCE(r.snapshot_id,''),'',NULL,NULL,NULL,COALESCE(r.notes,''),COALESCE(r.operation_id,''),'backup'
  FROM schedule_runs r
- JOIN schedule_entries e ON e.id=r.schedule_id
- LEFT JOIN datasets ds ON ds.id=e.dataset_id
- LEFT JOIN sources src ON src.id=ds.source_id
- LEFT JOIN schedule_repositories sr ON sr.schedule_id=e.id
- LEFT JOIN storage_repositories st ON st.id=sr.repository_id
  LEFT JOIN backup_operations o ON o.id=r.operation_id
- LEFT JOIN file_snapshots f ON f.run_id=r.id
+ UNION ALL
+ SELECT 'backup','waiting:' || o.id,
+  'waiting',o.trigger,
+  o.schedule_id,COALESCE(last.job_name,''),
+  COALESCE(last.source_id,''),COALESCE(last.source_name,''),
+  COALESCE(last.repository_id,''),COALESCE(NULLIF(last.repository_name,''),last.repository_id,''),
+  CASE WHEN last.finished_at IS NOT NULL
+    THEN CAST((julianday(last.finished_at)-2440587.5)*86400000 AS INTEGER)
+    ELSE o.requested_unix*1000 END,
+  NULL,
+  NULL,
+  CASE WHEN o.ready_unix IS NOT NULL THEN o.ready_unix*1000 END,
+  COALESCE(o.attempt,0),
+  1,
+  'Ожидает следующую попытку после ошибки.',
+  '',
+  '',
+  0,0,0,0,0,NULL,NULL,'','','','','',NULL,NULL,0,
+  '','',NULL,NULL,NULL,'',o.id,'backup'
+ FROM backup_operations o
+ LEFT JOIN schedule_runs last ON last.id=o.last_run_id
+ WHERE o.state='waiting'
  UNION ALL
  SELECT 'retention',r.id,
   CASE
@@ -127,9 +144,9 @@ const journalCTE = `WITH journal(
    ELSE r.state
   END,
   r.trigger,
-  r.job_id,COALESCE(NULLIF(e.display_name,''),src.display_name),
-  r.source_id,COALESCE(src.display_name,''),
-  r.repository_id,COALESCE(st.display_name,r.repository_id),
+  r.job_id,r.job_name,
+  r.source_id,r.source_name,
+  r.repository_id,COALESCE(NULLIF(r.repository_name,''),r.repository_id),
   r.created_at,r.started_at,r.finished_at,r.next_attempt_at,r.attempts,
   CASE WHEN r.state='queued' AND r.next_attempt_at IS NOT NULL THEN 1 ELSE 0 END,
   COALESCE(r.detail,''),'',
@@ -141,9 +158,6 @@ const journalCTE = `WITH journal(
   COALESCE(r.prune_run_id,''),COALESCE(p.state,''),p.reported_blobs,p.reported_size,COALESCE(p.attempts,0),
   '', '',NULL,NULL,NULL,COALESCE(r.notes,''),'','retention'
  FROM retention_runs r
- JOIN schedule_entries e ON e.id=r.job_id
- LEFT JOIN sources src ON src.id=r.source_id
- LEFT JOIN storage_repositories st ON st.id=r.repository_id
  LEFT JOIN prune_runs p ON p.id=r.prune_run_id
  UNION ALL
  SELECT 'prune',p.id,
@@ -156,9 +170,9 @@ const journalCTE = `WITH journal(
    ELSE p.state
   END,
   p.trigger,
-  COALESCE(rr.job_id,''),COALESCE(NULLIF(re.display_name,''),rs.display_name,''),
-  COALESCE(rr.source_id,''),COALESCE(rs.display_name,''),
-  p.repository_id,COALESCE(st.display_name,p.repository_id),
+  COALESCE(rr.job_id,''),COALESCE(rr.job_name,''),
+  COALESCE(rr.source_id,''),COALESCE(rr.source_name,''),
+  p.repository_id,COALESCE(NULLIF(p.repository_name,''),p.repository_id),
   p.created_at,p.started_at,p.finished_at,p.next_attempt_at,p.attempts,p.retry_pending,
   COALESCE(p.detail,''),'',
   CASE WHEN p.state IN ('failed','interrupted') THEN p.detail ELSE '' END,
@@ -168,10 +182,7 @@ const journalCTE = `WITH journal(
   '','',NULL,NULL,0,
   '','',NULL,NULL,NULL,COALESCE(p.notes,''),'','prune'
  FROM prune_runs p
- LEFT JOIN storage_repositories st ON st.id=p.repository_id
  LEFT JOIN retention_runs rr ON rr.id=p.retention_run_id
- LEFT JOIN schedule_entries re ON re.id=rr.job_id
- LEFT JOIN sources rs ON rs.id=rr.source_id
  UNION ALL
  SELECT CASE WHEN v.kind='restore' THEN 'restore' ELSE 'check' END,v.id,
   CASE
@@ -183,9 +194,9 @@ const journalCTE = `WITH journal(
    ELSE v.state
   END,
   COALESCE(v.trigger,''),
-  '','',
-  COALESCE(src.id,''),COALESCE(src.display_name,''),
-  v.repository_id,COALESCE(st.display_name,v.repository_id),
+  v.job_id,v.job_name,
+  v.source_id,v.source_name,
+  v.repository_id,COALESCE(NULLIF(v.repository_name,''),v.repository_id),
   v.queued_at,v.started_at,v.finished_at,v.next_attempt_at,v.attempts,
   CASE WHEN v.state='queued' AND v.next_attempt_at IS NOT NULL THEN 1 ELSE 0 END,
   COALESCE(v.detail,''),'',
@@ -193,10 +204,6 @@ const journalCTE = `WITH journal(
   0,0,0,0,0,NULL,NULL,'','','','','',NULL,NULL,0,
   COALESCE(v.snapshot_id,''),v.selection,v.files,v.bytes,v.progress,COALESCE(v.notes,''),'',v.kind
  FROM verification_runs v
- LEFT JOIN snapshots s ON s.id=v.snapshot_id
- LEFT JOIN file_snapshots fs ON fs.snapshot_id=s.id
- LEFT JOIN sources src ON src.id=fs.source_id
- LEFT JOIN storage_repositories st ON st.id=v.repository_id
  UNION ALL
  SELECT 'restore',rr.id,
   CASE
@@ -208,9 +215,9 @@ const journalCTE = `WITH journal(
    ELSE rr.state
   END,
   rr.trigger,
-  '','',
-  rr.source_id,COALESCE(src.display_name,''),
-  rr.repository_id,COALESCE(st.display_name,rr.repository_id),
+  rr.job_id,rr.job_name,
+  rr.source_id,rr.source_name,
+  rr.repository_id,COALESCE(NULLIF(rr.repository_name,''),rr.repository_id),
   rr.created_at,rr.started_at,rr.finished_at,NULL,1,0,
   COALESCE(rr.detail,''),'',
   CASE WHEN rr.state IN ('failed','interrupted') THEN rr.detail ELSE '' END,
@@ -220,8 +227,6 @@ const journalCTE = `WITH journal(
   CASE WHEN rr.bytes>0 THEN rr.bytes END,
   NULL,COALESCE(rr.notes,''),'','restore_directory'
  FROM restore_runs rr
- LEFT JOIN sources src ON src.id=rr.source_id
- LEFT JOIN storage_repositories st ON st.id=rr.repository_id
 )`
 
 var journalTypes = map[string]bool{"backup": true, "retention": true, "prune": true, "check": true, "restore": true}
@@ -330,7 +335,10 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 		created_ms,started_ms,finished_ms,next_attempt_ms,attempts,retry_pending,
 		detail,failure_code,failure_reason,planned_delete,deleted_count,not_deleted,skipped_count,failed_count,
 		reported_blobs,reported_size,origin,retention_run_id,retention_job_id,prune_run_id,prune_state,prune_reported_blobs,prune_reported_size,prune_attempts,
-		snapshot_id,selection,files,bytes,progress,notes,operation_id,kind
+		snapshot_id,selection,files,bytes,progress,notes,operation_id,kind,
+		CASE WHEN journal.snapshot_id<>'' AND EXISTS(
+			SELECT 1 FROM snapshots WHERE snapshots.id=journal.snapshot_id AND snapshots.state='committed'
+		) THEN 1 ELSE 0 END
 		FROM journal` + where + ` ORDER BY ` + orderExpr + ` ` + strings.ToUpper(filter.Order) + ` NULLS LAST,
 		COALESCE(started_ms,created_ms) DESC,type ASC,id ASC LIMIT ? OFFSET ?`
 	rows, err := tx.QueryContext(ctx, query, append(args, filter.Limit, filter.Offset)...)
@@ -343,18 +351,19 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 		var created, started, finished, nextAttempt, reportedBlobs, pruneReportedBlobs, files, bytes sql.NullInt64
 		var reportedSize, pruneReportedSize sql.NullString
 		var progress sql.NullFloat64
-		var retry int
+		var retry, snapshotAvailable int
 		if err = rows.Scan(&item.Type, &item.ID, &item.State, &item.Trigger, &item.JobID, &item.JobName,
 			&item.SourceID, &item.SourceName, &item.RepositoryID, &item.RepositoryName,
 			&created, &started, &finished, &nextAttempt, &item.Attempts, &retry,
 			&item.Detail, &item.FailureCode, &item.FailureReason,
 			&item.PlannedDelete, &item.DeletedCount, &item.NotDeleted, &item.SkippedCount, &item.FailedCount,
 			&reportedBlobs, &reportedSize, &item.Origin, &item.RetentionRunID, &item.RetentionJobID, &item.PruneRunID, &item.PruneState, &pruneReportedBlobs, &pruneReportedSize, &item.PruneAttempts,
-			&item.SnapshotID, &item.Selection, &files, &bytes, &progress, &item.Notes, &item.OperationID, &item.Kind); err != nil {
+			&item.SnapshotID, &item.Selection, &files, &bytes, &progress, &item.Notes, &item.OperationID, &item.Kind, &snapshotAvailable); err != nil {
 			rows.Close()
 			return page, err
 		}
 		item.RetryPending = retry != 0
+		item.SnapshotAvailable = snapshotAvailable != 0
 		item.CreatedAt = time.UnixMilli(created.Int64).UTC()
 		if started.Valid {
 			at := time.UnixMilli(started.Int64).UTC()

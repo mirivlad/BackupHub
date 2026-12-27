@@ -36,6 +36,14 @@ func TestMigrationV18SeedsPendingPruneOnlyForUnpruned080Deletions(t *testing.T) 
 			VALUES('run-pruned','snap-2','cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc','dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd','source-1',?, 'done','',5000)`, []any{now}},
 		{`INSERT INTO prune_runs(id,repository_id,trigger,state,created_at,started_at,finished_at,detail)
 			VALUES('prune-old','second','manual','passed',6000,6100,7000,'old manual prune')`, nil},
+		{`INSERT INTO snapshots(id,dataset_id,repository_id,state,manifest_ref,created_at)
+			VALUES('old-snapshot','dataset-1','primary','committed','old-marker',?)`, []any{now}},
+		{`INSERT INTO schedule_runs(id,schedule_id,state,started_at,finished_at,failure_code)
+			VALUES('old-run','job-1','completed',?,?,'')`, []any{now, now}},
+		{`INSERT INTO file_snapshots(snapshot_id,source_id,restic_id,root_path,committed_at,verification,fidelity,consistency,run_id)
+			VALUES('old-snapshot','source-1','eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','/tmp/source',?,'data_sha256_verified','basic_metadata','best_effort','old-run')`, []any{now}},
+		{`INSERT INTO verification_runs(id,repository_id,snapshot_id,kind,state,queued_at,started_at,finished_at,detail,selection)
+			VALUES('old-check','primary','old-snapshot','restore','passed',1000,1100,1200,'old check','proof.txt')`, nil},
 	} {
 		if _, err = c.DB.ExecContext(ctx, statement.query, statement.args...); err != nil {
 			_ = c.Close()
@@ -52,10 +60,18 @@ func TestMigrationV18SeedsPendingPruneOnlyForUnpruned080Deletions(t *testing.T) 
 		"ALTER TABLE verification_runs DROP COLUMN attempts",
 		"ALTER TABLE verification_runs DROP COLUMN next_attempt_at",
 		"ALTER TABLE verification_runs DROP COLUMN notes",
+		"ALTER TABLE verification_runs DROP COLUMN job_id",
+		"ALTER TABLE verification_runs DROP COLUMN job_name",
+		"ALTER TABLE verification_runs DROP COLUMN source_id",
+		"ALTER TABLE verification_runs DROP COLUMN source_name",
+		"ALTER TABLE verification_runs DROP COLUMN repository_name",
 		"ALTER TABLE retention_runs DROP COLUMN attempts",
 		"ALTER TABLE retention_runs DROP COLUMN next_attempt_at",
 		"ALTER TABLE retention_runs DROP COLUMN notes",
 		"ALTER TABLE retention_runs DROP COLUMN prune_run_id",
+		"ALTER TABLE retention_runs DROP COLUMN job_name",
+		"ALTER TABLE retention_runs DROP COLUMN source_name",
+		"ALTER TABLE retention_runs DROP COLUMN repository_name",
 		"ALTER TABLE prune_runs DROP COLUMN origin",
 		"ALTER TABLE prune_runs DROP COLUMN retention_run_id",
 		"ALTER TABLE prune_runs DROP COLUMN attempts",
@@ -64,7 +80,14 @@ func TestMigrationV18SeedsPendingPruneOnlyForUnpruned080Deletions(t *testing.T) 
 		"ALTER TABLE prune_runs DROP COLUMN reported_size",
 		"ALTER TABLE prune_runs DROP COLUMN retry_pending",
 		"ALTER TABLE prune_runs DROP COLUMN notes",
+		"ALTER TABLE prune_runs DROP COLUMN repository_name",
 		"ALTER TABLE schedule_runs DROP COLUMN notes",
+		"ALTER TABLE schedule_runs DROP COLUMN job_name",
+		"ALTER TABLE schedule_runs DROP COLUMN source_id",
+		"ALTER TABLE schedule_runs DROP COLUMN source_name",
+		"ALTER TABLE schedule_runs DROP COLUMN repository_id",
+		"ALTER TABLE schedule_runs DROP COLUMN repository_name",
+		"ALTER TABLE schedule_runs DROP COLUMN snapshot_id",
 		"PRAGMA user_version=17",
 	} {
 		if _, err = c.DB.ExecContext(ctx, statement); err != nil {
@@ -111,5 +134,43 @@ func TestMigrationV18SeedsPendingPruneOnlyForUnpruned080Deletions(t *testing.T) 
 	}
 	if _, err = migrated.DB.ExecContext(ctx, "SELECT COUNT(*) FROM restore_runs"); err != nil {
 		t.Fatalf("restore journal table missing after migration: %v", err)
+	}
+	var oldSnapshot, jobName, sourceID, sourceName, repoID, repoName string
+	if err = migrated.DB.QueryRowContext(ctx, `SELECT snapshot_id,job_name,source_id,source_name,repository_id,repository_name FROM schedule_runs WHERE id='old-run'`).
+		Scan(&oldSnapshot, &jobName, &sourceID, &sourceName, &repoID, &repoName); err != nil {
+		t.Fatal(err)
+	}
+	if oldSnapshot != "old-snapshot" || jobName != "" || sourceID != "" || sourceName != "" || repoID != "" || repoName != "" {
+		t.Fatalf("old schedule run metadata was lost or invented: snapshot=%q job=%q source=%q/%q repo=%q/%q",
+			oldSnapshot, jobName, sourceID, sourceName, repoID, repoName)
+	}
+	var checkWindow, checkSource, checkRepo, checkSnapshot string
+	if err = migrated.DB.QueryRowContext(ctx, `SELECT job_name,source_name,repository_name,snapshot_id FROM verification_runs WHERE id='old-check'`).
+		Scan(&checkWindow, &checkSource, &checkRepo, &checkSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	if checkWindow != "" || checkSource != "" || checkRepo != "" || checkSnapshot != "old-snapshot" {
+		t.Fatalf("old verification labels were invented or snapshot id lost: %q %q %q %q", checkWindow, checkSource, checkRepo, checkSnapshot)
+	}
+	if _, err = migrated.DB.ExecContext(ctx, `DELETE FROM file_snapshots WHERE snapshot_id='old-snapshot'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = migrated.DB.ExecContext(ctx, `DELETE FROM snapshots WHERE id='old-snapshot'`); err != nil {
+		t.Fatalf("verification history kept a blocking snapshot foreign key: %v", err)
+	}
+	var survivingHistory int
+	if err = migrated.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM verification_runs WHERE id='old-check'`).Scan(&survivingHistory); err != nil || survivingHistory != 1 {
+		t.Fatalf("verification history disappeared with snapshot: %d %v", survivingHistory, err)
+	}
+	rows, err := migrated.DB.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows.Next() {
+		_ = rows.Close()
+		t.Fatal("foreign key check failed after v18 migration")
+	}
+	if err = rows.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
