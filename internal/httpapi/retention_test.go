@@ -97,6 +97,18 @@ func TestRetentionAndPruneHTTPContracts(t *testing.T) {
 		t.Fatalf("unexpected queued run: %+v %v", run, err)
 	}
 	send("POST", base+"/run", "", true, true, http.StatusConflict)
+	if _, err = c.DB.ExecContext(ctx, "UPDATE retention_runs SET state='running',started_at=1 WHERE id=?", run.ID); err != nil {
+		t.Fatal(err)
+	}
+	conflictPolicy := send("PUT", base, `{"enabled":false,"keep_last":0,"timezone":"UTC"}`, true, true, http.StatusConflict)
+	if !strings.Contains(conflictPolicy.Body.String(), "ротация хранения выполняется") {
+		t.Fatalf("unclear running retention policy conflict: %s", conflictPolicy.Body.String())
+	}
+	jobUpdate := `{"name":"Conflict job","source_id":"` + source.ID + `","repository_id":"primary","schedule":{"mode":"interval","interval_value":5,"interval_unit":"minutes","first_run":"2099-01-01T02:00","timezone":"UTC"}}`
+	conflictJob := send("PUT", "/api/v1/backup/jobs/"+job.ID, jobUpdate, true, true, http.StatusConflict)
+	if !strings.Contains(conflictJob.Body.String(), "ротация хранения выполняется") {
+		t.Fatalf("unclear running retention job conflict: %s", conflictJob.Body.String())
+	}
 	prune := send("POST", "/api/v1/backup/storages/primary/prune", "", true, true, http.StatusAccepted)
 	var pruneRun backup.PruneRun
 	if err = json.Unmarshal(prune.Body.Bytes(), &pruneRun); err != nil || pruneRun.State != "queued" {

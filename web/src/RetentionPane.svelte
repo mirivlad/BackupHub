@@ -87,6 +87,7 @@
  function fmt(value:string){if(!value)return '—';const d=new Date(value);return Number.isNaN(d.getTime())?'—':d.toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});}
  function fmtFull(value:string){if(!value)return '—';const d=new Date(value);return Number.isNaN(d.getTime())?'—':d.toLocaleString('ru-RU',{dateStyle:'medium',timeStyle:'medium'});}
  const activeRun=$derived(!!data?.runs.some(run=>run.state==='queued'||run.state==='running'));
+ const runningRun=$derived(!!data?.runs.some(run=>run.state==='running'));
 
  onMount(()=>{
   void refresh(true);
@@ -103,6 +104,7 @@
  {#if notice}<div class="notice" role="status">{notice}</div>{/if}
 
  {#if data}
+  {#if runningRun}<p class="warning-box" role="status">Ротация хранения выполняется — изменение политики недоступно до её завершения.</p>{/if}
   <form class="retention-form" onsubmit={(event)=>{event.preventDefault();void savePolicy();}}>
    <label class="retention-toggle full"><input type="checkbox" bind:checked={form.enabled} onchange={()=>{previewStale=true;formDirty=true;}}/> Явно включить удаление по политике хранения</label>
    {#if !form.enabled}
@@ -121,7 +123,7 @@
    <p class="helper full">Часовой пояс определяет границы дней, недель, месяцев и лет. Плановый запуск: 0 — только вручную. Ручной запуск и предпросмотр никогда не меняют настройки задания копирования.</p>
    <div class="form-actions full">
     <button type="button" class="outline" disabled={busy} onclick={()=>void runPreview()}>Предпросмотр</button>
-    <button type="submit" class="primary" disabled={busy}>{saving?'Сохранение…':'Сохранить политику'}</button>
+    <button type="submit" class="primary" disabled={busy||runningRun}>{saving?'Сохранение…':'Сохранить политику'}</button>
     <button type="button" class="outline" disabled={busy||activeRun||(!data.policy.enabled&&data.preview.delete.length===0)} onclick={()=>void runRotation()}>Запустить ротацию сейчас</button>
    </div>
   </form>

@@ -24,6 +24,7 @@ var (
 	ErrPruneBusy         = errors.New("для этого хранилища уже выполняется обслуживание")
 	ErrSnapshotBusy      = errors.New("хранилище снимка занято другой операцией; повторите позже")
 	ErrSnapshotPartial   = errors.New("снимок частично удалён и не может быть закреплён как полноценная копия")
+	ErrRetentionRunning  = errors.New("ротация хранения выполняется; дождитесь её завершения")
 )
 
 // JobRetention is both the stored policy and the API payload. Enabled=false is
@@ -280,7 +281,13 @@ func (s *Service) buildRetentionPlan(ctx context.Context, q retentionQueryer, jo
 	usable := make([]retentionCandidate, 0, len(candidates))
 	partial := make([]retentionCandidate, 0)
 	for _, item := range candidates {
-		if item.PartialDeletion {
+		if item.PartialDeletion && item.Pinned {
+			plan.Preview.Excluded = append(plan.Preview.Excluded, RetentionPreviewItem{
+				SnapshotID: item.SnapshotID, CommittedAt: item.CommittedAt, Verification: item.Verification,
+				Pinned: true, Action: "exclude",
+				Reason: "Частично удалённый снимок закреплён — автоматическое удаление запрещено, требуется проверка",
+			})
+		} else if item.PartialDeletion {
 			partial = append(partial, item)
 		} else {
 			usable = append(usable, item)
@@ -388,6 +395,13 @@ func (s *Service) SetJobRetention(ctx context.Context, jobID string, input JobRe
 		return JobRetentionStatus{}, err
 	}
 	defer tx.Rollback()
+	var retentionRunning bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM retention_runs WHERE job_id=? AND state='running')`, jobID).Scan(&retentionRunning); err != nil {
+		return JobRetentionStatus{}, err
+	}
+	if retentionRunning {
+		return JobRetentionStatus{}, ErrRetentionRunning
+	}
 	oldPolicy, oldNext, err := loadStoredJobRetention(ctx, tx, jobID, timezone)
 	if err != nil {
 		return JobRetentionStatus{}, err
@@ -418,18 +432,10 @@ func (s *Service) SetJobRetention(ctx context.Context, jobID string, input JobRe
 		policy.YearlyYears, policy.MinAgeDays, policy.Timezone, policy.ScheduleIntervalHours, nextArg, updated); err != nil {
 		return JobRetentionStatus{}, err
 	}
-	// A queued run represents an old policy; never let it execute after the
-	// user saved a different setting or disabled deletion. Its untouched
-	// planned items are explicitly skipped, not silently retained as pending.
-	if _, err = tx.ExecContext(ctx, `UPDATE retention_items SET state='skipped',detail='Политика хранения изменена до начала удаления; снимок сохранён.',updated_at=?
-		WHERE state='planned' AND run_id IN (SELECT id FROM retention_runs WHERE job_id=? AND state='queued')`,
-		now.UnixMilli(), jobID); err != nil {
-		return JobRetentionStatus{}, err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE retention_runs SET state='interrupted',finished_at=?,detail='Политика хранения изменена до запуска.'
-		WHERE job_id=? AND state='queued'`, now.UnixMilli(), jobID); err != nil {
-		return JobRetentionStatus{}, err
-	}
+	// Queued runs keep their durable plan and original IDs. The worker will
+	// resolve them under repositoryWork against the actual Restic state:
+	// already-started deletions are finished, untouched snapshots are kept
+	// when the policy/job no longer matches the run.
 	// Re-check that the job still exists in the same transaction.
 	var exists int
 	if err = tx.QueryRowContext(ctx, "SELECT 1 FROM schedule_entries WHERE id=? AND kind='backup'", jobID).Scan(&exists); err != nil {

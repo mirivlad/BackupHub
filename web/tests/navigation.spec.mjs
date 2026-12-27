@@ -4,7 +4,7 @@ const job={id:'fixture-job',name:'Тестовое задание',source_id:sou
 const snapshot={id:'fixture-snapshot',source_id:source.id,source_name:source.name,repository_id:'primary',kind:'sftp',created_at:'2026-12-11T12:00:00Z',verification:'data_sha256_verified',fidelity:'basic_metadata',consistency:'metadata_incremental',can_test_restore:false,restore_check:{state:'not_run'}};
 const storage={id:'primary',name:'Тестовое хранилище',path:'/backup/test',status:'available',free_bytes:1000000000,password_mode:'password',metadata_check:{state:'not_run'},data_check:{state:'not_run'}};
 async function fixture(page,{role='administrator',offline=false,failCheck=false,failedRuns=[],auditEvents=[]}={}){
- let sources=[{...source}],jobs=[{...job}],created=0,restored=[],pinned=false;
+ let sources=[{...source}],jobs=[{...job}],created=0,restored=[],pinned=false,retentionConflict=false;
  const oldSnapshotId='fixture-old-snapshot';
  const oldSnapshot={...snapshot,id:oldSnapshotId,created_at:'2026-11-01T12:00:00Z'};
  let retentionPolicy={enabled:false,keep_last:0,daily_days:0,weekly_weeks:0,monthly_months:0,yearly_years:0,min_age_days:0,timezone:'UTC',schedule_interval_hours:0};
@@ -37,7 +37,10 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
   if(p==='/backup/snapshots/fixture-snapshot')body={...snapshot,pinned};
   if(p==='/backup/jobs/fixture-job'&&m==='PUT'){body={...jobs[0],...req.postDataJSON()};jobs[0]=body;}
   if(p==='/backup/jobs/fixture-job/retention'&&m==='GET')body=retentionStatus();
-  if(p==='/backup/jobs/fixture-job/retention'&&m==='PUT'){retentionPolicy={...req.postDataJSON()};body=retentionStatus();}
+  if(p==='/backup/jobs/fixture-job/retention'&&m==='PUT'){
+   if(retentionConflict){await route.fulfill({status:409,json:{error:'ротация хранения выполняется; дождитесь её завершения'}});return;}
+   retentionPolicy={...req.postDataJSON()};body=retentionStatus();
+  }
   if(p==='/backup/jobs/fixture-job/retention/preview'&&m==='POST')body=retentionPreview({...retentionPolicy,...req.postDataJSON()});
   if(p==='/backup/jobs/fixture-job/retention/run'&&m==='POST'){const run={id:'retention-run-1',job_id:job.id,repository_id:'primary',source_id:source.id,trigger:'manual',state:'queued',policy:{...retentionPolicy},created_at:'2026-12-14T12:00:00Z',planned_delete:1,deleted_count:0,detail:'',items:[{snapshot_id:oldSnapshot.id,committed_at:oldSnapshot.created_at,state:'planned',detail:''}]};retentionRuns=[run,...retentionRuns];body=run;}
   if(p==='/backup/snapshots/fixture-snapshot/pin'&&m==='PUT'){pinned=Boolean(req.postDataJSON().pinned);body={...snapshot,pinned};}
@@ -45,7 +48,7 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
   if(p.endsWith('/check')&&m==='POST')body={access_status:failCheck?'auth_failed':'ok',access_hint:failCheck?'Неверный пароль':'Проверено',access_checked_at:'2026-12-14T12:00:00Z'};
   await route.fulfill({status:body===undefined?404:200,json:body??{error:'fixture endpoint unavailable'}});
  });
- return {created:()=>created,restored:()=>restored};
+ return {created:()=>created,restored:()=>restored,conflictRetention:()=>{retentionConflict=true;}};
 }
 test('jobs editor, URL, Back/Forward, breadcrumbs and filter state',async({page})=>{
  await fixture(page);
@@ -303,4 +306,15 @@ test('storage maintenance exposes separate confirmed prune',async({page})=>{
  await page.getByRole('button',{name:'Запустить prune'}).click();
  await expect(page.getByRole('status').filter({hasText:'Prune поставлен в очередь'})).toBeVisible();
  await expect(page.getByText('В очереди',{exact:true})).toBeVisible();
+});
+
+test('retention policy shows running conflict returned by API',async({page})=>{
+ const state=await fixture(page);
+ state.conflictRetention();
+ await page.goto('/#/jobs/fixture-job/retention');
+ await expect(page.getByLabel('Явно включить удаление по политике хранения')).not.toBeChecked();
+ await page.getByLabel('Явно включить удаление по политике хранения').check();
+ await page.getByLabel('Хранить последних снимков').fill('1');
+ await page.getByRole('button',{name:'Сохранить политику'}).click();
+ await expect(page.getByRole('alert')).toContainText('ротация хранения выполняется');
 });

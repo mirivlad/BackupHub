@@ -513,6 +513,18 @@ func TestRetentionOwnershipIsolationForSameSourceAndLegacySnapshots(t *testing.T
 	if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE file_snapshots SET run_id=NULL WHERE snapshot_id=?`, idsA[0]); err != nil {
 		t.Fatal(err)
 	}
+	// Missing Restic objects alone must never authorize deleting foreign or
+	// unowned snapshots.
+	markerFor := func(snapshotID string) string {
+		var marker string
+		if err := s.catalog.DB.QueryRowContext(ctx, `SELECT sp.manifest_ref FROM snapshots sp WHERE sp.id=?`, snapshotID).Scan(&marker); err != nil {
+			t.Fatal(err)
+		}
+		return marker
+	}
+	if _, err = s.repo.run(ctx, nil, "forget", markerFor(idB), markerFor(idsA[0])); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = s.SetJobRetention(ctx, jobA.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
@@ -616,10 +628,21 @@ func TestPartialDeletionPinConflictAndCrashRecoveryWithChangedPolicy(t *testing.
 	if _, err = ReconcileRecoveryRepository(ctx, s.catalog, PrimaryStorageID); err != nil {
 		t.Fatalf("recovery reconcile rejected crash-between-forget-and-state-write: %v", err)
 	}
-	// Change policy to keep every snapshot. Recovery must finish only the
-	// already-started deletion and preserve the untouched planned snapshot.
-	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 3, Timezone: "UTC"}); err != nil {
+	// Simulate restart recovery: the interrupted run returns to queued with its
+	// durable planned plan intact, then policy is disabled before it resumes.
+	if err = s.recoverRetention(ctx); err != nil {
 		t.Fatal(err)
+	}
+	var queuedState string
+	if err = s.catalog.DB.QueryRowContext(ctx, `SELECT state FROM retention_runs WHERE id=?`, queued.ID).Scan(&queuedState); err != nil || queuedState != "queued" {
+		t.Fatalf("interrupted run was not requeued: %s %v", queuedState, err)
+	}
+	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: false, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	var plannedState string
+	if err = s.catalog.DB.QueryRowContext(ctx, `SELECT state FROM retention_items WHERE run_id=? AND snapshot_id=?`, queued.ID, snapshotID).Scan(&plannedState); err != nil || plannedState != "planned" {
+		t.Fatalf("durable planned intent was destroyed before Restic check: %s %v", plannedState, err)
 	}
 	if err = s.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -686,6 +709,191 @@ func expectedResticID(t *testing.T, s *Service, snapshotID string) string {
 		t.Fatal(err)
 	}
 	return resticID
+}
+
+func TestRetentionAndJobEditsConflictWhileRotationRunning(t *testing.T) {
+	requireIntegrationRestic(t)
+	s := serviceFixture(t)
+	ctx := context.Background()
+	_, job, _ := backupRetentionFixture(t, s, 1)
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := s.QueueJobRetention(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='running',started_at=? WHERE id=?`,
+		time.Now().UnixMilli(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.JobRetentionStatus(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 9, DailyDays: 3, Timezone: "Europe/Moscow"}); !errors.Is(err, ErrRetentionRunning) {
+		t.Fatalf("running retention allowed policy change: %v", err)
+	}
+	after, err := s.JobRetentionStatus(ctx, job.ID)
+	if err != nil || after.Policy != before.Policy {
+		t.Fatalf("policy changed despite conflict: before=%+v after=%+v err=%v", before.Policy, after.Policy, err)
+	}
+	jobsBefore, err := s.ListJobs(ctx)
+	if err != nil || len(jobsBefore) != 1 {
+		t.Fatalf("baseline jobs: %+v %v", jobsBefore, err)
+	}
+	_, err = s.UpdateJob(ctx, job.ID, CreateBackupJob{
+		Name: "Changed during retention", SourceID: job.SourceID, RepositoryID: PrimaryStorageID,
+		Schedule: ScheduleProfile{Mode: "interval", IntervalUnit: "minutes", IntervalValue: 5, FirstRun: "2099-01-01T02:00", Timezone: "UTC"},
+	})
+	if !errors.Is(err, ErrRetentionRunning) {
+		t.Fatalf("running retention allowed job edit: %v", err)
+	}
+	jobsAfter, err := s.ListJobs(ctx)
+	if err != nil || len(jobsAfter) != 1 || jobsAfter[0].Name != jobsBefore[0].Name ||
+		jobsAfter[0].SourceID != jobsBefore[0].SourceID || jobsAfter[0].RepositoryID != jobsBefore[0].RepositoryID {
+		t.Fatalf("job changed despite conflict: before=%+v after=%+v err=%v", jobsBefore, jobsAfter, err)
+	}
+}
+
+func TestQueuedRetentionCompletesStartedDeletionAfterJobDestinationChange(t *testing.T) {
+	requireIntegrationRestic(t)
+	s := serviceFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	started := false
+	defer func() {
+		cancel()
+		if started {
+			s.WaitStopped()
+		}
+	}()
+	source, job, ids := backupRetentionFixture(t, s, 2)
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := s.QueueJobRetention(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshotID, markerID string
+	if err = s.catalog.DB.QueryRowContext(ctx, `SELECT snapshot_id,marker_id FROM retention_items WHERE run_id=?`, queued.ID).
+		Scan(&snapshotID, &markerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.repo.run(ctx, nil, "forget", markerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='running',started_at=? WHERE id=?`,
+		time.Now().UnixMilli(), queued.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.recoverRetention(ctx); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.RegisterStorage(ctx, "Second storage", filepath.Join(privateDir(t), "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.UpdateJob(ctx, job.ID, CreateBackupJob{
+		Name: "Moved destination", SourceID: source.ID, RepositoryID: second.ID,
+		Schedule: ScheduleProfile{Mode: "interval", IntervalUnit: "minutes", IntervalValue: 5, FirstRun: "2099-01-01T02:00", Timezone: "UTC"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.RepositoryID != second.ID || updated.Name != "Moved destination" {
+		t.Fatalf("job destination change not applied: %+v", updated)
+	}
+	if err = s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	started = true
+	runs := waitRetentionRuns(t, s, job.ID, func(runs []RetentionRun) bool {
+		return len(runs) == 1 && runs[0].ID == queued.ID && runs[0].State == "passed"
+	})
+	if runs[0].DeletedCount != 1 || runs[0].PlannedDelete != 1 {
+		t.Fatalf("old destination run did not finish started deletion only: %+v", runs[0])
+	}
+	remaining, err := s.ListSnapshots(ctx, source.ID)
+	if err != nil || len(remaining) != 1 || remaining[0].ID != ids[1] {
+		t.Fatalf("untouched snapshot at old destination was lost: %+v %v", remaining, err)
+	}
+	if _, err = ReconcileRecoveryRepository(ctx, s.catalog, PrimaryStorageID); err != nil {
+		t.Fatalf("recovery reconcile old destination: %v", err)
+	}
+	dest, err := s.RestoreToNewDirectory(ctx, ids[1], []string{"proof.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, "proof.txt"))
+	if err != nil || string(data) != "version 2" {
+		t.Fatalf("remaining old-destination copy: %q %v", data, err)
+	}
+	status, err := s.JobRetentionStatus(ctx, job.ID)
+	if err != nil || len(status.Preview.Delete) != 0 {
+		t.Fatalf("new destination unexpectedly plans old deletion: %+v %v", status.Preview, err)
+	}
+}
+
+func TestPinnedSnapshotWithMissingObjectIsNotDeleted(t *testing.T) {
+	requireIntegrationRestic(t)
+	s := serviceFixture(t)
+	ctx := context.Background()
+	source, job, ids := backupRetentionFixture(t, s, 2)
+	if pinned, err := s.SetSnapshotPinned(ctx, ids[0], true); err != nil || !pinned.Pinned {
+		t.Fatalf("pin failed: %+v %v", pinned, err)
+	}
+	var markerID string
+	if err := s.catalog.DB.QueryRowContext(ctx, `SELECT manifest_ref FROM snapshots WHERE id=?`, ids[0]).Scan(&markerID); err != nil {
+		t.Fatal(err)
+	}
+	// Missing object alone must not turn a pinned snapshot into a deletion
+	// candidate: there is no durable retention_items intent for it.
+	if _, err := s.repo.run(ctx, nil, "forget", markerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.JobRetentionStatus(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Preview.Delete) != 0 {
+		t.Fatalf("missing object alone made pinned snapshot deletable: %+v", status.Preview)
+	}
+	foundPinnedReason := false
+	for _, list := range [][]RetentionPreviewItem{status.Preview.Keep, status.Preview.Excluded} {
+		for _, item := range list {
+			if item.SnapshotID == ids[0] && item.Pinned && strings.Contains(item.Reason, "закреплён") {
+				foundPinnedReason = true
+			}
+		}
+	}
+	if !foundPinnedReason {
+		t.Fatalf("pinned partial snapshot reason missing: keep=%+v excluded=%+v", status.Preview.Keep, status.Preview.Excluded)
+	}
+	run, err := s.QueueJobRetention(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.executeRetention(ctx, run.ID)
+	done, err := s.loadRetentionRun(ctx, s.catalog.DB, run.ID)
+	if err != nil || done.State != "passed" || done.DeletedCount != 0 {
+		t.Fatalf("unexpected retention result for pinned partial: %+v %v", done, err)
+	}
+	remaining, err := s.ListSnapshots(ctx, source.ID)
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("pinned snapshot was removed due to missing object: %+v %v", remaining, err)
+	}
+	pinned, err := s.Snapshot(ctx, ids[0])
+	if err != nil || !pinned.Pinned {
+		t.Fatalf("pinned state lost: %+v %v", pinned, err)
+	}
+	resticSnaps := resticSnapshotSet(t, s.repo)
+	if _, ok := resticSnaps[expectedResticID(t, s, ids[0])]; !ok {
+		t.Fatal("pinned snapshot native object was removed")
+	}
 }
 
 func TestRetentionMigrationFromV16KeepsSnapshotsAndDisablesDeletion(t *testing.T) {

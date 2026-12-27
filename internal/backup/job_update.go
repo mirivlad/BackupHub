@@ -71,6 +71,13 @@ func (s *Service) UpdateJob(ctx context.Context, id string, in CreateBackupJob) 
 	if enabled != 0 && oldNext <= now.Unix() {
 		return empty, errors.New("cannot edit an already queued job; let it finish first")
 	}
+	var retentionRunning bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM retention_runs WHERE job_id=? AND state='running')`, id).Scan(&retentionRunning); err != nil {
+		return empty, err
+	}
+	if retentionRunning {
+		return empty, ErrRetentionRunning
+	}
 	retries, step, err = in.retrySettings(retries, step)
 	if err != nil {
 		return empty, err
@@ -92,15 +99,9 @@ func (s *Service) UpdateJob(ctx context.Context, id string, in CreateBackupJob) 
 	if err == nil && oldProfile.Valid {
 		_, err = tx.ExecContext(ctx, `DELETE FROM schedule_profiles WHERE id=? AND NOT EXISTS(SELECT 1 FROM schedule_entries WHERE profile_id=?)`, oldProfile.String, oldProfile.String)
 	}
-	if err == nil {
-		_, err = tx.ExecContext(ctx, `UPDATE retention_items SET state='skipped',detail='Задание изменено до начала удаления; снимок сохранён.',updated_at=?
-			WHERE state='planned' AND run_id IN (SELECT id FROM retention_runs WHERE job_id=? AND state='queued')`,
-			now.UnixMilli(), id)
-	}
-	if err == nil {
-		_, err = tx.ExecContext(ctx, `UPDATE retention_runs SET state='interrupted',finished_at=?,detail='Задание изменено до запуска ротации.'
-			WHERE job_id=? AND state='queued'`, now.UnixMilli(), id)
-	}
+	// Queued retention runs preserve their durable intent and original IDs;
+	// the worker resolves them under the repository lock against actual Restic
+	// state after source/repository changes.
 	if err == nil {
 		err = tx.Commit()
 	}
