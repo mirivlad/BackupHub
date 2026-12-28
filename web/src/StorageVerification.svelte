@@ -3,7 +3,7 @@
  import VerificationHistory from './VerificationHistory.svelte';
  import {checkActive, checkDate, type CheckMode, type CheckSchedule, type VerificationRun} from './verification';
 
- type PruneRun={id:string;repository_id:string;trigger:string;state:string;created_at:string;started_at?:string;finished_at?:string;detail:string};
+ type PruneRun={id:string;repository_id:string;trigger:string;origin?:string;retention_run_id?:string;state:string;created_at:string;started_at?:string;finished_at?:string;next_attempt_at?:string;attempts?:number;retry_pending?:boolean;reported_blobs:number|null;reported_size:string|null;detail:string;notes?:string};
  type Checks = {schedule: CheckSchedule; runs: VerificationRun[]; prunes?: PruneRun[]};
  let {id, name, canConfigure, canRun, request, refreshStorages}:{
   id: string;
@@ -73,9 +73,11 @@
   }catch(e){if(!controller.signal.aborted)error=e instanceof Error?e.message:'Prune не запущен';}
   finally{busy=false;}
  }
- function pruneLabel(state:string){return ({queued:'В очереди',running:'Выполняется',passed:'Завершено',failed:'Ошибка',interrupted:'Прервано'} as Record<string,string>)[state]??state;}
+ function pruneLabel(state:string,retry?:boolean){if(state==='failed'&&retry)return 'Ошибка · ожидает повтора';return ({queued:'В очереди',running:'Выполняется',passed:'Завершено',failed:'Ошибка',interrupted:'Прервано'} as Record<string,string>)[state]??state;}
  function pruneTone(state:string){return state==='passed'?'good-state':state==='queued'||state==='running'?'info-state':'warn-state';}
  function pruneDate(value:string){return new Date(value).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});}
+ function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){if(blobs===null||blobs===undefined||!size)return 'Restic total prune: неизвестно';return 'Restic total prune: '+new Intl.NumberFormat('ru-RU').format(blobs)+' блобов / '+size;}
+ function pruneOrigin(run:PruneRun){if(run.origin==='retention')return 'Автоматически после ротации';if(run.origin==='upgrade')return 'Автоматически после обновления с 0.8.0';return 'Вручную';}
 
  onMount(() => {
   void refresh();
@@ -129,8 +131,10 @@
    <ul class="prune-runs">
     {#each data.prunes as run(run.id)}
      <li>
-      <div class="prune-run"><strong>{pruneDate(run.started_at??run.created_at)}</strong><span class={'check-badge '+pruneTone(run.state)}>{pruneLabel(run.state)}</span></div>
+      <div class="prune-run"><strong>{pruneDate(run.started_at??run.created_at)}</strong><span class={'check-badge '+pruneTone(run.state)}>{pruneLabel(run.state,run.retry_pending)}</span><small>{pruneOrigin(run)}{#if run.attempts&&run.attempts>1} · попыток {run.attempts}{/if} · <span title="Логический объём данных, обработанных prune по отчёту Restic; не гарантирует освобождение места на диске">{pruneReportLabel(run.reported_blobs,run.reported_size)}</span></small></div>
+      {#if run.next_attempt_at}<small class="subline">Следующий повтор: {pruneDate(run.next_attempt_at)}</small>{/if}
       {#if run.detail}<details open={run.state==='failed'}><summary>Подробности</summary><pre>{run.detail}</pre></details>{/if}
+      {#if run.notes}<details><summary>Ожидания, повторы и unlock</summary><pre>{run.notes}</pre></details>{/if}
      </li>
     {/each}
    </ul>

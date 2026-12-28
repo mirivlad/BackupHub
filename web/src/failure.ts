@@ -1,0 +1,37 @@
+const descriptions: Record<string, string> = {
+ source_permission_denied: 'Нет прав на чтение источника (ACL / ограничения systemd)',
+ ssh_host_key_changed: 'Ключ SSH-сервера изменился: соединение заблокировано. Сверьте отпечаток сервера.',
+ source_unavailable: 'Источник отсутствует или скрыт ограничениями службы',
+ storage_unavailable: 'Хранилище недоступно. Проверьте состояние тома и репозитория',
+ executor_error: 'Ошибка во время копирования (подробности в журнале службы)',
+ capture_failed: 'Не удалось прочитать или подготовить данные источника',
+ restic_interrupted: 'Процесс Restic завершился во время попытки',
+ restic_backup_failed: 'Restic не смог записать резервную копию в хранилище',
+ restic_partial_backup: 'Restic прочитал не все данные. Снимок не добавлен в историю',
+ restic_verification_failed: 'Не удалось проверить целостность данных в хранилище',
+ repository_busy: 'Хранилище занято другой операцией. Задание будет повторено.',
+ restic_repository_locked: 'Хранилище занято другой операцией Restic или блокировка недоступна для снятия',
+ restic_manifest_failed: 'Не удалось сохранить или проверить метаданные снимка',
+ snapshot_catalog_failed: 'Снимок записан, но его не удалось добавить в каталог',
+ process_restart: 'Копирование прервано остановкой службы',
+ retry_exhausted: 'Лимит повторов исчерпан',
+ retry_cancelled: 'Ожидающий повтор отменён',
+ network_unavailable: 'Соединение с источником прервано',
+ source_name_too_long: 'Имя или путь слишком длинные',
+ staging_write_failed: 'Ошибка записи временной копии',
+ operation_timeout: 'Истекло время ожидания подключения или передачи данных',
+ storage_full: 'Недостаточно места на целевом диске',
+ repository_integrity: 'Нарушена целостность репозитория',
+ source_authentication_failed: 'Источник отклонил учётные данные',
+ storage_authentication_failed: 'Не удалось открыть репозиторий с сохранёнными ключами',
+ mount_protocol: 'Сервер отклонил версию SMB или параметры протокола (errno 95)',
+ mount_configuration: 'Не удалось подготовить монтирование. Проверьте CIFS/SSHFS и настройки',
+ mount_path: 'Сетевая папка или подкаталог не найдены',
+ mount_identity: 'Монтирование недоступно или не прошло проверку идентичности',
+ mount_failed: 'Монтирование не удалось. Проверьте журнал backuphub-remote',
+ source_configuration: 'Проверьте настройки источника и наличие программ для копирования',
+ storage_configuration: 'Проверьте настройки хранилища и наличие Restic'
+};
+export function failureText(code: string): string {
+ return descriptions[code] ?? (code || '—');
+}

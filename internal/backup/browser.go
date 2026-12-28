@@ -68,6 +68,7 @@ func (s *Service) browseSnapshot(ctx context.Context, snapshotID, directory, sea
 		args = append(args, "--recursive")
 	}
 	args = append(args, snap.ResticID, absolute)
+	repo.prepareResticLock(ctx)
 	cmd := repo.command(ctx, nil, args...)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -151,7 +152,7 @@ func (s *Service) browseSnapshot(ctx context.Context, snapshotID, directory, sea
 		return page, parseErr
 	}
 	if !stoppedEarly && waitErr != nil {
-		return page, fmt.Errorf("restic ls failed: %w: %s", waitErr, stderr.String())
+		return page, resticLockError(fmt.Errorf("restic ls failed: %w: %s", waitErr, stderr.String()))
 	}
 	if !foundDir {
 		return page, ErrBrowseDirectoryNotFound
@@ -170,6 +171,7 @@ func (r *repository) resolveSnapshotFile(ctx context.Context, snapshotID, root, 
 		return "", errors.New("invalid snapshot ID")
 	}
 	absolute := filepath.ToSlash(filepath.Join(root, filepath.FromSlash(rel)))
+	r.prepareResticLock(ctx)
 	cmd := r.command(ctx, nil, "ls", "--json", snapshotID, absolute)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -213,7 +215,7 @@ func (r *repository) resolveSnapshotFile(ctx context.Context, snapshotID, root, 
 		return "", parseErr
 	}
 	if waitErr != nil {
-		return "", fmt.Errorf("restic ls failed: %w: %s", waitErr, stderr.String())
+		return "", resticLockError(fmt.Errorf("restic ls failed: %w: %s", waitErr, stderr.String()))
 	}
 	if found == "" {
 		return "", os.ErrNotExist

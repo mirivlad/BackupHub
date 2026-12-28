@@ -77,7 +77,7 @@ func failureCode(err error) string {
 func retryable(code string) bool {
 	switch code {
 	case "mount_failed", "mount_identity", "source_unavailable", "storage_unavailable", "storage_full", "network_unavailable",
-		"operation_timeout", "process_restart", "snapshot_catalog_failed", "restic_interrupted":
+		"operation_timeout", "process_restart", "snapshot_catalog_failed", "restic_interrupted", "restic_repository_locked":
 		return true
 	default:
 		return false
@@ -119,7 +119,7 @@ func FailureDetail(code string) string {
 	case "repository_integrity":
 		return "Restic обнаружил нарушение целостности. Требуется проверка репозитория."
 	case "restic_repository_locked":
-		return "Репозиторий заблокирован Restic. Проверьте активные операции и блокировку."
+		return "Репозиторий занят другим процессом Restic. BackupHub повторит попытку по расписанию повторов."
 	case "process_restart":
 		return "Попытка прервана при остановке службы."
 	case "restic_interrupted":

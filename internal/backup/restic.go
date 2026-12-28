@@ -344,17 +344,28 @@ func (r *repository) command(ctx context.Context, stdin io.Reader, args ...strin
 	return cmd
 }
 func (r *repository) run(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
-	cmd := r.command(ctx, stdin, args...)
-	var stdout, stderr boundedOutput
-	stdout.max = 16 << 20
-	stderr.max = 8192
-	cmd.Stdout = progressWriter{ctx, &stdout}
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("restic %s: %w: %s", args[0], err, stderr.String())
+	for attempt := 0; attempt < 2; attempt++ {
+		r.prepareResticLock(ctx)
+		cmd := r.command(ctx, stdin, args...)
+		var stdout, stderr boundedOutput
+		stdout.max = 16 << 20
+		stderr.max = 8192
+		cmd.Stdout = progressWriter{ctx, &stdout}
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil {
+			noteProgress(ctx)
+			return stdout.buf.Bytes(), nil
+		}
+		err = resticLockError(fmt.Errorf("restic %s: %w: %s", args[0], err, stderr.String()))
+		if attempt == 0 && stdin == nil && errors.Is(err, errResticRepositoryLocked) {
+			if unlocked, _ := r.unlockStaleLocks(ctx); unlocked {
+				continue
+			}
+		}
+		return nil, err
 	}
-	noteProgress(ctx)
-	return stdout.buf.Bytes(), nil
+	return nil, errors.New("restic operation did not complete")
 }
 
 func isResticLockConflict(err error) bool {
@@ -400,6 +411,7 @@ func (r *repository) treeBackupWithRead(ctx context.Context, root, sourceID stri
 	if !safeID(sourceID) {
 		return "", errors.New("invalid source id")
 	}
+	r.prepareResticLock(ctx)
 	args := []string{"backup", "--json", "--tag", "bh-pending", "--tag", "bh-source-" + sourceID, "--host", "backuphub"}
 	if read.force {
 		args = append(args, "--force")
@@ -459,7 +471,7 @@ func (r *repository) treeBackupWithRead(ctx context.Context, root, sourceID stri
 		return "", fmt.Errorf("restic stream: %w", scanErr)
 	}
 	if waitErr != nil {
-		return "", fmt.Errorf("restic backup incomplete: %w: %s", waitErr, stderr.String())
+		return "", resticLockError(fmt.Errorf("restic backup incomplete: %w: %s", waitErr, stderr.String()))
 	}
 	return r.fullSnapshotID(ctx, snapshot)
 }
@@ -646,13 +658,14 @@ func (r *repository) dumpFile(ctx context.Context, id, fullPath string, writer i
 	if !validResticID(id) || !filepath.IsAbs(fullPath) {
 		return errors.New("invalid restic dump path")
 	}
+	r.prepareResticLock(ctx)
 	cmd := r.command(ctx, nil, "dump", id, filepath.ToSlash(fullPath))
 	var stderr boundedOutput
 	stderr.max = 4096
 	cmd.Stderr = &stderr
 	cmd.Stdout = writer
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("restic dump: %w: %s", err, stderr.String())
+		return resticLockError(fmt.Errorf("restic dump: %w: %s", err, stderr.String()))
 	}
 	return nil
 }

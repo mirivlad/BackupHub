@@ -23,6 +23,8 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 	defer func() { result = stats.failure(result) }()
 	ctx, stop := s.watchOperation(parent)
 	defer stop()
+	ctx, resticNotes := withResticNotes(ctx)
+	defer func() { s.updateRunNotes(t.RunID, resticNotes.String()) }()
 	reportPhase := report
 	report = func(state domain.JobState) error {
 		noteProgress(ctx)

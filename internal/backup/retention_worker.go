@@ -24,14 +24,31 @@ func safeRetentionDetail(detail string) string {
 
 // recoverRetention resumes planned deletions after an abrupt process stop.
 // Deletion items are durable and every Restic operation is verified by exact
-// ID, so repeating the interrupted step is safe. Prune is left for an explicit retry.
+// ID, so repeating the interrupted step is safe. Automatic cleanup keeps its
+// durable intention and is retried; manual prune keeps the historical
+// interrupted state.
 func (s *Service) recoverRetention(ctx context.Context) error {
-	if _, err := s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='queued',started_at=NULL,
+	now := time.Now().UTC().UnixMilli()
+	if _, err := s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='queued',started_at=NULL,next_attempt_at=NULL,
 		detail='Операция будет продолжена после перезапуска службы.' WHERE state='running'`); err != nil {
 		return err
 	}
+	if _, err := s.catalog.DB.ExecContext(ctx, `UPDATE prune_runs SET state='queued',started_at=NULL,finished_at=NULL,
+		next_attempt_at=NULL,retry_pending=0,
+		detail='Служба прервала prune; очистка будет повторена автоматически.'
+		WHERE state='running' AND origin IN ('retention','upgrade')`); err != nil {
+		return err
+	}
 	if _, err := s.catalog.DB.ExecContext(ctx, `UPDATE prune_runs SET state='interrupted',finished_at=?,
-		detail='Служба прервала prune при перезапуске.' WHERE state='running'`, time.Now().UnixMilli()); err != nil {
+		detail='Служба прервала prune при перезапуске.' WHERE state='running' AND origin='manual'`, now); err != nil {
+		return err
+	}
+	if _, err := s.catalog.DB.ExecContext(ctx, `UPDATE prune_runs SET next_attempt_at=COALESCE(next_attempt_at,?)
+		WHERE state='failed' AND retry_pending=1`, now); err != nil {
+		return err
+	}
+	if _, err := s.catalog.DB.ExecContext(ctx, `UPDATE restore_runs SET state='interrupted',finished_at=?,
+		detail='Служба прервала восстановление при перезапуске.' WHERE state='running'`, now); err != nil {
 		return err
 	}
 	return nil
@@ -126,12 +143,18 @@ type maintenanceClaim struct {
 
 func (s *Service) claimNextMaintenance(ctx context.Context) (*maintenanceClaim, func(), error) {
 	type candidate struct{ id, repositoryID string }
+	now := time.Now().UTC().UnixMilli()
 	load := func(kind string) ([]candidate, error) {
-		query := `SELECT id,repository_id FROM retention_runs WHERE state='queued' ORDER BY created_at,id`
+		query := `SELECT id,repository_id FROM retention_runs
+			WHERE state='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)
+			ORDER BY created_at,id`
 		if kind == "prune" {
-			query = `SELECT id,repository_id FROM prune_runs WHERE state='queued' ORDER BY created_at,id`
+			query = `SELECT id,repository_id FROM prune_runs
+				WHERE (state='queued' OR (state='failed' AND retry_pending=1))
+				AND (next_attempt_at IS NULL OR next_attempt_at<=?)
+				ORDER BY COALESCE(next_attempt_at,created_at),created_at,id`
 		}
-		rows, err := s.catalog.DB.QueryContext(ctx, query)
+		rows, err := s.catalog.DB.QueryContext(ctx, query, now)
 		if err != nil {
 			return nil, err
 		}
@@ -162,16 +185,30 @@ func (s *Service) claimNextMaintenance(ctx context.Context) (*maintenanceClaim, 
 			if blocked {
 				continue
 			}
+			if kind == "prune" {
+				incomplete, err := s.retentionChainIncomplete(ctx, item.repositoryID)
+				if err != nil {
+					return nil, nil, err
+				}
+				if incomplete {
+					continue
+				}
+			}
 			release, ok := s.tryRepositoryWork(item.repositoryID)
 			if !ok {
 				continue
 			}
-			table := "retention_runs"
+			var result sql.Result
 			if kind == "prune" {
-				table = "prune_runs"
+				result, err = s.catalog.DB.ExecContext(ctx, `UPDATE prune_runs SET state='running',started_at=COALESCE(started_at,?),
+					finished_at=NULL,next_attempt_at=NULL,retry_pending=0
+					WHERE id=? AND (state='queued' OR (state='failed' AND retry_pending=1))
+					AND (next_attempt_at IS NULL OR next_attempt_at<=?)`, now, item.id, now)
+			} else {
+				result, err = s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='running',started_at=COALESCE(started_at,?),
+					next_attempt_at=NULL
+					WHERE id=? AND state='queued' AND (next_attempt_at IS NULL OR next_attempt_at<=?)`, now, item.id, now)
 			}
-			result, err := s.catalog.DB.ExecContext(ctx, `UPDATE `+table+` SET state='running',started_at=?
-				WHERE id=? AND state='queued'`, time.Now().UnixMilli(), item.id)
 			if err != nil {
 				release()
 				return nil, nil, err
@@ -199,6 +236,9 @@ func (s *Service) runRetention(ctx context.Context) {
 	defer ticker.Stop()
 	active := 0
 	for ctx.Err() == nil {
+		if err := s.reconcilePendingPrunes(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("cannot reconcile pending prune maintenance", "error", "catalog unavailable")
+		}
 		if err := s.enqueueDueRetentions(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("cannot schedule retention", "error", err)
 		}
@@ -288,10 +328,16 @@ func (s *Service) forgetRetentionSnapshot(ctx context.Context, repo *repository,
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if errors.Is(err, errResticRepositoryLocked) {
+			return err
+		}
 		// Re-read the exact repository state: if another interrupted attempt
 		// already removed this ID, the operation is complete, not failed.
 		fresh, listErr := s.listResticSnapshots(ctx, repo)
 		if listErr != nil {
+			if errors.Is(listErr, errResticRepositoryLocked) {
+				return listErr
+			}
 			return err
 		}
 		if _, stillPresent := fresh[id]; stillPresent {
@@ -319,15 +365,18 @@ func (s *Service) finishRetentionRun(runID, state, detail string) error {
 	if err := s.catalog.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM retention_items WHERE run_id=? AND state='done'`, runID).Scan(&deleted); err != nil {
 		return err
 	}
-	_, err := s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state=?,finished_at=?,detail=?,deleted_count=?
+	_, err := s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state=?,finished_at=?,detail=?,deleted_count=?,next_attempt_at=NULL
 		WHERE id=?`, state, time.Now().UnixMilli(), safeRetentionDetail(detail), deleted, runID)
+	if err == nil {
+		s.notifyRetention()
+	}
 	return err
 }
 
 func (s *Service) requeueRetentionRun(runID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, _ = s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='queued',started_at=NULL,
+	_, _ = s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='queued',started_at=NULL,next_attempt_at=NULL,
 		detail='Служба остановлена; операция будет продолжена при следующем запуске.' WHERE id=? AND state='running'`, runID)
 }
 
@@ -566,9 +615,11 @@ func (s *Service) supersedeRetentionItems(runID, snapshotID, detail string) {
 func (s *Service) executeRetentionLocked(parent context.Context, runID string) {
 	ctx, cancel := context.WithTimeout(parent, 6*time.Hour)
 	defer cancel()
+	ctx, resticNotes := withResticNotes(ctx)
+	defer func() { s.updateRetentionNotes(runID, resticNotes.String()) }()
 	started := time.Now().UTC().Truncate(time.Millisecond)
-	result, err := s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='running',started_at=COALESCE(started_at,?)
-		WHERE id=? AND state IN ('queued','running')`, started.UnixMilli(), runID)
+	result, err := s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='running',started_at=COALESCE(started_at,?),
+		attempts=attempts+1,next_attempt_at=NULL WHERE id=? AND state IN ('queued','running')`, started.UnixMilli(), runID)
 	if err != nil || result == nil {
 		return
 	}
@@ -577,23 +628,27 @@ func (s *Service) executeRetentionLocked(parent context.Context, runID string) {
 	}
 	run, err := s.loadRetentionRun(ctx, s.catalog.DB, runID)
 	if err != nil {
-		slog.Error("cannot load retention run", "run_id", runID, "error", err)
+		slog.Error("cannot load retention run", "run_id", runID, "error", "catalog unavailable")
 		return
 	}
 	repo, err := s.repositoryFor(ctx, run.RepositoryID)
 	if err != nil {
-		detail := fmt.Sprintf("Хранилище недоступно: %v", err)
+		detail := "Хранилище недоступно: " + safeResticFailure(err)
 		_ = s.finishRetentionRun(run.ID, "failed", detail)
 		s.Audit(context.Background(), "", "job.retention_failed", run.JobID)
 		return
 	}
 	current, err := s.listResticSnapshots(ctx, repo)
 	if err != nil {
-		s.finishRetentionFailure(parent, run, fmt.Errorf("не удалось прочитать список снимков Restic: %w", err))
+		if errors.Is(err, errResticRepositoryLocked) {
+			s.deferRetentionOnLock(parent, run, err)
+			return
+		}
+		s.finishRetentionFailure(parent, run, errors.New("не удалось прочитать список снимков Restic: "+safeResticFailure(err)))
 		return
 	}
 	if _, err = s.addStartedDeletionItemsLocked(ctx, &run, current); err != nil {
-		s.finishRetentionFailure(parent, run, fmt.Errorf("не удалось согласовать начатые удаления: %w", err))
+		s.finishRetentionFailure(parent, run, errors.New("не удалось согласовать начатые удаления в каталоге"))
 		return
 	}
 	skipped, skippedUntouched := 0, 0
@@ -624,7 +679,7 @@ func (s *Service) executeRetentionLocked(parent context.Context, runID string) {
 			continue
 		}
 		if err != nil {
-			s.finishRetentionFailure(parent, run, fmt.Errorf("каталог снимка %s недоступен: %w", item.SnapshotID, err))
+			s.finishRetentionFailure(parent, run, fmt.Errorf("каталог снимка %s недоступен", item.SnapshotID))
 			return
 		}
 		if resticID != item.ResticID || markerID != item.MarkerID || sourceID != item.SourceID || committedAt != item.CommittedAt {
@@ -648,7 +703,7 @@ func (s *Service) executeRetentionLocked(parent context.Context, runID string) {
 		if !started && (item.State == "planned" || item.State == "failed") {
 			matches, matchErr := s.retentionRunStillMatches(ctx, run)
 			if matchErr != nil {
-				s.finishRetentionFailure(parent, run, fmt.Errorf("не удалось проверить текущую политику и назначение задания: %w", matchErr))
+				s.finishRetentionFailure(parent, run, errors.New("не удалось проверить текущую политику и назначение задания"))
 				return
 			}
 			if !matches {
@@ -661,32 +716,40 @@ func (s *Service) executeRetentionLocked(parent context.Context, runID string) {
 		if err := s.forgetRetentionSnapshot(ctx, repo, current, markerID, func(snap resticRecoverySnapshot) bool {
 			return validRetentionMarker(snap, item.SnapshotID)
 		}); err != nil {
-			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "failed", "Манифест: "+err.Error())
-			s.finishRetentionFailure(parent, run, fmt.Errorf("удаление манифеста снимка %s: %w", item.SnapshotID, err))
+			if errors.Is(err, errResticRepositoryLocked) && parent.Err() == nil {
+				s.deferRetentionOnLock(parent, run, err)
+				return
+			}
+			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "failed", "Манифест: "+safeResticFailure(err))
+			s.finishRetentionFailure(parent, run, fmt.Errorf("удаление манифеста снимка %s: %s", item.SnapshotID, safeResticFailure(err)))
 			return
 		}
 		if err := s.updateRetentionItem(run.ID, item.SnapshotID, "marker_removed", ""); err != nil {
-			s.finishRetentionFailure(parent, run, err)
+			s.finishRetentionFailure(parent, run, errors.New("ошибка записи журнала ротации после удаления манифеста"))
 			return
 		}
 		if err := s.forgetRetentionSnapshot(ctx, repo, current, resticID, func(snap resticRecoverySnapshot) bool {
 			return validRetentionNative(snap, sourceID, root)
 		}); err != nil {
-			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "marker_removed", "Манифест удалён; ошибка удаления данных: "+err.Error())
-			s.finishRetentionFailure(parent, run, fmt.Errorf("удаление снимка данных %s: %w", item.SnapshotID, err))
+			if errors.Is(err, errResticRepositoryLocked) && parent.Err() == nil {
+				s.deferRetentionOnLock(parent, run, err)
+				return
+			}
+			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "marker_removed", "Манифест удалён; ошибка удаления данных: "+safeResticFailure(err))
+			s.finishRetentionFailure(parent, run, fmt.Errorf("удаление снимка данных %s: %s", item.SnapshotID, safeResticFailure(err)))
 			return
 		}
 		if err := s.updateRetentionItem(run.ID, item.SnapshotID, "restic_removed", ""); err != nil {
-			s.finishRetentionFailure(parent, run, err)
+			s.finishRetentionFailure(parent, run, errors.New("ошибка записи журнала ротации после удаления данных Restic"))
 			return
 		}
 		if err := s.deleteSnapshotCatalog(ctx, item.SnapshotID, run.RepositoryID); err != nil {
-			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "restic_removed", "Данные Restic удалены; ошибка удаления записи каталога: "+err.Error())
-			s.finishRetentionFailure(parent, run, fmt.Errorf("удаление записи каталога %s: %w", item.SnapshotID, err))
+			_ = s.updateRetentionItem(run.ID, item.SnapshotID, "restic_removed", "Данные Restic удалены; ошибка удаления записи каталога.")
+			s.finishRetentionFailure(parent, run, fmt.Errorf("удаление записи каталога %s не выполнено", item.SnapshotID))
 			return
 		}
 		if err := s.updateRetentionItem(run.ID, item.SnapshotID, "done", ""); err != nil {
-			s.finishRetentionFailure(parent, run, err)
+			s.finishRetentionFailure(parent, run, errors.New("ошибка записи журнала ротации при завершении удаления"))
 			return
 		}
 		s.supersedeRetentionItems(run.ID, item.SnapshotID, "Снимок удалён в другом запуске ротации.")
@@ -702,7 +765,8 @@ func (s *Service) executeRetentionLocked(parent context.Context, runID string) {
 	// Reload states for items processed during this execution.
 	_ = s.catalog.DB.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM retention_items WHERE run_id=? AND state='done'`, run.ID).Scan(&deleted)
 	_ = s.catalog.DB.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM retention_items WHERE run_id=? AND state='skipped'`, run.ID).Scan(&skipped)
-	detail := fmt.Sprintf("Удалено снимков: %d из запланированных %d.", deleted, run.PlannedDelete)
+	notDeleted := max(0, run.PlannedDelete-deleted)
+	detail := fmt.Sprintf("Удалено снимков: %d из запланированных %d (не удалено: %d).", deleted, run.PlannedDelete, notDeleted)
 	if skipped > 0 {
 		detail += fmt.Sprintf(" Пропущено: %d.", skipped)
 	}
@@ -713,10 +777,18 @@ func (s *Service) executeRetentionLocked(parent context.Context, runID string) {
 		detail += fmt.Sprintf(" Обнаружены неопубликованные снимки Restic: %d (автоматически не удаляются).", orphans)
 	}
 	if deleted > 0 {
-		detail += " Запустите отдельный prune хранилища для освобождения места."
+		pruneID, pruneErr := s.schedulePruneAfterRetention(context.Background(), run.RepositoryID, run.ID, run.Trigger)
+		if pruneErr != nil || pruneID == "" {
+			detail += " Автоматический prune будет поставлен в очередь при сверке обслуживания."
+			if pruneErr != nil {
+				slog.Warn("cannot schedule automatic prune after retention", "run_id", run.ID, "error", "catalog unavailable")
+			}
+		} else {
+			detail += " Автоматический prune поставлен в очередь (показатели очистки выполняются отдельно)."
+		}
 	}
 	if err = s.finishRetentionRun(run.ID, "passed", detail); err != nil {
-		slog.Error("cannot finish retention run", "run_id", run.ID, "error", err)
+		slog.Error("cannot finish retention run", "run_id", run.ID, "error", "catalog unavailable")
 	}
 	s.Audit(context.Background(), "", "job.retention_completed", run.JobID)
 	slog.Info("BackupHub retention finished", "run_id", run.ID, "job_id", run.JobID, "deleted", deleted, "skipped", skipped, "orphans", orphans)
@@ -728,9 +800,6 @@ func (s *Service) deleteSnapshotCatalog(ctx context.Context, snapshotID, reposit
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `DELETE FROM verification_runs WHERE snapshot_id=?`, snapshotID); err != nil {
-		return err
-	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM file_snapshots WHERE snapshot_id=?`, snapshotID); err != nil {
 		return err
 	}
@@ -754,23 +823,25 @@ func (s *Service) finishRetentionFailure(parent context.Context, run RetentionRu
 		return
 	}
 	detail := safeRetentionDetail(failure.Error())
+	if pruneID, pruneErr := s.schedulePruneAfterRetention(context.Background(), run.RepositoryID, run.ID, run.Trigger); pruneErr != nil {
+		detail += " Автоматический prune будет поставлен в очередь при сверке обслуживания."
+		slog.Warn("cannot schedule automatic prune after retention failure", "run_id", run.ID, "error", "catalog unavailable")
+	} else if pruneID != "" {
+		detail += " Автоматический prune поставлен в очередь после завершения незаконченных изменений."
+	}
 	_ = s.finishRetentionRun(run.ID, "failed", detail)
 	s.Audit(context.Background(), "", "job.retention_failed", run.JobID)
 	slog.Warn("BackupHub retention failed", "run_id", run.ID, "job_id", run.JobID, "error", detail)
 }
 
-func (s *Service) finishPrune(runID, state, detail string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, _ = s.catalog.DB.ExecContext(ctx, `UPDATE prune_runs SET state=?,finished_at=?,detail=? WHERE id=?`,
-		state, time.Now().UnixMilli(), safeRetentionDetail(detail), runID)
-}
-
 func (s *Service) executePrune(parent context.Context, runID string) {
 	ctx, cancel := context.WithTimeout(parent, 24*time.Hour)
 	defer cancel()
+	ctx, resticNotes := withResticNotes(ctx)
+	defer func() { s.updatePruneNotes(runID, resticNotes.String()) }()
 	started := time.Now().UTC().Truncate(time.Millisecond)
-	result, err := s.catalog.DB.ExecContext(ctx, `UPDATE prune_runs SET state='running',started_at=COALESCE(started_at,?)
+	result, err := s.catalog.DB.ExecContext(ctx, `UPDATE prune_runs SET state='running',started_at=COALESCE(started_at,?),
+		finished_at=NULL,attempts=attempts+1,next_attempt_at=NULL,retry_pending=0
 		WHERE id=? AND state IN ('queued','running')`, started.UnixMilli(), runID)
 	if err != nil || result == nil {
 		return
@@ -778,32 +849,81 @@ func (s *Service) executePrune(parent context.Context, runID string) {
 	if n, _ := result.RowsAffected(); n != 1 {
 		return
 	}
-	var repositoryID string
-	if err = s.catalog.DB.QueryRowContext(ctx, `SELECT repository_id FROM prune_runs WHERE id=?`, runID).Scan(&repositoryID); err != nil {
+	var repositoryID, origin string
+	var attempts int
+	if err = s.catalog.DB.QueryRowContext(ctx, `SELECT repository_id,origin,attempts
+		FROM prune_runs WHERE id=?`, runID).Scan(&repositoryID, &origin, &attempts); err != nil {
 		return
+	}
+	finishWithBackground := func(state, detail string, retryPending bool, nextAttempt, reportedBlobs, reportedSize any) {
+		finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer finishCancel()
+		finishedAt := any(nil)
+		if state != "queued" {
+			finishedAt = time.Now().UnixMilli()
+		}
+		_, _ = s.catalog.DB.ExecContext(finishCtx, `UPDATE prune_runs SET state=?,finished_at=?,detail=?,retry_pending=?,
+			next_attempt_at=?,reported_blobs=?,reported_size=? WHERE id=?`,
+			state, finishedAt, safeRetentionDetail(detail), retentionBoolInt(retryPending), nextAttempt, reportedBlobs, reportedSize, runID)
 	}
 	repo, err := s.repositoryFor(ctx, repositoryID)
 	if err != nil {
-		s.finishPrune(runID, "failed", "Хранилище недоступно: "+err.Error())
-		s.Audit(context.Background(), "", "storage.prune_failed", repositoryID)
-		return
-	}
-	if _, err = repo.run(ctx, nil, "prune"); err != nil {
-		switch {
-		case parent.Err() != nil:
-			s.finishPrune(runID, "interrupted", "Служба остановила prune. Повторите запуск после проверки состояния репозитория.")
-			s.Audit(context.Background(), "", "storage.prune_interrupted", repositoryID)
-		case errors.Is(ctx.Err(), context.DeadlineExceeded):
-			s.finishPrune(runID, "failed", "Превышен лимит времени prune. "+err.Error())
-			s.Audit(context.Background(), "", "storage.prune_failed", repositoryID)
-		default:
-			s.finishPrune(runID, "failed", err.Error())
-			s.Audit(context.Background(), "", "storage.prune_failed", repositoryID)
+		detail := "Хранилище недоступно."
+		retryPending := origin != "manual"
+		var next any
+		if retryPending {
+			next = time.Now().UTC().Add(pruneRetryDelay(attempts)).UnixMilli()
+			detail += " Повтор запланирован."
 		}
-		slog.Warn("BackupHub prune failed", "run_id", runID, "repository_id", repositoryID, "error", safeRetentionDetail(err.Error()))
+		finishWithBackground("failed", detail, retryPending, next, nil, nil)
+		s.Audit(context.Background(), "", "storage.prune_failed", repositoryID)
+		slog.Warn("BackupHub prune failed", "run_id", runID, "repository_id", repositoryID, "error", detail)
 		return
 	}
-	s.finishPrune(runID, "passed", "Restic prune завершён без ошибок.")
+	output, err := repo.run(ctx, nil, "prune", "-v")
+	if err != nil {
+		if parent.Err() != nil {
+			if origin != "manual" {
+				finishWithBackground("queued", "Служба остановила prune; очистка будет повторена автоматически.", false, nil, nil, nil)
+				s.Audit(context.Background(), "", "storage.prune_interrupted", repositoryID)
+			} else {
+				finishWithBackground("interrupted", "Служба остановила prune. Повторите запуск после проверки состояния репозитория.", false, nil, nil, nil)
+				s.Audit(context.Background(), "", "storage.prune_interrupted", repositoryID)
+			}
+			return
+		}
+		failure := safeResticFailure(err)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			failure = "Превышен лимит времени prune."
+		}
+		retryPending := origin != "manual"
+		if origin == "manual" && errors.Is(err, errResticRepositoryLocked) && attempts < maxLockRetries {
+			retryPending = true
+		}
+		var next any
+		detail := "Restic prune не выполнен: " + strings.TrimSuffix(failure, ".") + "."
+		if retryPending {
+			delay := pruneRetryDelay(attempts)
+			if origin == "manual" {
+				delay = lockRetryDelay(attempts)
+			}
+			next = time.Now().UTC().Add(delay).UnixMilli()
+			detail += " Повтор запланирован."
+		}
+		finishWithBackground("failed", detail, retryPending, next, nil, nil)
+		s.Audit(context.Background(), "", "storage.prune_failed", repositoryID)
+		slog.Warn("BackupHub prune failed", "run_id", runID, "repository_id", repositoryID, "error", detail)
+		return
+	}
+	reportedBlobs, reportedSize := parseResticPruneReport(output)
+	var blobsArg, sizeArg any
+	reportNote := "Показатели Restic (total prune) недоступны: неизвестно."
+	if reportedBlobs != nil && reportedSize != nil {
+		blobsArg, sizeArg = *reportedBlobs, *reportedSize
+		reportNote = fmt.Sprintf("Restic сообщил (total prune): %d блобов / %s — логический объём данных, обработанных prune; это не гарантирует освобождение места на диске.", *reportedBlobs, *reportedSize)
+	}
+	detail := "Restic prune завершён без ошибок. " + reportNote
+	finishWithBackground("passed", detail, false, nil, blobsArg, sizeArg)
 	s.Audit(context.Background(), "", "storage.prune_completed", repositoryID)
 	slog.Info("BackupHub prune finished", "run_id", runID, "repository_id", repositoryID)
 }

@@ -83,8 +83,21 @@ func (s *Scheduler) claim(ctx context.Context, tx *sql.Tx) (Task, func(), error)
 		return Task{}, release, err
 	}
 	if !t.Recovering {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO schedule_runs(id,schedule_id,state,started_at,operation_id,attempt)
-			VALUES(?,?,?,?,?,?)`, t.RunID, t.ID, domain.JobQueued, now.Format(time.RFC3339Nano), t.OperationID, t.Attempt); err != nil {
+		var jobName, sourceName, repositoryName string
+		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(e.display_name,''),src.display_name,''),
+			COALESCE(src.display_name,''),
+			COALESCE(NULLIF(st.display_name,''),COALESCE(sr.repository_id,''),'')
+			FROM schedule_entries e
+			LEFT JOIN sources src ON src.id=e.dataset_id
+			LEFT JOIN schedule_repositories sr ON sr.schedule_id=e.id
+			LEFT JOIN storage_repositories st ON st.id=sr.repository_id
+			WHERE e.id=?`, t.ID).Scan(&jobName, &sourceName, &repositoryName); err != nil {
+			return Task{}, release, err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO schedule_runs(id,schedule_id,state,started_at,operation_id,attempt,
+			job_name,source_id,source_name,repository_id,repository_name)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, t.RunID, t.ID, domain.JobQueued, now.Format(time.RFC3339Nano), t.OperationID, t.Attempt,
+			jobName, t.DatasetID, sourceName, t.RepositoryID, repositoryName); err != nil {
 			return Task{}, release, err
 		}
 	}

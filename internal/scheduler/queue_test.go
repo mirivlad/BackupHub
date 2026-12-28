@@ -187,7 +187,7 @@ func TestPermanentFailuresAndZeroRetries(t *testing.T) {
 		{"source_name_too_long", "source_name_too_long", false},
 		{"staging_write_failed", "staging_write_failed", false},
 		{"repository_integrity", "repository_integrity", false},
-		{"restic_repository_locked", "restic_repository_locked", false},
+		{"restic_repository_locked", "retry_exhausted", true},
 		{"operation_timeout", "retry_exhausted", true},
 	} {
 		t.Run(item.code, func(t *testing.T) {

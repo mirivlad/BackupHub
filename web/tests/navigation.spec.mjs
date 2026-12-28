@@ -3,7 +3,7 @@ const source={id:'fixture-source',name:'Тестовый источник',kind:
 const job={id:'fixture-job',name:'Тестовое задание',source_id:source.id,source_name:source.name,repository_id:'primary',schedule:{mode:'daily',hour:2,minute:0,timezone:'UTC',first_run:'2099-01-01T02:00',days_of_week:'',interval_value:0,interval_unit:''},enabled:true,next_run:'2099-01-01T02:00:00Z',running:false,manual_queued:false,retry_count:3,retry_interval_minutes:30};
 const snapshot={id:'fixture-snapshot',source_id:source.id,source_name:source.name,repository_id:'primary',kind:'sftp',created_at:'2026-12-11T12:00:00Z',verification:'data_sha256_verified',fidelity:'basic_metadata',consistency:'metadata_incremental',can_test_restore:false,restore_check:{state:'not_run'}};
 const storage={id:'primary',name:'Тестовое хранилище',path:'/backup/test',status:'available',free_bytes:1000000000,password_mode:'password',metadata_check:{state:'not_run'},data_check:{state:'not_run'}};
-async function fixture(page,{role='administrator',offline=false,failCheck=false,failedRuns=[],auditEvents=[]}={}){
+async function fixture(page,{role='administrator',offline=false,failCheck=false,failedRuns=[],journalItems=null,auditEvents=[]}={}){
  let sources=[{...source}],jobs=[{...job}],created=0,restored=[],pinned=false,retentionConflict=false;
  const oldSnapshotId='fixture-old-snapshot';
  const oldSnapshot={...snapshot,id:oldSnapshotId,created_at:'2026-11-01T12:00:00Z'};
@@ -11,9 +11,40 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
  let retentionRuns=[],pruneRuns=[];
  function retentionPreview(policy){return {policy:{...policy},keep:[{snapshot_id:snapshot.id,committed_at:snapshot.created_at,verification:snapshot.verification,pinned,action:'keep',reason:policy.enabled?'Последний проверенный снимок':'Режим без удаления: снимок сохраняется'}],delete:policy.enabled?[{snapshot_id:oldSnapshot.id,committed_at:oldSnapshot.created_at,verification:oldSnapshot.verification,pinned:false,action:'delete',reason:'Удаляется по политике хранения'}]:[],excluded:[{snapshot_id:'fixture-legacy-snapshot',committed_at:'2026-10-01T12:00:00Z',verification:snapshot.verification,pinned:false,action:'exclude',reason:'Принадлежность заданию не подтверждена (старый или восстановленный снимок) — снимок сохранён'}],excluded_other_jobs:0};}
  function retentionStatus(){return {job_id:job.id,policy:{...retentionPolicy},preview:retentionPreview(retentionPolicy),runs:retentionRuns,next_run:retentionPolicy.enabled&&retentionPolicy.schedule_interval_hours>0?'2099-01-01T01:00:00Z':undefined};}
+ const journalBase=journalItems??failedRuns.map(run=>({
+  id:run.id,type:'backup',kind:'backup',state:run.state==='completed'?'passed':run.state,trigger:run.trigger??'manual',
+  job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
+  created_at:run.started_at,started_at:run.started_at,finished_at:run.finished_at,
+  duration_ms:run.finished_at?Math.max(0,Date.parse(run.finished_at)-Date.parse(run.started_at)):undefined,
+  attempts:run.attempt,failure_code:run.failure_code,failure_reason:run.failure_detail,operation_id:run.operation_id,
+  next_attempt_at:run.next_retry,retry_pending:run.operation_state==='waiting',notes:run.notes,
+  reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null
+ }));
+ function journalPage(q){
+  let list=[...journalBase];
+  for(const [key,param] of [['type','type'],['state','state'],['job_id','job_id'],['source_id','source_id'],['repository_id','repository_id']]){
+   const value=q.get(param);
+   if(value)list=list.filter(item=>item[key]===value);
+  }
+  if(q.get('from')){const from=Date.parse(q.get('from'));list=list.filter(item=>Date.parse(item.started_at??item.created_at)>=from);}
+  if(q.get('to')){const to=Date.parse(q.get('to'));list=list.filter(item=>Date.parse(item.started_at??item.created_at)<to);}
+  const sort=q.get('sort')??'time',order=q.get('order')??'desc';
+  const compare=(a,b)=>{
+   let diff=0;
+   if(sort==='type')diff=a.type.localeCompare(b.type);
+   else if(sort==='state')diff=a.state.localeCompare(b.state);
+   else if(sort==='duration')diff=(a.duration_ms??-1)-(b.duration_ms??-1);
+   else diff=Date.parse(a.started_at??a.created_at)-Date.parse(b.started_at??b.created_at);
+   if(diff===0){const timeDiff=Date.parse(b.started_at??b.created_at)-Date.parse(a.started_at??a.created_at);if(timeDiff!==0)return timeDiff;diff=a.type.localeCompare(b.type)||a.id.localeCompare(b.id);}
+   return order==='asc'?diff:-diff;
+  };
+  list.sort(compare);
+  const total=list.length,limit=Number(q.get('limit')??50),offset=Number(q.get('offset')??0);
+  return {items:list.slice(offset,offset+limit),total,limit,offset};
+ }
  const routes={
  '/setup/status':{setup_required:false},'/auth/me':{id:'fixture',username:'fixture',role},
- '/health':{service:'running',version:'0.8.0',build_commit:'fixture-build',backups_available:true,timestamp:'2026-12-14T12:00:00Z'},
+ '/health':{service:'running',version:'0.9.0',build_commit:'fixture-build',backups_available:true,timestamp:'2026-12-14T12:00:00Z'},
  '/system/identity':{instance_uuid:'fixture',schema_version:16,production_ready:false},'/audit':{events:auditEvents},
  '/backup/storages':{storages:[{...storage,status:offline?'unavailable':'available'}]},
  '/backup/snapshot-summary':{sources:[{source_id:source.id,count:1,latest:snapshot}]},
@@ -31,6 +62,7 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
   if(p==='/backup/sources'&&m==='POST'){
    created++;const data=req.postDataJSON();body={...source,...data,id:'new-source'};sources.push(body);
   }
+  if(p==='/backup/journal')body=journalPage(new URL(req.url()).searchParams);
   if(p==='/backup/storages/primary/checks')body={schedule:{mode:'metadata',interval_hours:0},runs:[],prunes:pruneRuns};
   if(p==='/backup/storages/primary/prune'&&m==='POST'){const run={id:'prune-1',repository_id:'primary',trigger:'manual',state:'queued',created_at:'2026-12-14T12:00:00Z',detail:''};pruneRuns=[run,...pruneRuns];body=run;}
   if(p==='/backup/snapshots')body={snapshots:[{...snapshot,pinned}],total:1};
@@ -133,7 +165,7 @@ test('storage creation has its own page, mobile navigation and footer',async({pa
  await expect(page.getByRole('button',{name:source.name,exact:true})).toBeVisible();
  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
  await expect(page.locator('link[rel=icon]')).toHaveAttribute('href','/logo.svg');
- await expect(page.locator('.app-footer')).toContainText('v0.8.0');
+ await expect(page.locator('.app-footer')).toContainText('v0.9.0');
  await expect(page.locator('.app-footer')).toContainText('fixture-buil');
  await expect(page.locator('.app-footer').getByRole('link',{name:'GitHub'})).toHaveAttribute('href','https://github.com/mirivlad/BackupHub');
 });
@@ -317,4 +349,144 @@ test('retention policy shows running conflict returned by API',async({page})=>{
  await page.getByLabel('Хранить последних снимков').fill('1');
  await page.getByRole('button',{name:'Сохранить политику'}).click();
  await expect(page.getByRole('alert')).toContainText('ротация хранения выполняется');
+});
+
+test('unified execution journal supports filters, sorting, pagination and state persistence',async({page})=>{
+ const journalItems=[];
+ const baseTime=Date.parse('2026-12-01T10:00:00Z');
+ for(let i=0;i<30;i++){
+  journalItems.push({id:'backup-'+i,type:'backup',kind:'backup',state:'passed',trigger:i%2?'scheduled':'manual',
+   job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
+   created_at:new Date(baseTime+i*3600000).toISOString(),started_at:new Date(baseTime+i*3600000).toISOString(),
+   finished_at:new Date(baseTime+i*3600000+i*1000).toISOString(),duration_ms:i*1000,attempts:1,
+   reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null});
+ }
+ journalItems.push({id:'retention-1',type:'retention',kind:'retention',state:'passed',trigger:'manual',
+  job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
+  created_at:'2026-12-20T10:00:00Z',started_at:'2026-12-20T10:00:00Z',finished_at:'2026-12-20T10:00:02Z',duration_ms:2000,
+  planned_delete:2,deleted_count:2,not_deleted:0,skipped_count:0,failed_count:0,
+  items:[{snapshot_id:'fixture-old-snapshot',state:'done'},{snapshot_id:'fixture-older-snapshot',state:'done'}],
+  prune_run_id:'prune-auto',prune_state:'passed',prune_reported_blobs:3,prune_reported_size:'1.250 MiB',prune_attempts:1,
+  detail:'Удалено снимков: 2 из запланированных 2 (не удалено: 0).',reported_blobs:null,reported_size:null});
+ journalItems.push({id:'prune-auto',type:'prune',kind:'prune',state:'passed',trigger:'manual',origin:'retention',
+  repository_id:'primary',repository_name:storage.name,created_at:'2026-12-20T10:00:02Z',started_at:'2026-12-20T10:00:02Z',
+  finished_at:'2026-12-20T10:00:05Z',duration_ms:3000,
+  retention_run_id:'retention-1',retention_job_id:job.id,reported_blobs:3,reported_size:'1.250 MiB',prune_reported_blobs:null,prune_reported_size:null,
+  detail:'Restic prune завершён без ошибок. Restic сообщил (total prune): 3 блобов / 1.250 MiB.'});
+ journalItems.push({id:'check-1',type:'check',kind:'data',state:'failed',trigger:'scheduled',
+  repository_id:'primary',repository_name:storage.name,created_at:'2026-12-20T11:00:00Z',started_at:'2026-12-20T11:00:00Z',
+  finished_at:'2026-12-20T11:00:04Z',duration_ms:4000,failure_reason:'Restic обнаружил повреждение репозитория.',
+  detail:'Restic обнаружил повреждение репозитория.',reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null});
+ journalItems.push({id:'restore-1',type:'restore',kind:'restore',state:'passed',trigger:'manual',
+  source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
+  created_at:'2026-12-20T12:00:00Z',started_at:'2026-12-20T12:00:00Z',finished_at:'2026-12-20T12:00:01Z',duration_ms:1000,
+  snapshot_id:'fixture-snapshot',snapshot_available:true,selection:'report.txt',files:2,bytes:1234,
+  detail:'Восстановлено файлов: 2; байт: 1234.',reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null});
+ journalItems.push({id:'backup-wait',type:'backup',kind:'backup',state:'waiting',trigger:'manual',
+  job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
+  created_at:'2026-12-20T13:00:00Z',started_at:'2026-12-20T13:00:00Z',next_attempt_at:'2026-12-20T13:15:00Z',attempts:1,
+  retry_pending:true,notes:'Автоматически снята устаревшая блокировка Restic: процесс Restic на этом узле не запущен.',
+  reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null});
+ await fixture(page,{journalItems});
+ await page.goto('/#/runs');
+ await expect(page.getByRole('heading',{level:1,name:'Журнал выполнения'})).toBeVisible();
+ await expect(page.getByText('1–25 из 35')).toBeVisible();
+ await expect(page.locator('tbody tr')).toHaveCount(25);
+ await page.getByRole('button',{name:'Далее'}).click();
+ await expect(page.getByText('26–35 из 35')).toBeVisible();
+ await expect(page.locator('tbody tr')).toHaveCount(10);
+ await page.getByRole('button',{name:'Назад'}).click();
+ await expect(page.getByText('1–25 из 35')).toBeVisible();
+
+ await page.getByLabel('Тип операции',{exact:true}).selectOption('retention');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+ await expect(page.getByText('Запланировано: 2 · удалено: 2 · не удалено: 0')).toBeVisible();
+ await page.getByText('Точные снимки (2)').click();
+ await expect(page.getByText('fixture-old-snapshot',{exact:true})).toBeVisible();
+ await expect(page.getByRole('button',{name:'Проверки хранилища'})).toBeVisible();
+ await expect(page.locator('.linked-maintenance')).toContainText('завершён');
+ await expect(page.locator('.linked-maintenance')).toContainText('Restic total prune: 3 блобов / 1.250 MiB');
+
+ await page.getByLabel('Тип операции',{exact:true}).selectOption('prune');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+ await expect(page.getByText('Автоматически после ротации',{exact:true})).toBeVisible();
+ await page.getByRole('button',{name:'Политика хранения'}).click();
+ await expect(page).toHaveURL(/#\/jobs\/fixture-job\/retention$/);
+
+ await page.goto('/#/runs');
+ await page.getByRole('button',{name:'Сбросить'}).click();
+ await page.getByLabel('Состояние',{exact:true}).selectOption('failed');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+ await expect(page.getByText('Проверка всех данных',{exact:true})).toBeVisible();
+ await expect(page.getByText('Restic обнаружил повреждение репозитория.')).toBeVisible();
+ await page.getByRole('button',{name:'Сбросить'}).click();
+
+ await page.getByLabel('Состояние',{exact:true}).selectOption('waiting');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+ await page.getByText('Ожидания, повторы и unlock').click();
+ await expect(page.getByText(/Автоматически снята устаревшая блокировка Restic/)).toBeVisible();
+ await page.getByRole('button',{name:'Сбросить'}).click();
+
+ await page.getByLabel('Сортировка',{exact:true}).selectOption('time_asc');
+ await expect(page.locator('tbody tr').first()).toContainText('Копирование');
+ await page.getByLabel('Тип операции',{exact:true}).selectOption('retention');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+ await page.getByRole('link',{name:'Обзор',exact:true}).click();
+ await expect(page).toHaveURL(/#\/overview$/);
+ await page.goBack();
+ await expect(page).toHaveURL(/#\/runs$/);
+ await expect(page.getByLabel('Тип операции',{exact:true})).toHaveValue('retention');
+ await expect(page.getByLabel('Сортировка',{exact:true})).toHaveValue('time_asc');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+});
+
+
+test('journal keeps historical metadata, deleted snapshot history and separate retry rows',async({page})=>{
+ const historical={job_id:'deleted-job',job_name:'Historical job',source_id:'deleted-source',source_name:'Historical source',repository_id:'primary',repository_name:'Historical storage'};
+ const items=[
+  {id:'hist-backup',type:'backup',kind:'backup',state:'passed',trigger:'manual',...historical,
+   created_at:'2026-12-18T10:00:00Z',started_at:'2026-12-18T10:00:00Z',finished_at:'2026-12-18T10:01:00Z',duration_ms:60000,
+   snapshot_id:'deleted-snapshot',snapshot_available:false,attempts:1,reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null},
+  {id:'hist-restore',type:'restore',kind:'restore',state:'passed',trigger:'manual',...historical,
+   created_at:'2026-12-18T11:00:00Z',started_at:'2026-12-18T11:00:00Z',finished_at:'2026-12-18T11:00:01Z',duration_ms:1000,
+   snapshot_id:'deleted-snapshot',snapshot_available:false,selection:'proof.txt',files:1,bytes:20,
+   detail:'Размеры и SHA-256 файлов совпали.',reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null},
+  {id:'hist-prune',type:'prune',kind:'prune',state:'passed',trigger:'manual',origin:'retention',...historical,
+   created_at:'2026-12-18T12:00:00Z',started_at:'2026-12-18T12:00:00Z',finished_at:'2026-12-18T12:00:02Z',duration_ms:2000,
+   reported_blobs:1,reported_size:'1.000 KiB',prune_reported_blobs:null,prune_reported_size:null,
+   retention_run_id:'old-run',retention_job_id:'deleted-job',detail:'Restic prune завершён без ошибок.'},
+  {id:'retry-run-1',type:'backup',kind:'backup',state:'failed',trigger:'manual',operation_id:'retry-op',
+   job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
+   created_at:'2099-01-01T00:00:00Z',started_at:'2099-01-01T00:00:00Z',finished_at:'2099-01-01T00:00:05Z',duration_ms:5000,
+   attempts:1,failure_code:'source_unavailable',failure_reason:'Источник временно недоступен.',
+   reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null},
+  {id:'waiting:retry-op',type:'backup',kind:'backup',state:'waiting',trigger:'manual',operation_id:'retry-op',
+   job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
+   created_at:'2099-01-01T00:00:05Z',started_at:'2099-01-01T00:00:05Z',next_attempt_at:'2099-01-01T00:01:05Z',
+   attempts:1,retry_pending:true,detail:'Ожидает следующую попытку после ошибки.',
+   reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null}
+ ];
+ await fixture(page,{journalItems:items});
+ await page.goto('/#/runs');
+ await expect(page.getByText('1–5 из 5')).toBeVisible();
+ const historicalRow=page.locator('tbody tr').filter({hasText:'deleted-snap'}).first();
+ await expect(historicalRow).toContainText('Historical job');
+ await expect(historicalRow).toContainText('Historical source');
+ await expect(historicalRow).toContainText('Historical storage');
+ await expect(historicalRow).toContainText('отсутствует в текущем каталоге');
+ await expect(historicalRow.getByRole('button',{name:'Открыть снимок'})).toHaveCount(0);
+ const pruneRow=page.locator('tbody tr').filter({hasText:'Restic total prune: 1 блобов / 1.000 KiB'});
+ await expect(pruneRow).toContainText('Historical job');
+ await expect(pruneRow.getByRole('button',{name:'Политика хранения'})).toHaveCount(0);
+ await expect(pruneRow).toContainText('deleted-job');
+ await page.getByLabel('Состояние',{exact:true}).selectOption('failed');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+ await expect(page.locator('tbody').getByText('Ошибка',{exact:true})).toBeVisible();
+ await expect(page.locator('tbody').getByText('Источник отсутствует или скрыт ограничениями службы')).toBeVisible();
+ await expect(page.locator('tbody').getByText('Ожидает',{exact:true})).toHaveCount(0);
+ await page.getByLabel('Состояние',{exact:true}).selectOption('waiting');
+ await expect(page.locator('tbody tr')).toHaveCount(1);
+ await expect(page.locator('tbody').getByText('Ожидает',{exact:true})).toBeVisible();
+ await expect(page.locator('tbody').getByText('Повтор',{exact:false}).first()).toBeVisible();
+ await expect(page.locator('tbody').getByText('Ошибка',{exact:true})).toHaveCount(0);
 });

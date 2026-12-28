@@ -69,20 +69,33 @@ type RetentionItem struct {
 }
 
 type RetentionRun struct {
-	ID            string          `json:"id"`
-	JobID         string          `json:"job_id"`
-	RepositoryID  string          `json:"repository_id"`
-	SourceID      string          `json:"source_id"`
-	Trigger       string          `json:"trigger"`
-	State         string          `json:"state"`
-	Policy        JobRetention    `json:"policy"`
-	CreatedAt     time.Time       `json:"created_at"`
-	StartedAt     *time.Time      `json:"started_at,omitempty"`
-	FinishedAt    *time.Time      `json:"finished_at,omitempty"`
-	PlannedDelete int             `json:"planned_delete"`
-	DeletedCount  int             `json:"deleted_count"`
-	Detail        string          `json:"detail"`
-	Items         []RetentionItem `json:"items"`
+	ID                 string          `json:"id"`
+	JobID              string          `json:"job_id"`
+	RepositoryID       string          `json:"repository_id"`
+	SourceID           string          `json:"source_id"`
+	Trigger            string          `json:"trigger"`
+	State              string          `json:"state"`
+	Policy             JobRetention    `json:"policy"`
+	CreatedAt          time.Time       `json:"created_at"`
+	StartedAt          *time.Time      `json:"started_at,omitempty"`
+	FinishedAt         *time.Time      `json:"finished_at,omitempty"`
+	NextAttemptAt      *time.Time      `json:"next_attempt_at,omitempty"`
+	Attempts           int             `json:"attempts,omitempty"`
+	PlannedDelete      int             `json:"planned_delete"`
+	DeletedCount       int             `json:"deleted_count"`
+	NotDeleted         int             `json:"not_deleted"`
+	SkippedCount       int             `json:"skipped_count"`
+	FailedCount        int             `json:"failed_count"`
+	Detail             string          `json:"detail"`
+	Notes              string          `json:"notes,omitempty"`
+	PruneRunID         string          `json:"prune_run_id,omitempty"`
+	PruneState         string          `json:"prune_state,omitempty"`
+	PruneOrigin        string          `json:"prune_origin,omitempty"`
+	PruneReportedBlobs *int64          `json:"prune_reported_blobs"`
+	PruneReportedSize  *string         `json:"prune_reported_size"`
+	PruneAttempts      int             `json:"prune_attempts,omitempty"`
+	PruneNextAttemptAt *time.Time      `json:"prune_next_attempt_at,omitempty"`
+	Items              []RetentionItem `json:"items"`
 }
 
 type JobRetentionStatus struct {
@@ -96,14 +109,22 @@ type JobRetentionStatus struct {
 }
 
 type PruneRun struct {
-	ID           string     `json:"id"`
-	RepositoryID string     `json:"repository_id"`
-	Trigger      string     `json:"trigger"`
-	State        string     `json:"state"`
-	CreatedAt    time.Time  `json:"created_at"`
-	StartedAt    *time.Time `json:"started_at,omitempty"`
-	FinishedAt   *time.Time `json:"finished_at,omitempty"`
-	Detail       string     `json:"detail"`
+	ID             string     `json:"id"`
+	RepositoryID   string     `json:"repository_id"`
+	Trigger        string     `json:"trigger"`
+	Origin         string     `json:"origin"`
+	RetentionRunID string     `json:"retention_run_id,omitempty"`
+	State          string     `json:"state"`
+	CreatedAt      time.Time  `json:"created_at"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	NextAttemptAt  *time.Time `json:"next_attempt_at,omitempty"`
+	Attempts       int        `json:"attempts,omitempty"`
+	RetryPending   bool       `json:"retry_pending,omitempty"`
+	ReportedBlobs  *int64     `json:"reported_blobs"`
+	ReportedSize   *string    `json:"reported_size"`
+	Detail         string     `json:"detail"`
+	Notes          string     `json:"notes,omitempty"`
 }
 
 type retentionQueryer interface {
@@ -465,9 +486,20 @@ func (s *Service) queueRetentionRun(ctx context.Context, q retentionQueryer, job
 	if err != nil {
 		return RetentionRun{}, err
 	}
-	if _, err = q.ExecContext(ctx, `INSERT INTO retention_runs(id,job_id,repository_id,source_id,trigger,state,policy_json,created_at,planned_delete)
-		VALUES(?,?,?,?,?,'queued',?,?,?)`,
-		id, jobID, repositoryID, sourceID, trigger, string(encoded), now.UnixMilli(), len(plan.Delete)); err != nil {
+	var jobName, sourceName, repositoryName string
+	if err = q.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(e.display_name,''),src.display_name,''),
+		COALESCE(src.display_name,''),COALESCE(NULLIF(st.display_name,''),?)
+		FROM schedule_entries e
+		LEFT JOIN sources src ON src.id=?
+		LEFT JOIN storage_repositories st ON st.id=?
+		WHERE e.id=?`, repositoryID, sourceID, repositoryID, jobID).Scan(&jobName, &sourceName, &repositoryName); err != nil {
+		return RetentionRun{}, err
+	}
+	if _, err = q.ExecContext(ctx, `INSERT INTO retention_runs(id,job_id,repository_id,source_id,trigger,state,policy_json,created_at,planned_delete,
+		job_name,source_name,repository_name)
+		VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?)`,
+		id, jobID, repositoryID, sourceID, trigger, string(encoded), now.UnixMilli(), len(plan.Delete),
+		jobName, sourceName, repositoryName); err != nil {
 		return RetentionRun{}, err
 	}
 	for _, item := range plan.Delete {
@@ -555,16 +587,31 @@ func (s *Service) loadRetentionRun(ctx context.Context, q retentionQueryer, id s
 	var run RetentionRun
 	var encoded string
 	var created int64
-	var started, finished sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT id,job_id,repository_id,source_id,trigger,state,policy_json,created_at,started_at,finished_at,planned_delete,deleted_count,detail
-		FROM retention_runs WHERE id=?`, id).Scan(&run.ID, &run.JobID, &run.RepositoryID, &run.SourceID, &run.Trigger, &run.State, &encoded,
-		&created, &started, &finished, &run.PlannedDelete, &run.DeletedCount, &run.Detail)
+	var started, finished, nextAttempt, pruneNext sql.NullInt64
+	var pruneBlobs sql.NullInt64
+	var pruneSize sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT r.id,r.job_id,r.repository_id,r.source_id,r.trigger,r.state,r.policy_json,r.created_at,
+		r.started_at,r.finished_at,r.planned_delete,r.deleted_count,r.detail,r.attempts,r.next_attempt_at,r.notes,
+		COALESCE(r.prune_run_id,''),COALESCE(p.state,''),COALESCE(p.origin,''),p.reported_blobs,p.reported_size,COALESCE(p.attempts,0),p.next_attempt_at
+		FROM retention_runs r LEFT JOIN prune_runs p ON p.id=r.prune_run_id WHERE r.id=?`, id).Scan(&run.ID, &run.JobID, &run.RepositoryID, &run.SourceID, &run.Trigger, &run.State, &encoded,
+		&created, &started, &finished, &run.PlannedDelete, &run.DeletedCount, &run.Detail, &run.Attempts, &nextAttempt, &run.Notes,
+		&run.PruneRunID, &run.PruneState, &run.PruneOrigin, &pruneBlobs, &pruneSize, &run.PruneAttempts, &pruneNext)
 	if err != nil {
 		return run, err
 	}
 	run.CreatedAt = time.UnixMilli(created).UTC()
 	run.StartedAt = unixMillisPointer(started)
 	run.FinishedAt = unixMillisPointer(finished)
+	run.NextAttemptAt = unixMillisPointer(nextAttempt)
+	run.PruneNextAttemptAt = unixMillisPointer(pruneNext)
+	if pruneBlobs.Valid {
+		value := pruneBlobs.Int64
+		run.PruneReportedBlobs = &value
+	}
+	if pruneSize.Valid {
+		value := pruneSize.String
+		run.PruneReportedSize = &value
+	}
 	if err = json.Unmarshal([]byte(encoded), &run.Policy); err != nil {
 		return run, err
 	}
@@ -579,9 +626,19 @@ func (s *Service) loadRetentionRun(ctx context.Context, q retentionQueryer, id s
 		if err = rows.Scan(&item.SnapshotID, &item.CommittedAt, &item.State, &item.Detail, &item.ResticID, &item.MarkerID, &item.SourceID); err != nil {
 			return run, err
 		}
+		if item.State == "skipped" {
+			run.SkippedCount++
+		}
+		if item.State == "failed" {
+			run.FailedCount++
+		}
 		run.Items = append(run.Items, item)
 	}
-	return run, rows.Err()
+	if err = rows.Err(); err != nil {
+		return run, err
+	}
+	run.NotDeleted = max(0, run.PlannedDelete-run.DeletedCount)
+	return run, nil
 }
 
 func retentionBoolInt(value bool) int {
@@ -687,8 +744,13 @@ func (s *Service) StoragePruneRuns(ctx context.Context, repositoryID string) ([]
 	if !safeID(repositoryID) {
 		return nil, errors.New("invalid repository ID")
 	}
-	rows, err := s.catalog.DB.QueryContext(ctx, `SELECT id,repository_id,trigger,state,created_at,started_at,finished_at,detail
-		FROM prune_runs WHERE repository_id=? ORDER BY created_at DESC,id DESC LIMIT ?`, repositoryID, retentionHistoryLimit)
+	return s.pruneRuns(ctx, `repository_id=?`, 20, repositoryID)
+}
+
+func (s *Service) pruneRuns(ctx context.Context, where string, limit int, args ...any) ([]PruneRun, error) {
+	rows, err := s.catalog.DB.QueryContext(ctx, `SELECT id,repository_id,trigger,origin,COALESCE(retention_run_id,''),state,
+		created_at,started_at,finished_at,next_attempt_at,attempts,retry_pending,reported_blobs,reported_size,detail,notes
+		FROM prune_runs WHERE `+where+` ORDER BY created_at DESC,id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -697,13 +759,26 @@ func (s *Service) StoragePruneRuns(ctx context.Context, repositoryID string) ([]
 	for rows.Next() {
 		var run PruneRun
 		var created int64
-		var started, finished sql.NullInt64
-		if err = rows.Scan(&run.ID, &run.RepositoryID, &run.Trigger, &run.State, &created, &started, &finished, &run.Detail); err != nil {
+		var started, finished, nextAttempt, reportedBlobs sql.NullInt64
+		var reportedSize sql.NullString
+		var retry int
+		if err = rows.Scan(&run.ID, &run.RepositoryID, &run.Trigger, &run.Origin, &run.RetentionRunID, &run.State,
+			&created, &started, &finished, &nextAttempt, &run.Attempts, &retry, &reportedBlobs, &reportedSize, &run.Detail, &run.Notes); err != nil {
 			return nil, err
 		}
 		run.CreatedAt = time.UnixMilli(created).UTC()
 		run.StartedAt = unixMillisPointer(started)
 		run.FinishedAt = unixMillisPointer(finished)
+		run.NextAttemptAt = unixMillisPointer(nextAttempt)
+		run.RetryPending = retry != 0
+		if reportedBlobs.Valid {
+			value := reportedBlobs.Int64
+			run.ReportedBlobs = &value
+		}
+		if reportedSize.Valid {
+			value := reportedSize.String
+			run.ReportedSize = &value
+		}
 		out = append(out, run)
 	}
 	return out, rows.Err()
@@ -718,9 +793,10 @@ func (s *Service) QueueStoragePrune(ctx context.Context, repositoryID string) (P
 		return PruneRun{}, err
 	}
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	row, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO prune_runs(id,repository_id,trigger,state,created_at)
-		SELECT ?,id,'manual','queued',? FROM storage_repositories WHERE id=?
-		ON CONFLICT(repository_id) WHERE state IN ('queued','running') DO NOTHING`, id, now.UnixMilli(), repositoryID)
+	row, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO prune_runs(id,repository_id,trigger,origin,state,created_at,repository_name)
+		SELECT ?,st.id,'manual','manual','queued',?,COALESCE(NULLIF(st.display_name,''),st.id)
+		FROM storage_repositories st WHERE st.id=?
+		ON CONFLICT DO NOTHING`, id, now.UnixMilli(), repositoryID)
 	if err != nil {
 		return PruneRun{}, err
 	}
@@ -736,10 +812,36 @@ func (s *Service) QueueStoragePrune(ctx context.Context, repositoryID string) (P
 		if !exists {
 			return PruneRun{}, sql.ErrNoRows
 		}
+		// A manual request can accelerate a durable pending automatic cleanup
+		// instead of being rejected by the single-open-prune constraint.
+		var pendingID string
+		err = s.catalog.DB.QueryRowContext(ctx, `SELECT id FROM prune_runs
+			WHERE repository_id=? AND state='failed' AND retry_pending=1
+			ORDER BY created_at DESC,id DESC LIMIT 1`, repositoryID).Scan(&pendingID)
+		if err == nil {
+			updated, updateErr := s.catalog.DB.ExecContext(ctx, `UPDATE prune_runs SET state='queued',retry_pending=0,
+				next_attempt_at=NULL,finished_at=NULL,trigger='manual',
+				detail='Ожидает выполнения после ручного запроса.' WHERE id=? AND state='failed' AND retry_pending=1`, pendingID)
+			if updateErr == nil {
+				if changed, _ := updated.RowsAffected(); changed == 1 {
+					s.notifyRetention()
+					runs, loadErr := s.pruneRuns(ctx, `id=?`, 1, pendingID)
+					if loadErr != nil {
+						return PruneRun{}, loadErr
+					}
+					if len(runs) != 1 {
+						return PruneRun{}, sql.ErrNoRows
+					}
+					return runs[0], nil
+				}
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return PruneRun{}, err
+		}
 		return PruneRun{}, ErrPruneBusy
 	}
 	s.notifyRetention()
-	return PruneRun{ID: id, RepositoryID: repositoryID, Trigger: "manual", State: "queued", CreatedAt: now}, nil
+	return PruneRun{ID: id, RepositoryID: repositoryID, Trigger: "manual", Origin: "manual", State: "queued", CreatedAt: now}, nil
 }
 
 func storageSpaceWarning(free, total uint64) string {

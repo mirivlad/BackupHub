@@ -6,9 +6,9 @@
  type PreviewItem={snapshot_id:string;committed_at:string;verification:string;pinned:boolean;action:string;reason:string};
  type Preview={policy:Policy;keep:PreviewItem[];delete:PreviewItem[];excluded?:PreviewItem[];excluded_other_jobs:number};
  type RunItem={snapshot_id:string;committed_at:string;state:string;detail:string};
- type RetentionRun={id:string;job_id:string;repository_id:string;source_id:string;trigger:string;state:string;policy:Policy;created_at:string;started_at?:string;finished_at?:string;planned_delete:number;deleted_count:number;detail:string;items:RunItem[]};
+ type RetentionRun={id:string;job_id:string;repository_id:string;source_id:string;trigger:string;state:string;policy:Policy;created_at:string;started_at?:string;finished_at?:string;next_attempt_at?:string;attempts?:number;planned_delete:number;deleted_count:number;not_deleted?:number;skipped_count?:number;failed_count?:number;detail:string;notes?:string;prune_run_id?:string;prune_state?:string;prune_reported_blobs:number|null;prune_reported_size:string|null;prune_attempts?:number;items:RunItem[]};
  type Status={job_id:string;policy:Policy;next_run?:string;preview:Preview;runs:RetentionRun[];space_warning?:string;last_error?:string};
- let {jobId,jobName}:{jobId:string;jobName:string}=$props();
+ let {jobId,jobName,navigatePath}:{jobId:string;jobName:string;navigatePath:(path:string)=>void}=$props();
 
  let data=$state<Status|null>(null);
  let form=$state<Policy>({enabled:false,keep_last:0,daily_days:0,weekly_weeks:0,monthly_months:0,yearly_years:0,min_age_days:0,timezone:'UTC',schedule_interval_hours:0});
@@ -79,8 +79,11 @@
   }catch(e){if(!controller.signal.aborted)error=e instanceof Error?e.message:'Ротация не запущена';}
   finally{busy=false;}
  }
- function stateLabel(state:string){return ({queued:'В очереди',running:'Выполняется',passed:'Завершено',failed:'Ошибка',interrupted:'Прервано'} as Record<string,string>)[state]??state;}
+ function runState(run:RetentionRun){return run.state==='passed'&&run.planned_delete>run.deleted_count?'partial':run.state;}
+ function stateLabel(state:string){return ({queued:'В очереди',running:'Выполняется',passed:'Завершено',partial:'Частично',failed:'Ошибка',interrupted:'Прервано'} as Record<string,string>)[state]??state;}
  function stateTone(state:string){return state==='passed'?'good-state':state==='queued'||state==='running'?'info-state':'warn-state';}
+ function pruneLabel(state?:string){return ({queued:'в очереди',running:'выполняется',passed:'завершён',failed:'ошибка',interrupted:'прервано'} as Record<string,string>)[state??'']??(state||'—');}
+ function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){if(blobs===null||blobs===undefined||!size)return 'Restic total prune: неизвестно';return 'Restic total prune: '+new Intl.NumberFormat('ru-RU').format(blobs)+' блобов / '+size;}
  function itemLabel(state:string){return ({planned:'Запланирован',marker_removed:'Манифест удалён',restic_removed:'Снимок Restic удалён',done:'Удалён',skipped:'Пропущен',failed:'Ошибка'} as Record<string,string>)[state]??state;}
  function triggerLabel(trigger:string){return trigger==='scheduled'?'По расписанию':'Вручную';}
  function verificationLabel(value:string){return value==='data_sha256_verified'?'Проверено при записи':value||'Не проверено';}
@@ -174,12 +177,19 @@
     <div class="table-scroll"><table><thead><tr><th>Запуск</th><th>Способ</th><th>Состояние</th><th>Удалено</th><th>Результат</th></tr></thead><tbody>
      {#each data.runs as run(run.id)}
       <tr>
-       <td>{fmtFull(run.started_at??run.created_at)}{#if run.finished_at}<small class="subline">Завершён {fmt(run.finished_at)}</small>{/if}</td>
-       <td>{triggerLabel(run.trigger)}</td>
-       <td><span class={'status '+stateTone(run.state)}>{stateLabel(run.state)}</span></td>
-       <td>{run.deleted_count} из {run.planned_delete}</td>
+       <td>{fmtFull(run.started_at??run.created_at)}{#if run.finished_at}<small class="subline">Завершён {fmt(run.finished_at)}</small>{:else if run.next_attempt_at}<small class="subline">Повтор {fmt(run.next_attempt_at)}</small>{/if}</td>
+       <td>{triggerLabel(run.trigger)}{#if run.attempts&&run.attempts>1}<small class="subline">Попыток: {run.attempts}</small>{/if}</td>
+       <td><span class={'status '+stateTone(runState(run))}>{stateLabel(runState(run))}</span></td>
+       <td>Удалено: {run.deleted_count} из {run.planned_delete}<small class="subline">Не удалено: {run.not_deleted??Math.max(0,run.planned_delete-run.deleted_count)}</small>{#if run.skipped_count||run.failed_count}<small class="subline">Пропущено: {run.skipped_count??0} · ошибок: {run.failed_count??0}</small>{/if}</td>
        <td>
         {#if run.detail}<p class="run-detail-text">{run.detail}</p>{/if}
+        {#if run.prune_run_id}
+         <div class="linked-prune">
+          <small title="Показатель Restic total prune — логический объём данных, обработанных prune; не гарантирует освобождение места на диске">Очистка (prune): <strong>{pruneLabel(run.prune_state)}</strong> · {pruneReportLabel(run.prune_reported_blobs,run.prune_reported_size)}{#if run.prune_attempts&&run.prune_attempts>1} · попыток {run.prune_attempts}{/if}</small>
+          <button class="text-button" type="button" onclick={()=>navigatePath('/storages/'+encodeURIComponent(run.repository_id)+'/checks')}>Проверки хранилища</button>
+         </div>
+        {/if}
+        {#if run.notes}<details class="run-notes"><summary>Ожидания, повторы и unlock</summary><pre>{run.notes}</pre></details>{/if}
         {#if run.items.length>0}
          <details><summary>Точные снимки ({run.items.length})</summary>
           <ul class="retention-items">{#each run.items as item(item.snapshot_id)}<li><code>{item.snapshot_id}</code> · {fmt(item.committed_at)} · {itemLabel(item.state)}{#if item.detail} · {item.detail}{/if}</li>{/each}</ul>
@@ -212,6 +222,9 @@
  .keep-details summary{cursor:pointer;font-weight:650;margin:8px 0}
  code{overflow-wrap:anywhere}
  .run-detail-text{white-space:pre-wrap;margin:0 0 5px;overflow-wrap:anywhere}
+ .linked-prune{display:grid;gap:3px;margin:6px 0;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:#f7f9fc}
+ .run-notes{margin:5px 0}
+ .run-notes pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fb;padding:8px;border-radius:6px;margin:4px 0 0;font-size:12px}
  .retention-items{margin:6px 0 0;padding-left:18px;max-height:240px;overflow:auto;font-size:12px}
  .table-scroll{overflow:auto}
  table{width:100%;border-collapse:collapse;font-size:13px}

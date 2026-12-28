@@ -47,3 +47,5 @@ export const viewState=new Map<string,{historySource:string;repositoryFilter:str
 export const listState={jobSearch:'',jobStatus:'',jobSourceFilter:'',jobStorageFilter:'',sourceSearch:'',sourceKindFilter:'',sourceAccessFilter:'',listOrder:'asc'};
 
 export const workloadState={mode:"plan" as "plan"|"actual",day:0,hour:0,initialized:false};
+
+export const journalState={type:'',state:'',from:'',to:'',job:'',source:'',storage:'',sort:'time_desc',page:0};

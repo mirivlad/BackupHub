@@ -177,6 +177,9 @@ func (s *Service) Start(ctx context.Context) error {
 		if err == nil {
 			err = s.recoverRetention(ctx)
 		}
+		if err == nil {
+			err = s.reconcilePendingPrunes(ctx)
+		}
 		if err != nil {
 			s.startErr = err
 			_ = lease.Close()

@@ -93,6 +93,26 @@ func waitRetentionRuns(t *testing.T, s *Service, jobID string, check func([]Rete
 	}
 }
 
+func waitPruneRuns(t *testing.T, s *Service, repositoryID string, check func([]PruneRun) bool) []PruneRun {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	for {
+		runs, err := s.StoragePruneRuns(ctx, repositoryID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if check(runs) {
+			return runs
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("prune runs did not reach expected state: %+v", runs)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
 func TestRetentionRotationProtectsPinnedSchedulesPruneAndRestores(t *testing.T) {
 	requireIntegrationRestic(t)
 	s := serviceFixture(t)
@@ -173,8 +193,18 @@ func TestRetentionRotationProtectsPinnedSchedulesPruneAndRestores(t *testing.T) 
 	}
 	started = true
 	runs := waitRetentionRuns(t, s, job.ID, func(runs []RetentionRun) bool { return len(runs) == 1 && runs[0].State == "passed" })
-	if runs[0].ID != run.ID || runs[0].DeletedCount != 1 || !strings.Contains(runs[0].Detail, "Удалено снимков: 1") {
+	if runs[0].ID != run.ID || runs[0].DeletedCount != 1 || runs[0].NotDeleted != 0 || !strings.Contains(runs[0].Detail, "Удалено снимков: 1") {
 		t.Fatalf("unexpected completed retention run: %+v", runs[0])
+	}
+	autoPrunes := waitPruneRuns(t, s, PrimaryStorageID, func(runs []PruneRun) bool {
+		return len(runs) == 1 && runs[0].State == "passed"
+	})
+	if autoPrunes[0].Origin != "retention" || autoPrunes[0].RetentionRunID != run.ID || autoPrunes[0].ReportedBlobs == nil || autoPrunes[0].ReportedSize == nil {
+		t.Fatalf("automatic prune after retention was not linked or measured: %+v", autoPrunes[0])
+	}
+	linked, err := s.loadRetentionRun(ctx, s.catalog.DB, run.ID)
+	if err != nil || linked.PruneRunID != autoPrunes[0].ID || linked.PruneState != "passed" || linked.PruneReportedBlobs == nil || linked.PruneReportedSize == nil {
+		t.Fatalf("retention run does not expose linked prune result: %+v %v", linked, err)
 	}
 	remaining, err := s.ListSnapshots(ctx, source.ID)
 	if err != nil || len(remaining) != 2 {
@@ -347,6 +377,12 @@ func TestRetentionIsolatesSharedRepositoryJobsAndExternalSnapshots(t *testing.T)
 	if err != nil || len(snapsB) != 1 {
 		t.Fatalf("job A removed job B snapshots: %+v %v", snapsB, err)
 	}
+	autoPrunes := waitPruneRuns(t, s, PrimaryStorageID, func(runs []PruneRun) bool {
+		return len(runs) == 1 && runs[0].State == "passed" && runs[0].Origin == "retention"
+	})
+	if autoPrunes[0].RetentionRunID != runs[0].ID {
+		t.Fatalf("automatic prune not linked to retention: %+v", autoPrunes[0])
+	}
 	resticSnaps := resticSnapshotSet(t, s.repo)
 	if _, ok := resticSnaps[externalID]; !ok {
 		t.Fatal("external snapshot was removed by BackupHub retention")
@@ -355,12 +391,13 @@ func TestRetentionIsolatesSharedRepositoryJobsAndExternalSnapshots(t *testing.T)
 		t.Fatal("incomplete Restic snapshot was removed automatically")
 	}
 
-	if _, err = s.QueueStoragePrune(ctx, PrimaryStorageID); err != nil {
+	manual, err := s.QueueStoragePrune(ctx, PrimaryStorageID)
+	if err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, ctx, func() bool {
 		checks, err := s.StorageChecks(ctx, PrimaryStorageID)
-		return err == nil && len(checks.Prunes) > 0 && checks.Prunes[0].State == "passed"
+		return err == nil && len(checks.Prunes) > 0 && checks.Prunes[0].ID == manual.ID && checks.Prunes[0].State == "passed"
 	})
 	resticSnaps = resticSnapshotSet(t, s.repo)
 	if _, ok := resticSnaps[externalID]; !ok {
@@ -657,6 +694,9 @@ func TestPartialDeletionPinConflictAndCrashRecoveryWithChangedPolicy(t *testing.
 	if runs[0].DeletedCount != 1 || runs[0].PlannedDelete != 2 {
 		t.Fatalf("recovered run did not finish only started item: %+v", runs[0])
 	}
+	waitPruneRuns(t, s, PrimaryStorageID, func(prunes []PruneRun) bool {
+		return len(prunes) == 1 && prunes[0].State == "passed" && prunes[0].Origin == "retention"
+	})
 	remaining, err := s.ListSnapshots(ctx, source.ID)
 	if err != nil || len(remaining) != 2 {
 		t.Fatalf("wrong remaining snapshots after recovered deletion: %+v %v", remaining, err)
@@ -814,6 +854,9 @@ func TestQueuedRetentionCompletesStartedDeletionAfterJobDestinationChange(t *tes
 	if runs[0].DeletedCount != 1 || runs[0].PlannedDelete != 1 {
 		t.Fatalf("old destination run did not finish started deletion only: %+v", runs[0])
 	}
+	waitPruneRuns(t, s, PrimaryStorageID, func(prunes []PruneRun) bool {
+		return len(prunes) == 1 && prunes[0].State == "passed" && prunes[0].Origin == "retention"
+	})
 	remaining, err := s.ListSnapshots(ctx, source.ID)
 	if err != nil || len(remaining) != 1 || remaining[0].ID != ids[1] {
 		t.Fatalf("untouched snapshot at old destination was lost: %+v %v", remaining, err)

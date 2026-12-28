@@ -153,6 +153,9 @@ func (s *Service) indexPublication(ctx context.Context, t scheduler.Task, marker
 	if err != nil {
 		return backupFailure(ctx, "snapshot_catalog_failed", err)
 	}
+	if _, err = tx.ExecContext(ctx, `UPDATE schedule_runs SET snapshot_id=? WHERE id=?`, rec.ID, t.RunID); err != nil {
+		return backupFailure(ctx, "snapshot_catalog_failed", err)
+	}
 	if err = tx.Commit(); err != nil {
 		return backupFailure(ctx, "snapshot_catalog_failed", err)
 	}

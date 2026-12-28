@@ -362,21 +362,26 @@ func (s *Service) DeleteJob(ctx context.Context, id string) error {
 		return err
 	}
 	defer tx.Rollback()
-	var count int
-	if err = tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM schedule_runs WHERE schedule_id=?)
-		+ (SELECT COUNT(*) FROM retention_runs WHERE job_id=?)`, id, id).Scan(&count); err != nil {
-		return err
-	}
-	if count > 0 {
-		return errors.New("job has execution history; pause it instead of deleting")
-	}
 	var active sql.NullString
 	var profile sql.NullString
-	if err = tx.QueryRowContext(ctx, `SELECT active_run_id,profile_id FROM schedule_entries WHERE id=?`, id).Scan(&active, &profile); err != nil {
+	var manualPending int
+	if err = tx.QueryRowContext(ctx, `SELECT active_run_id,profile_id,manual_pending FROM schedule_entries WHERE id=?`, id).Scan(&active, &profile, &manualPending); err != nil {
 		return err
 	}
 	if active.Valid {
 		return errors.New("job is running")
+	}
+	if manualPending != 0 {
+		return errors.New("job has a queued run")
+	}
+	var busyOperations, busyRetention int
+	if err = tx.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM backup_operations WHERE schedule_id=? AND state IN ('running','waiting')),
+		(SELECT COUNT(*) FROM retention_runs WHERE job_id=? AND state IN ('queued','running'))`, id, id).Scan(&busyOperations, &busyRetention); err != nil {
+		return err
+	}
+	if busyOperations > 0 || busyRetention > 0 {
+		return errors.New("job has active or queued operations")
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM schedule_repositories WHERE schedule_id=?", id); err != nil {
 		return err

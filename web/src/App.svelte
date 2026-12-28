@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import {parseRoute,parentPath,routeAllowed,viewState,listState,workloadState,type Section,type NavigateOptions} from './navigation';
+  import {parseRoute,parentPath,routeAllowed,viewState,listState,workloadState,journalState,type Section,type NavigateOptions} from './navigation';
   import BackupPane from './BackupPane.svelte';
   import NavIcon from './NavIcon.svelte';
   import ServiceJournal from './ServiceJournal.svelte';
@@ -166,7 +166,7 @@
       await fetch('/api/v1/auth/logout', {
         method: 'POST', credentials: 'same-origin', headers: { 'X-BackupHub-CSRF': csrfCookie() }
       }).then((response) => { if (!response.ok) throw new Error(`HTTP ${response.status}`); });
-      user = null; identity = null; viewState.clear();Object.assign(listState,{jobSearch:"",jobStatus:"",jobSourceFilter:"",jobStorageFilter:"",sourceSearch:"",sourceKindFilter:"",sourceAccessFilter:"",listOrder:"asc"});Object.assign(workloadState,{mode:"plan",day:0,hour:0,initialized:false}); commitRoute('/overview',{replace:true,force:true}); view = 'login';
+      user = null; identity = null; viewState.clear();Object.assign(listState,{jobSearch:"",jobStatus:"",jobSourceFilter:"",jobStorageFilter:"",sourceSearch:"",sourceKindFilter:"",sourceAccessFilter:"",listOrder:"asc"});Object.assign(workloadState,{mode:"plan",day:0,hour:0,initialized:false});Object.assign(journalState,{type:"",state:"",from:"",to:"",job:"",source:"",storage:"",sort:"time_desc",page:0}); commitRoute('/overview',{replace:true,force:true}); view = 'login';
     } catch (err) { errorMessage = describeError(err); }
     finally { busy = false; }
   }
