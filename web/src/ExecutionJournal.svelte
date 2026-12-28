@@ -120,7 +120,7 @@
  function triggerLabel(item:Item){
   if(item.type==='prune'){
    if(item.origin==='retention')return 'Автоматически после ротации';
-   if(item.origin==='upgrade')return 'Автоматически после обновления 0.8.0';
+   if(item.origin==='upgrade')return 'Автоматически после обновления с 0.8.0';
   }
   if(item.trigger==='manual')return 'Вручную';
   if(item.trigger==='scheduled')return 'По расписанию';

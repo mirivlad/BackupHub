@@ -77,7 +77,7 @@
  function pruneTone(state:string){return state==='passed'?'good-state':state==='queued'||state==='running'?'info-state':'warn-state';}
  function pruneDate(value:string){return new Date(value).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});}
  function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){if(blobs===null||blobs===undefined||!size)return 'Restic total prune: неизвестно';return 'Restic total prune: '+new Intl.NumberFormat('ru-RU').format(blobs)+' блобов / '+size;}
- function pruneOrigin(run:PruneRun){if(run.origin==='retention')return 'Автоматически после ротации';if(run.origin==='upgrade')return 'Автоматически после обновления 0.8.0';return 'Вручную';}
+ function pruneOrigin(run:PruneRun){if(run.origin==='retention')return 'Автоматически после ротации';if(run.origin==='upgrade')return 'Автоматически после обновления с 0.8.0';return 'Вручную';}
 
  onMount(() => {
   void refresh();

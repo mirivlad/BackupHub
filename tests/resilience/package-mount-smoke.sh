@@ -116,6 +116,52 @@ if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
   sudo systemctl is-active --quiet "$service.socket"
   sudo systemctl is-active --quiet "$service.service"
  done
+ previous_version="$(call "$api/health" | python3 -c 'import json,sys;print(json.load(sys.stdin)["version"])')"
+ upgrade_retention_source=""; upgrade_retention_job=""; upgrade_retention_run=""
+ upgrade_retention_deleted=""; upgrade_retention_kept=""; upgrade_backup_run=""; upgrade_restore_check=""
+ if [ "$previous_version" = "0.8.0" ]; then
+  # Prepare a real v17 fixture with history and a completed deletion that had
+  # no subsequent prune, so the v17 -> v18 upgrade and automatic cleanup are
+  # exercised on the candidate package.
+  call "$api/system/identity" | python3 -c 'import json,sys;assert json.load(sys.stdin)["schema_version"]==17'
+  sudo install -d -m 0755 "$lab/share/retention"
+  printf 'retention first\n' | sudo tee "$lab/share/retention/payload" >/dev/null
+  data="$(python3 -c 'import json,sys;print(json.dumps(dict(name="CI retention upgrade",kind="local",path=sys.argv[1])))' "$lab/share/retention")"
+  upgrade_retention_source="$(call -d "$data" "$api/backup/sources" | id_of)"
+  job="$(python3 -c 'import json,sys;print(json.dumps(dict(name="CI retention upgrade",source_id=sys.argv[1],repository_id="primary",schedule=dict(mode="interval",interval_unit="days",interval_value=7,timezone="UTC",first_run="2099-01-01T02:00"))))' "$upgrade_retention_source")"
+  upgrade_retention_job="$(call -d "$job" "$api/backup/jobs" | id_of)"
+  upgrade_retention_deleted="$(await_snapshot "$upgrade_retention_source" "$upgrade_retention_job" 1 best_effort)"
+  sleep 2
+  printf 'retention second\n' | sudo tee "$lab/share/retention/payload" >/dev/null
+  upgrade_retention_kept="$(await_snapshot "$upgrade_retention_source" "$upgrade_retention_job" 2 best_effort)"
+  upgrade_backup_run="$(call "$api/backup/runs?source_id=$upgrade_retention_source" | python3 -c 'import json,sys;print(next(r["id"] for r in json.load(sys.stdin)["runs"] if r.get("snapshot_id")==sys.argv[1]))' "$upgrade_retention_kept")"
+  call -X PUT -d '{"enabled":true,"keep_last":1,"daily_days":0,"weekly_weeks":0,"monthly_months":0,"yearly_years":0,"min_age_days":0,"timezone":"UTC","schedule_interval_hours":0}' "$api/backup/jobs/$upgrade_retention_job/retention" |
+   python3 -c 'import json,sys;r=json.load(sys.stdin);assert r["policy"]["enabled"] is True,r;assert any(i["snapshot_id"]==sys.argv[1] for i in r["preview"]["delete"]),r' "$upgrade_retention_deleted"
+  upgrade_retention_run="$(call -X POST "$api/backup/jobs/$upgrade_retention_job/retention/run" | id_of)"
+  retention_state=""
+  for i in $(seq 1 90); do
+   response="$(call "$api/backup/jobs/$upgrade_retention_job/retention")"
+   retention_state="$(printf '%s' "$response" | python3 -c 'import json,sys;r=next((x for x in json.load(sys.stdin)["runs"] if x["id"]==sys.argv[1]),None);print(r["state"] if r else "")' "$upgrade_retention_run")"
+   case "$retention_state" in passed) break;; failed|interrupted) printf '%s\n' "$response" >&2; exit 1;; esac
+   sleep 2
+  done
+  test "$retention_state" = passed
+  call "$api/backup/jobs/$upgrade_retention_job/retention" |
+   python3 -c 'import json,sys;r=next(x for x in json.load(sys.stdin)["runs"] if x["id"]==sys.argv[1]);assert r["state"]=="passed" and r["planned_delete"]==1 and r["deleted_count"]==1,r;assert any(i["snapshot_id"]==sys.argv[2] and i["state"]=="done" for i in r["items"]),r' "$upgrade_retention_run" "$upgrade_retention_deleted"
+  call "$api/backup/snapshots?source_id=$upgrade_retention_source" |
+   python3 -c 'import json,sys;s=json.load(sys.stdin)["snapshots"];assert [x["id"] for x in s]==[sys.argv[1]],s' "$upgrade_retention_kept"
+  call "$api/backup/storages/primary/checks" |
+   python3 -c 'import json,sys;p=json.load(sys.stdin).get("prunes",[]);assert not any(x["state"]=="passed" for x in p),p'
+  upgrade_restore_check="$(call -X POST "$api/backup/snapshots/$upgrade_retention_kept/restore-checks" | id_of)"
+  check_state=""
+  for i in $(seq 1 90); do
+   response="$(call "$api/backup/snapshots/$upgrade_retention_kept/restore-checks")"
+   check_state="$(printf '%s' "$response" | python3 -c 'import json,sys;r=next((x for x in json.load(sys.stdin)["runs"] if x["id"]==sys.argv[1]),None);print(r["state"] if r else "")' "$upgrade_restore_check")"
+   case "$check_state" in passed) break;; failed|interrupted) printf '%s\n' "$response" >&2; exit 1;; esac
+   sleep 2
+  done
+  test "$check_state" = passed
+ fi
  key_before="$(sudo sha256sum /var/lib/backuphub/master.key)"
  sudo dpkg -i "$BACKUPHUB_UPGRADE_DEB"
  for i in $(seq 1 60); do
@@ -127,11 +173,65 @@ if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
  test "$key_before" = "$(sudo sha256sum /var/lib/backuphub/master.key)"
  call "$api/system/identity" | python3 -c 'import json,sys;assert json.load(sys.stdin)["schema_version"]==18'
  call "$api/backup/storages/mounts" | python3 -c 'import json,sys;assert isinstance(json.load(sys.stdin)["mounts"],list)'
+ if [ -n "$upgrade_retention_job" ]; then
+  # The migration must keep the old journal/history, leave the deleted
+  # snapshot gone, seed one upgrade prune, and let the service run it.
+  call "$api/backup/journal?type=retention&limit=100" | python3 -c '
+import json,sys
+items=json.load(sys.stdin)["items"]
+r=next((x for x in items if x["id"]==sys.argv[1]),None)
+assert r is not None,r
+assert r["state"]=="passed" and r["planned_delete"]==1 and r["deleted_count"]==1,r
+assert any(i["snapshot_id"]==sys.argv[2] and i["state"]=="done" for i in r.get("items",[])),r
+' "$upgrade_retention_run" "$upgrade_retention_deleted"
+  call "$api/backup/journal?type=backup&limit=100" | python3 -c '
+import json,sys
+items=json.load(sys.stdin)["items"]
+r=next((x for x in items if x["id"]==sys.argv[1]),None)
+assert r is not None,r
+assert r["state"]=="passed" and r.get("snapshot_id")==sys.argv[2] and r.get("snapshot_available") is True,r
+' "$upgrade_backup_run" "$upgrade_retention_kept"
+  call "$api/backup/journal?type=restore&limit=100" | python3 -c '
+import json,sys
+items=json.load(sys.stdin)["items"]
+r=next((x for x in items if x["id"]==sys.argv[1]),None)
+assert r is not None,r
+assert r["state"]=="passed" and r.get("snapshot_id")==sys.argv[2] and r.get("kind")=="restore" and r.get("snapshot_available") is True,r
+' "$upgrade_restore_check" "$upgrade_retention_kept"
+  prune_state=""
+  for i in $(seq 1 120); do
+   response="$(call "$api/backup/journal?type=prune&limit=100")"
+   prune_state="$(printf '%s' "$response" | python3 -c 'import json,sys;r=next((x for x in json.load(sys.stdin)["items"] if x.get("origin")=="upgrade" and x.get("retention_run_id")==sys.argv[1]),None);print(r["state"] if r else "")' "$upgrade_retention_run")"
+   case "$prune_state" in passed) break;; failed|interrupted) printf '%s\n' "$response" >&2; exit 1;; esac
+   sleep 2
+  done
+  test "$prune_state" = passed
+  call "$api/backup/journal?type=prune&limit=100" | python3 -c '
+import json,sys
+items=json.load(sys.stdin)["items"]
+up=[x for x in items if x.get("origin")=="upgrade"]
+assert len(up)==1,up
+p=up[0]
+assert p["state"]=="passed" and p["repository_id"]=="primary" and p.get("retention_run_id")==sys.argv[1],p
+assert p.get("reported_blobs") is not None and p["reported_blobs"]>0 and p.get("reported_size"),p
+' "$upgrade_retention_run"
+  call "$api/backup/jobs/$upgrade_retention_job/retention" | python3 -c '
+import json,sys
+r=next((x for x in json.load(sys.stdin)["runs"] if x["id"]==sys.argv[1]),None)
+assert r is not None,r
+assert r["state"]=="passed" and r["deleted_count"]==1 and r.get("prune_run_id") and r.get("prune_state")=="passed" and r.get("prune_origin")=="upgrade",r
+assert r.get("prune_reported_blobs",0)>0 and r.get("prune_reported_size"),r
+' "$upgrade_retention_run"
+  call "$api/backup/snapshots/$upgrade_retention_kept/download?mode=single&path=payload" | grep -Fx 'retention second'
+  call "$api/backup/snapshots?source_id=$upgrade_retention_source" |
+   python3 -c 'import json,sys;s=json.load(sys.stdin)["snapshots"];assert [x["id"] for x in s]==[sys.argv[1]],s' "$upgrade_retention_kept"
+  echo "Upgrade 0.8.0 -> $expected_version: v17->v18 migration, preserved history and automatic upgrade prune PASS"
+ fi
  for kind in smb sftp; do
   source_id="${old_source[$kind]}"; job_id="${old_job[$kind]}"
   call "$api/backup/snapshots/${old_first[$kind]}/download?mode=single&path=payload" | grep -Fx 'first version'
   call "$api/backup/snapshots/${old_second[$kind]}/download?mode=single&path=payload" | grep -Fx 'second version'
-  # Upgrade from 0.7.4 must keep every snapshot and leave retention disabled (retain-all).
+  # Upgrade from 0.7.x must keep every snapshot and leave retention disabled (retain-all).
   call "$api/backup/jobs/$job_id/retention" | python3 -c 'import json,sys;r=json.load(sys.stdin);assert r["policy"]["enabled"] is False,r;assert r["preview"]["delete"]==[],r'
   call -X POST "$api/backup/sources/$source_id/check" | python3 -c 'import json,sys;assert json.load(sys.stdin)["access_status"]=="ok"'
   sleep 2

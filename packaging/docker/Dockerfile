@@ -24,7 +24,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -o /out/backuphub ./cmd/backuphub
 
 FROM ${RUNTIME_IMAGE}
-ARG VERSION=0.8.0
+ARG VERSION=0.9.0
 ARG BUILD_COMMIT=
 ARG VITE_BUILD_COMMIT=dev
 LABEL org.opencontainers.image.title="BackupHub" \

@@ -44,7 +44,7 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
  }
  const routes={
  '/setup/status':{setup_required:false},'/auth/me':{id:'fixture',username:'fixture',role},
- '/health':{service:'running',version:'0.8.0',build_commit:'fixture-build',backups_available:true,timestamp:'2026-12-14T12:00:00Z'},
+ '/health':{service:'running',version:'0.9.0',build_commit:'fixture-build',backups_available:true,timestamp:'2026-12-14T12:00:00Z'},
  '/system/identity':{instance_uuid:'fixture',schema_version:16,production_ready:false},'/audit':{events:auditEvents},
  '/backup/storages':{storages:[{...storage,status:offline?'unavailable':'available'}]},
  '/backup/snapshot-summary':{sources:[{source_id:source.id,count:1,latest:snapshot}]},
@@ -165,7 +165,7 @@ test('storage creation has its own page, mobile navigation and footer',async({pa
  await expect(page.getByRole('button',{name:source.name,exact:true})).toBeVisible();
  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
  await expect(page.locator('link[rel=icon]')).toHaveAttribute('href','/logo.svg');
- await expect(page.locator('.app-footer')).toContainText('v0.8.0');
+ await expect(page.locator('.app-footer')).toContainText('v0.9.0');
  await expect(page.locator('.app-footer')).toContainText('fixture-buil');
  await expect(page.locator('.app-footer').getByRole('link',{name:'GitHub'})).toHaveAttribute('href','https://github.com/mirivlad/BackupHub');
 });
