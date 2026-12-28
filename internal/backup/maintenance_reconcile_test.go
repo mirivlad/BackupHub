@@ -184,6 +184,55 @@ func restartCountRows(s *Service, ctx context.Context, count *int) error {
 	return s.catalog.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM prune_runs`).Scan(count)
 }
 
+func TestPruneReconciliationPreservesUpgradeOrigin(t *testing.T) {
+	requireIntegrationRestic(t)
+	s := serviceFixture(t)
+	ctx := context.Background()
+	source, job, ids := backupRetentionFixture(t, s, 1)
+	now := time.Now().UTC().UnixMilli()
+	insertDurableRetention(t, s, "upgrade-seeded", job.ID, source.ID, "passed", []struct {
+		snapshotID, state string
+		updatedAt         int64
+	}{{ids[0], "done", now}})
+	if _, err := s.catalog.DB.ExecContext(ctx, `INSERT INTO prune_runs
+		(id,repository_id,trigger,state,created_at,detail,origin,retention_run_id)
+		VALUES('upgrade-prune',?,'manual','queued',?, 'Автоматический prune после обновления с 0.8.0','upgrade','upgrade-seeded')`,
+		PrimaryStorageID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET prune_run_id='upgrade-prune' WHERE id='upgrade-seeded'`); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(ctx, s.catalog, s.vault, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer func() { cancel(); restarted.WaitStopped() }()
+	if err = restarted.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+	prunes := waitPruneRuns(t, restarted, PrimaryStorageID, func(runs []PruneRun) bool {
+		return len(runs) == 1 && runs[0].ID == "upgrade-prune" && runs[0].State == "passed"
+	})
+	if prunes[0].Origin != "upgrade" || prunes[0].RetentionRunID != "upgrade-seeded" ||
+		prunes[0].ReportedBlobs == nil || prunes[0].ReportedSize == nil {
+		t.Fatalf("startup reconciliation rewrote or broke seeded upgrade prune: %+v", prunes[0])
+	}
+	if err = restarted.reconcilePendingPrunes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var origin string
+	if err = restarted.catalog.DB.QueryRowContext(ctx, `SELECT COUNT(*),MIN(origin) FROM prune_runs`).Scan(&count, &origin); err != nil || count != 1 || origin != "upgrade" {
+		t.Fatalf("upgrade prune was duplicated or re-tagged: count=%d origin=%q %v", count, origin, err)
+	}
+	linked, err := restarted.loadRetentionRun(ctx, s.catalog.DB, "upgrade-seeded")
+	if err != nil || linked.PruneRunID != "upgrade-prune" || linked.PruneOrigin != "upgrade" || linked.PruneState != "passed" {
+		t.Fatalf("seeded retention link lost after cleanup: %+v %v", linked, err)
+	}
+}
+
 func TestPruneReconciliationPeriodicSharedRepositoriesAndPartialDeletions(t *testing.T) {
 	requireIntegrationRestic(t)
 	s := serviceFixture(t)

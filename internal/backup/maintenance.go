@@ -141,9 +141,12 @@ func ensurePendingPruneTx(ctx context.Context, tx *sql.Tx, repositoryID, retenti
 	} else if err != nil {
 		return "", false, false, err
 	} else {
-		result, updateErr := tx.ExecContext(ctx, `UPDATE prune_runs SET origin='retention',
+		// Preserve the migration origin: a queued cleanup seeded by the v17->v18
+		// upgrade must stay origin='upgrade' when startup reconciliation reuses
+		// it. Only fill a missing retention link or re-tag other open cleanups.
+		result, updateErr := tx.ExecContext(ctx, `UPDATE prune_runs SET origin=CASE WHEN origin='upgrade' THEN origin ELSE 'retention' END,
 			retention_run_id=COALESCE(retention_run_id,?)
-			WHERE id=? AND (origin<>'retention' OR retention_run_id IS NULL)`, retentionRunID, pruneID)
+			WHERE id=? AND (origin NOT IN ('retention','upgrade') OR retention_run_id IS NULL)`, retentionRunID, pruneID)
 		if updateErr != nil {
 			return "", false, false, updateErr
 		}
