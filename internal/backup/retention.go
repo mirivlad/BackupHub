@@ -42,12 +42,13 @@ type JobRetention struct {
 }
 
 type RetentionPreviewItem struct {
-	SnapshotID   string `json:"snapshot_id"`
-	CommittedAt  string `json:"committed_at"`
-	Verification string `json:"verification"`
-	Pinned       bool   `json:"pinned"`
-	Action       string `json:"action"`
-	Reason       string `json:"reason"`
+	SnapshotID   string   `json:"snapshot_id"`
+	CommittedAt  string   `json:"committed_at"`
+	Verification string   `json:"verification"`
+	Pinned       bool     `json:"pinned"`
+	Action       string   `json:"action"`
+	Reason       string   `json:"reason"`
+	Reasons      []string `json:"reasons,omitempty"`
 }
 
 type RetentionPreview struct {
@@ -172,10 +173,6 @@ func normalizeRetentionPolicy(in JobRetention, fallbackTimezone string) (JobRete
 		in.MinAgeDays < 0 || in.MinAgeDays > 36500 ||
 		in.ScheduleIntervalHours < 0 || in.ScheduleIntervalHours > 8760 {
 		return in, fmt.Errorf("%w: значение вне допустимого диапазона", ErrRetentionInvalid)
-	}
-	if in.Enabled && in.KeepLast == 0 && in.DailyDays == 0 && in.WeeklyWeeks == 0 &&
-		in.MonthlyMonths == 0 && in.YearlyYears == 0 && in.MinAgeDays == 0 {
-		return in, fmt.Errorf("%w: укажите хотя бы одно правило хранения", ErrRetentionInvalid)
 	}
 	return in, nil
 }
@@ -327,47 +324,28 @@ func (s *Service) buildRetentionPlan(ctx context.Context, q retentionQueryer, jo
 	for _, id := range result.Keep {
 		keepSet[id] = true
 	}
-	newest := ""
-	newestVerified := ""
-	if len(usable) > 0 {
-		newest = usable[0].SnapshotID
-		for _, item := range usable {
-			if item.Verified {
-				newestVerified = item.SnapshotID
-				break
-			}
-		}
-	}
 	for _, item := range usable {
 		action := "delete"
 		if keepSet[item.SnapshotID] {
 			action = "keep"
 		}
-		reason := "Удаляется по политике хранения"
-		switch {
-		case !policy.Enabled:
-			reason = "Режим без удаления: снимок сохраняется"
-		case !validResticID(item.ResticID) || !validResticID(item.MarkerID):
-			reason = "Некорректный манифест: автоматическое удаление запрещено"
-		case item.Pinned:
-			reason = "Снимок закреплён"
-		case action == "keep" && item.SnapshotID == newest:
-			reason = "Последний снимок"
-		case action == "keep" && item.SnapshotID == newestVerified:
-			reason = "Последний проверенный снимок"
-		case action == "keep":
-			reason = "Сохранение по правилам политики"
-		}
 		previewItem := RetentionPreviewItem{
 			SnapshotID: item.SnapshotID, CommittedAt: item.CommittedAt, Verification: item.Verification,
-			Pinned: item.Pinned, Action: action, Reason: reason,
+			Pinned: item.Pinned, Action: action,
 		}
 		if action == "delete" {
+			previewItem.Reason = "Удаляется по политике хранения"
 			plan.Preview.Delete = append(plan.Preview.Delete, previewItem)
 			plan.Delete = append(plan.Delete, item)
-		} else {
-			plan.Preview.Keep = append(plan.Preview.Keep, previewItem)
+			continue
 		}
+		reasons := retentionRuleReasons(result.Rules[item.SnapshotID], item, policy)
+		if len(reasons) == 0 {
+			reasons = []string{"Снимок защищён правилами безопасного удаления"}
+		}
+		previewItem.Reasons = reasons
+		previewItem.Reason = strings.Join(reasons, "; ")
+		plan.Preview.Keep = append(plan.Preview.Keep, previewItem)
 	}
 	for _, item := range partial {
 		plan.Preview.Delete = append(plan.Preview.Delete, RetentionPreviewItem{
@@ -378,6 +356,79 @@ func (s *Service) buildRetentionPlan(ctx context.Context, q retentionQueryer, jo
 		plan.Delete = append(plan.Delete, item)
 	}
 	return plan, nil
+}
+
+var retentionMonthNames = [...]string{
+	"январь", "февраль", "март", "апрель", "май", "июнь",
+	"июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь",
+}
+
+func retentionRuleReasons(rules []domain.RetentionRule, item retentionCandidate, policy JobRetention) []string {
+	reasons := make([]string, 0, len(rules))
+	appendUnique := func(text string) {
+		for _, existing := range reasons {
+			if existing == text {
+				return
+			}
+		}
+		reasons = append(reasons, text)
+	}
+	for _, rule := range rules {
+		switch rule.Kind {
+		case domain.RuleRetainAll:
+			appendUnique("Режим без удаления: снимок сохраняется")
+		case domain.RuleHeld:
+			if item.Pinned {
+				appendUnique("Снимок закреплён")
+			}
+			if !validResticID(item.ResticID) || !validResticID(item.MarkerID) {
+				appendUnique("Некорректный манифест: автоматическое удаление запрещено")
+			}
+		case domain.RuleMinAge:
+			appendUnique(fmt.Sprintf("Снимок моложе минимального возраста (%d дн.)", policy.MinAgeDays))
+		case domain.RuleCurrent:
+			appendUnique("Актуальная последняя успешно проверенная копия")
+		case domain.RuleNewest:
+			appendUnique("Последний снимок задания")
+		case domain.RuleKeepLast:
+			appendUnique(fmt.Sprintf("Дополнительный последний снимок (%d из %d)", rule.Ordinal, policy.KeepLast))
+		case domain.RuleDaily:
+			appendUnique("Ежедневный снимок за " + formatRetentionDate(rule.Period))
+		case domain.RuleWeekly:
+			appendUnique(formatRetentionWeekReason(rule.Period))
+		case domain.RuleMonthly:
+			appendUnique("Ежемесячный снимок за " + formatRetentionMonth(rule.Period))
+		case domain.RuleYearly:
+			appendUnique("Ежегодный снимок за " + rule.Period)
+		}
+	}
+	return reasons
+}
+
+func formatRetentionDate(period string) string {
+	parsed, err := time.Parse("2006-01-02", period)
+	if err != nil {
+		return period
+	}
+	return parsed.Format("02.01.2006")
+}
+
+func formatRetentionWeekReason(period string) string {
+	start, err := time.Parse("2006-01-02", period)
+	if err != nil {
+		return "Еженедельный снимок за " + period
+	}
+	end := start.AddDate(0, 0, 6)
+	isoYear, isoWeek := start.ISOWeek()
+	return fmt.Sprintf("Еженедельный снимок: неделя %04d-W%02d (%s–%s)", isoYear, isoWeek, start.Format("02.01.2006"), end.Format("02.01.2006"))
+}
+
+func formatRetentionMonth(period string) string {
+	parsed, err := time.Parse("2006-01", period)
+	if err != nil {
+		return period
+	}
+	return fmt.Sprintf("%s %d", retentionMonthNames[parsed.Month()-1], parsed.Year())
 }
 
 func (s *Service) PreviewJobRetention(ctx context.Context, jobID string, requested *JobRetention) (RetentionPreview, error) {
@@ -859,7 +910,7 @@ func storageSpaceWarning(free, total uint64) string {
 	if len(warnings) == 0 {
 		return ""
 	}
-	return "Внимание: " + strings.Join(warnings, ", ") + ". Выполните ротацию и отдельный prune после проверки."
+	return "Внимание: " + strings.Join(warnings, ", ") + ". Проверьте политику хранения и выполните ротацию; после удаления снимков BackupHub автоматически поставит prune, либо запустите отдельный prune при необходимости."
 }
 
 func (s *Service) storageSpaceWarning(ctx context.Context, repositoryID string) (string, error) {

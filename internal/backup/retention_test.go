@@ -141,11 +141,15 @@ func TestRetentionRotationProtectsPinnedSchedulesPruneAndRestores(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(preview.Delete) != 2 || len(preview.Keep) != 1 || preview.Keep[0].SnapshotID != ids[2] {
+	if len(preview.Delete) != 1 || len(preview.Keep) != 2 || preview.Keep[0].SnapshotID != ids[2] || preview.Keep[1].SnapshotID != ids[1] || preview.Delete[0].SnapshotID != ids[0] {
 		t.Fatalf("unexpected exact preview before enable: %+v", preview)
 	}
-	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 0, Timezone: "UTC"}); !errors.Is(err, ErrRetentionInvalid) {
-		t.Fatalf("enabled empty policy accepted: %v", err)
+	zeroStatus, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"})
+	if err != nil {
+		t.Fatalf("explicit all-zero policy rejected: %v", err)
+	}
+	if len(zeroStatus.Preview.Keep) != 1 || zeroStatus.Preview.Keep[0].SnapshotID != ids[2] || len(zeroStatus.Preview.Delete) != 2 {
+		t.Fatalf("unexpected all-zero preview: %+v", zeroStatus.Preview)
 	}
 	release, locked := s.tryRepositoryWork(PrimaryStorageID)
 	if !locked {
@@ -355,7 +359,7 @@ func TestRetentionIsolatesSharedRepositoryJobsAndExternalSnapshots(t *testing.T)
 		t.Fatalf("missing incomplete snapshot ID in %s", raw)
 	}
 
-	if _, err = s.SetJobRetention(ctx, jobA.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err = s.SetJobRetention(ctx, jobA.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.QueueJobRetention(ctx, jobA.ID); err != nil {
@@ -432,7 +436,7 @@ func TestRetentionContinuesIdempotentlyAfterPartialResticFailure(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(bin, "restic"), []byte(wrapper), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	first, err := s.QueueJobRetention(ctx, job.ID)
@@ -562,7 +566,7 @@ func TestRetentionOwnershipIsolationForSameSourceAndLegacySnapshots(t *testing.T
 	if _, err = s.repo.run(ctx, nil, "forget", markerFor(idB), markerFor(idsA[0])); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.SetJobRetention(ctx, jobA.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err = s.SetJobRetention(ctx, jobA.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	status, err := s.JobRetentionStatus(ctx, jobA.ID)
@@ -626,7 +630,7 @@ func TestPartialDeletionPinConflictAndCrashRecoveryWithChangedPolicy(t *testing.
 		}
 	}()
 	source, job, ids := backupRetentionFixture(t, s, 3)
-	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	queued, err := s.QueueJobRetention(ctx, job.ID)
@@ -808,7 +812,7 @@ func TestQueuedRetentionCompletesStartedDeletionAfterJobDestinationChange(t *tes
 		}
 	}()
 	source, job, ids := backupRetentionFixture(t, s, 2)
-	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	queued, err := s.QueueJobRetention(ctx, job.ID)
@@ -895,7 +899,7 @@ func TestPinnedSnapshotWithMissingObjectIsNotDeleted(t *testing.T) {
 	if _, err := s.repo.run(ctx, nil, "forget", markerID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	status, err := s.JobRetentionStatus(ctx, job.ID)
@@ -1016,5 +1020,237 @@ func TestStorageSpaceWarningBoundaries(t *testing.T) {
 	}
 	if got := storageSpaceWarning(512<<20, 100<<30); !strings.Contains(got, "менее 1 ГиБ") {
 		t.Fatalf("small free space not reported: %q", got)
+	}
+}
+
+func previewItemTexts(item RetentionPreviewItem) string {
+	return item.Reason + " | " + strings.Join(item.Reasons, " | ")
+}
+
+func TestRetentionPreviewExplainsAllMatchedRulesWithoutSideEffects(t *testing.T) {
+	requireIntegrationRestic(t)
+	s := serviceFixture(t)
+	ctx := context.Background()
+	source, job, ids := backupRetentionFixture(t, s, 3)
+	location, err := time.LoadLocation("Asia/Irkutsk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowLocal := time.Now().In(location)
+	dayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, location)
+	stamps := map[string]time.Time{
+		ids[2]: dayStart.AddDate(0, 0, -1).Add(12 * time.Hour),
+		ids[1]: dayStart.AddDate(0, 0, -2).Add(12 * time.Hour),
+		ids[0]: dayStart.AddDate(0, 0, -3).Add(12 * time.Hour),
+	}
+	for id, at := range stamps {
+		if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE file_snapshots SET committed_at=? WHERE snapshot_id=?`, at.UTC().Format(time.RFC3339Nano), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = s.SetSnapshotPinned(ctx, ids[1], true); err != nil {
+		t.Fatal(err)
+	}
+	beforeSnapshots, err := s.ListSnapshots(ctx, source.ID)
+	if err != nil || len(beforeSnapshots) != 3 {
+		t.Fatalf("snapshot fixture: %+v %v", beforeSnapshots, err)
+	}
+	beforeRestic := resticSnapshotSet(t, s.repo)
+	preview, err := s.PreviewJobRetention(ctx, job.ID, &JobRetention{
+		Enabled: true, KeepLast: 1, DailyDays: 1, Timezone: "Asia/Irkutsk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepItems := map[string]RetentionPreviewItem{}
+	for _, item := range preview.Keep {
+		keepItems[item.SnapshotID] = item
+	}
+	if len(keepItems) != 2 || len(preview.Delete) != 1 || preview.Delete[0].SnapshotID != ids[0] {
+		t.Fatalf("unexpected preview plan: %+v", preview)
+	}
+	currentText := previewItemTexts(keepItems[ids[2]])
+	if !strings.Contains(currentText, "Актуальная последняя успешно проверенная копия") ||
+		!strings.Contains(currentText, "Ежедневный снимок за "+dayStart.AddDate(0, 0, -1).Format("02.01.2006")) {
+		t.Fatalf("current snapshot rules missing: %q", currentText)
+	}
+	pinnedText := previewItemTexts(keepItems[ids[1]])
+	if !strings.Contains(pinnedText, "Снимок закреплён") ||
+		!strings.Contains(pinnedText, "Дополнительный последний снимок (1 из 1)") {
+		t.Fatalf("all applicable rules for pinned snapshot missing: %q", pinnedText)
+	}
+	if len(keepItems[ids[1]].Reasons) < 2 {
+		t.Fatalf("structured reasons missing: %+v", keepItems[ids[1]])
+	}
+	var policies, runs, items int
+	if err = s.catalog.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM job_retention_policies WHERE job_id=?`, job.ID).Scan(&policies); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.catalog.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM retention_runs WHERE job_id=?`, job.ID).Scan(&runs); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.catalog.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM retention_items`).Scan(&items); err != nil {
+		t.Fatal(err)
+	}
+	if policies != 0 || runs != 0 || items != 0 {
+		t.Fatalf("preview persisted policy or retention state: policies=%d runs=%d items=%d", policies, runs, items)
+	}
+	afterSnapshots, err := s.ListSnapshots(ctx, source.ID)
+	if err != nil || len(afterSnapshots) != 3 {
+		t.Fatalf("preview changed snapshots: %+v %v", afterSnapshots, err)
+	}
+	afterRestic := resticSnapshotSet(t, s.repo)
+	if len(afterRestic) != len(beforeRestic) {
+		t.Fatalf("preview changed Restic snapshots: before=%d after=%d", len(beforeRestic), len(afterRestic))
+	}
+}
+
+func TestRetentionStoredOldPolicyIsPreservedAndUsesNewSemantics(t *testing.T) {
+	requireIntegrationRestic(t)
+	s := serviceFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source, job, ids := backupRetentionFixture(t, s, 3)
+	location, err := time.LoadLocation("Asia/Irkutsk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowLocal := time.Now().In(location)
+	dayStart := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, location)
+	for index, id := range ids {
+		at := dayStart.AddDate(0, 0, -(3 - index)).Add(12 * time.Hour)
+		if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE file_snapshots SET committed_at=? WHERE snapshot_id=?`, at.UTC().Format(time.RFC3339Nano), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	future := time.Now().UTC().Add(48 * time.Hour).Truncate(time.Millisecond)
+	updated := "2026-01-02T03:04:05Z"
+	if _, err = s.catalog.DB.ExecContext(ctx, `INSERT INTO job_retention_policies
+		(job_id,enabled,keep_last,daily_days,weekly_weeks,monthly_months,yearly_years,min_age_days,timezone,schedule_interval_hours,next_run,updated_at)
+		VALUES(?,1,1,0,0,0,0,0,'Asia/Irkutsk',24,?,?)`, job.ID, future.UnixMilli(), updated); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(ctx, s.catalog, s.vault, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = restarted.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	cancel()
+	restarted.WaitStopped()
+	checkCtx := context.Background()
+
+	var enabled, keepLast, daily, weekly, monthly, yearly, minAge, interval int
+	var timezone, storedUpdated string
+	var nextRun int64
+	if err = restarted.catalog.DB.QueryRowContext(checkCtx, `SELECT enabled,keep_last,daily_days,weekly_weeks,monthly_months,yearly_years,min_age_days,timezone,schedule_interval_hours,next_run,updated_at
+		FROM job_retention_policies WHERE job_id=?`, job.ID).Scan(
+		&enabled, &keepLast, &daily, &weekly, &monthly, &yearly, &minAge, &timezone, &interval, &nextRun, &storedUpdated); err != nil {
+		t.Fatal(err)
+	}
+	if enabled != 1 || keepLast != 1 || daily != 0 || weekly != 0 || monthly != 0 || yearly != 0 || minAge != 0 ||
+		timezone != "Asia/Irkutsk" || interval != 24 || nextRun != future.UnixMilli() || storedUpdated != updated {
+		t.Fatalf("stored policy was changed during restart: enabled=%d keep=%d tz=%s interval=%d next=%d updated=%s",
+			enabled, keepLast, timezone, interval, nextRun, storedUpdated)
+	}
+	var runCount int
+	if err = restarted.catalog.DB.QueryRowContext(checkCtx, `SELECT COUNT(*) FROM retention_runs WHERE job_id=?`, job.ID).Scan(&runCount); err != nil || runCount != 0 {
+		t.Fatalf("upgrade started unscheduled retention: count=%d err=%v", runCount, err)
+	}
+	status, err := restarted.JobRetentionStatus(checkCtx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Policy.KeepLast != 1 || status.Policy.Timezone != "Asia/Irkutsk" || status.NextRun == nil || !status.NextRun.Equal(future) {
+		t.Fatalf("stored settings changed in status: %+v", status)
+	}
+	if len(status.Preview.Keep) != 2 || len(status.Preview.Delete) != 1 {
+		t.Fatalf("new semantics were not applied to stored keep_last=1: %+v", status.Preview)
+	}
+	keep := map[string]bool{}
+	for _, item := range status.Preview.Keep {
+		keep[item.SnapshotID] = true
+	}
+	if !keep[ids[2]] || !keep[ids[1]] {
+		t.Fatalf("unexpected kept snapshots under stored policy: %+v", status.Preview)
+	}
+	remaining, err := restarted.ListSnapshots(checkCtx, source.ID)
+	if err != nil || len(remaining) != 3 {
+		t.Fatalf("status/preview changed existing snapshots: %+v %v", remaining, err)
+	}
+}
+
+func snapshotItemSet(items []RetentionItem) map[string]bool {
+	out := map[string]bool{}
+	for _, item := range items {
+		out[item.SnapshotID] = true
+	}
+	return out
+}
+
+func previewDeleteSet(items []RetentionPreviewItem) map[string]bool {
+	out := map[string]bool{}
+	for _, item := range items {
+		out[item.SnapshotID] = true
+	}
+	return out
+}
+
+func TestRetentionPreviewManualAndScheduledSharePlan(t *testing.T) {
+	requireIntegrationRestic(t)
+	s := serviceFixture(t)
+	ctx := context.Background()
+	_, job, _ := backupRetentionFixture(t, s, 3)
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{
+		Enabled: true, KeepLast: 1, Timezone: "UTC", ScheduleIntervalHours: 24,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := s.PreviewJobRetention(ctx, job.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.Delete) != 1 {
+		t.Fatalf("unexpected preview delete plan: %+v", preview)
+	}
+	previewDelete := previewDeleteSet(preview.Delete)
+	manual, err := s.QueueJobRetention(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manual.Trigger != "manual" || len(manual.Items) != 1 || !previewDelete[manual.Items[0].SnapshotID] {
+		t.Fatalf("manual plan differs from preview: preview=%v run=%+v", previewDelete, manual)
+	}
+	if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE retention_runs SET state='passed',finished_at=? WHERE id=?`,
+		time.Now().UnixMilli(), manual.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.catalog.DB.ExecContext(ctx, `UPDATE job_retention_policies SET next_run=1 WHERE job_id=?`, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.enqueueScheduledRetention(ctx, job.ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.retentionRuns(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scheduled *RetentionRun
+	for index := range runs {
+		if runs[index].Trigger == "scheduled" {
+			scheduled = &runs[index]
+			break
+		}
+	}
+	if scheduled == nil {
+		t.Fatalf("scheduled retention was not queued: %+v", runs)
+	}
+	if len(scheduled.Items) != 1 || !previewDelete[scheduled.Items[0].SnapshotID] {
+		t.Fatalf("scheduled plan differs from preview/manual: preview=%v run=%+v", previewDelete, scheduled)
+	}
+	if items := snapshotItemSet(manual.Items); len(items) != len(scheduled.Items) || !items[scheduled.Items[0].SnapshotID] {
+		t.Fatalf("manual and scheduled item sets differ: %+v %+v", manual.Items, scheduled.Items)
 	}
 }

@@ -76,7 +76,7 @@
  function pruneLabel(state:string,retry?:boolean){if(state==='failed'&&retry)return 'Ошибка · ожидает повтора';return ({queued:'В очереди',running:'Выполняется',passed:'Завершено',failed:'Ошибка',interrupted:'Прервано'} as Record<string,string>)[state]??state;}
  function pruneTone(state:string){return state==='passed'?'good-state':state==='queued'||state==='running'?'info-state':'warn-state';}
  function pruneDate(value:string){return new Date(value).toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});}
- function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){if(blobs===null||blobs===undefined||!size)return 'Restic total prune: неизвестно';return 'Restic total prune: '+new Intl.NumberFormat('ru-RU').format(blobs)+' блобов / '+size;}
+ function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){if(blobs===null||blobs===undefined||!size)return 'Restic prune: объём обработанных данных неизвестен';return 'Restic prune: обработано '+new Intl.NumberFormat('ru-RU').format(blobs)+' блобов / '+size+' (логический объём, не гарантирует освобождение места на диске)';}
  function pruneOrigin(run:PruneRun){if(run.origin==='retention')return 'Автоматически после ротации';if(run.origin==='upgrade')return 'Автоматически после обновления с 0.8.0';return 'Вручную';}
 
  onMount(() => {
@@ -125,13 +125,13 @@
  {#if data}<VerificationHistory runs={data.runs}/>{:else if loading}<p class="secondary">Загрузка проверок…</p>{/if}
  <div class="prune-panel">
   <h3>Освобождение места · prune</h3>
-  <p class="secondary">Restic prune выполняется отдельно от ротации и проверок. Он удаляет только неиспользуемые данные репозитория; перед запуском убедитесь, что свободного места достаточно для временных файлов Restic.</p>
+  <p class="secondary">Restic prune удаляет неиспользуемые данные репозитория. BackupHub автоматически ставит его после ротации, которая удалила снимки; отдельный ручной запуск ниже нужен для обслуживания вне ротации и требует эксклюзивной блокировки. Живые снимки не удаляются; перед запуском убедитесь, что свободного места достаточно для временных файлов Restic.</p>
   {#if canConfigure}<div class="heading-actions"><button class="outline" type="button" disabled={!data||busy||!!data.prunes?.some(run=>run.state==='queued'||run.state==='running')} onclick={()=>void queuePrune()}>Запустить prune</button></div>{/if}
   {#if data?.prunes?.length}
    <ul class="prune-runs">
     {#each data.prunes as run(run.id)}
      <li>
-      <div class="prune-run"><strong>{pruneDate(run.started_at??run.created_at)}</strong><span class={'check-badge '+pruneTone(run.state)}>{pruneLabel(run.state,run.retry_pending)}</span><small>{pruneOrigin(run)}{#if run.attempts&&run.attempts>1} · попыток {run.attempts}{/if} · <span title="Логический объём данных, обработанных prune по отчёту Restic; не гарантирует освобождение места на диске">{pruneReportLabel(run.reported_blobs,run.reported_size)}</span></small></div>
+      <div class="prune-run"><strong>{pruneDate(run.started_at??run.created_at)}</strong><span class={'check-badge '+pruneTone(run.state)}>{pruneLabel(run.state,run.retry_pending)}</span><small>{pruneOrigin(run)}{#if run.attempts&&run.attempts>1} · попыток {run.attempts}{/if} · <span title="Показатели Restic prune — логический объём данных, обработанных prune; не означает освобождённое место на диске">{pruneReportLabel(run.reported_blobs,run.reported_size)}</span></small></div>
       {#if run.next_attempt_at}<small class="subline">Следующий повтор: {pruneDate(run.next_attempt_at)}</small>{/if}
       {#if run.detail}<details open={run.state==='failed'}><summary>Подробности</summary><pre>{run.detail}</pre></details>{/if}
       {#if run.notes}<details><summary>Ожидания, повторы и unlock</summary><pre>{run.notes}</pre></details>{/if}

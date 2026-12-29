@@ -140,8 +140,8 @@
  }
  const byteNumber=new Intl.NumberFormat('ru-RU');
  function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){
-  if(blobs===null||blobs===undefined||!size)return 'Restic total prune: неизвестно';
-  return 'Restic total prune: '+byteNumber.format(blobs)+' блобов / '+size;
+  if(blobs===null||blobs===undefined||!size)return 'Restic prune: объём обработанных данных неизвестен';
+  return 'Restic prune: обработано '+byteNumber.format(blobs)+' блобов / '+size+' (логический объём, не гарантирует освобождение места на диске)';
  }
  function filterChanged(){applyFilters();}
  onMount(()=>{
@@ -198,12 +198,12 @@
        {/if}
        {#if item.prune_run_id}
         <div class="linked-maintenance">
-         <small title="Показатель Restic total prune — логический объём данных, обработанных prune; не гарантирует освобождение места на диске">Очистка (prune): <strong>{pruneStateLabel(item.prune_state??'')}</strong> · {pruneReportLabel(item.prune_reported_blobs,item.prune_reported_size)}{#if item.prune_attempts&&item.prune_attempts>1} · попыток {item.prune_attempts}{/if}</small>
+         <small title="Показатели Restic prune — логический объём данных, обработанных prune; не означает освобождённое место на диске">Очистка (prune): <strong>{pruneStateLabel(item.prune_state??'')}</strong> · {pruneReportLabel(item.prune_reported_blobs,item.prune_reported_size)}{#if item.prune_attempts&&item.prune_attempts>1} · попыток {item.prune_attempts}{/if}</small>
          {#if item.repository_id && storages.some(storage=>storage.id===item.repository_id)}<button class="text-button" type="button" onclick={()=>navigatePath('/storages/'+encodeURIComponent(item.repository_id!)+'/checks')}>Проверки хранилища</button>{/if}
         </div>
        {/if}
       {:else if item.type==='prune'}
-       <span class="metric-line" title="Логический объём данных, обработанных prune по отчёту Restic; не гарантирует освобождение места на диске"><strong>{pruneReportLabel(item.reported_blobs,item.reported_size)}</strong></span>
+       <span class="metric-line" title="Показатели Restic prune — логический объём данных, обработанных prune; не означает освобождённое место на диске"><strong>{pruneReportLabel(item.reported_blobs,item.reported_size)}</strong></span>
        {#if item.detail}<p class="run-detail-text">{item.detail}</p>{/if}
        {#if item.retention_run_id}
         <small class="subline">Связана с ротацией <code title={item.retention_run_id}>{item.retention_run_id.slice(0,12)}</code>{#if item.retention_job_id && jobs.some(job=>job.id===item.retention_job_id)} <button class="text-button" type="button" onclick={()=>navigatePath('/jobs/'+encodeURIComponent(item.retention_job_id!)+'/retention')}>Политика хранения</button>{:else if item.retention_job_id} · задание <code title={item.retention_job_id}>{item.retention_job_id}</code>{/if}</small>

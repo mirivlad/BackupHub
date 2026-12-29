@@ -54,7 +54,7 @@ func TestAutomaticPruneAfterRetentionRetriesDurablyAcrossRestart(t *testing.T) {
 	s := serviceFixture(t)
 	ctx := context.Background()
 	source, job, ids := backupRetentionFixture(t, s, 3)
-	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(privateDir(t), "prune-failed")
@@ -145,7 +145,7 @@ func TestAutomaticPruneWaitsForUnfinishedDeletionChain(t *testing.T) {
 	s := serviceFixture(t)
 	ctx := context.Background()
 	source, job, ids := backupRetentionFixture(t, s, 3)
-	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	counter := filepath.Join(privateDir(t), "forget-count")
@@ -245,7 +245,7 @@ func TestExecutionJournalUnifiedFiltersSortingAndPagination(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	source, job, ids := backupRetentionFixture(t, s, 3)
 	start := time.Now().UTC().Add(-time.Minute)
-	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	queued, err := s.QueueJobRetention(ctx, job.ID)
@@ -436,7 +436,7 @@ func TestStaleAndActiveResticLocksAcrossRetentionPruneAndRepositories(t *testing
 	defer cancel()
 	source, job, ids := backupRetentionFixture(t, s, 2)
 	seedLockFixture(t, ctx, s.repo)
-	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	// A second repository remains usable while primary is locked by a live
@@ -621,7 +621,7 @@ func TestPasswordlessAutomaticPruneAndStaleLock(t *testing.T) {
 		t.Fatalf("passwordless snapshots missing: %+v %v", snaps, err)
 	}
 	keptID := snaps[0].ID
-	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	repo, err := s.repositoryFor(ctx, storage.ID)

@@ -917,10 +917,10 @@ func (s *Service) executePrune(parent context.Context, runID string) {
 	}
 	reportedBlobs, reportedSize := parseResticPruneReport(output)
 	var blobsArg, sizeArg any
-	reportNote := "Показатели Restic (total prune) недоступны: неизвестно."
+	reportNote := "Restic не сообщил объём обработанных prune данных: неизвестно."
 	if reportedBlobs != nil && reportedSize != nil {
 		blobsArg, sizeArg = *reportedBlobs, *reportedSize
-		reportNote = fmt.Sprintf("Restic сообщил (total prune): %d блобов / %s — логический объём данных, обработанных prune; это не гарантирует освобождение места на диске.", *reportedBlobs, *reportedSize)
+		reportNote = fmt.Sprintf("Restic prune: обработано %d блобов / %s — логический объём данных, обработанных prune; это не гарантирует освобождение места на диске.", *reportedBlobs, *reportedSize)
 	}
 	detail := "Restic prune завершён без ошибок. " + reportNote
 	finishWithBackground("passed", detail, false, nil, blobsArg, sizeArg)
