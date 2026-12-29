@@ -1,6 +1,6 @@
-# BackupHub Debian package (v0.9.0, schema v18)
+# BackupHub Debian package (v0.9.1, schema v18)
 
-`sudo apt install ./backuphub_0.9.0_amd64.deb` creates the
+`sudo apt install ./backuphub_0.9.1_amd64.deb` creates the
 dedicated unprivileged system user `backuphub`, initializes state under
 `/var/lib/backuphub`, installs the Go daemon, Svelte UI, an HTTPS service and
 a **separate** root-owned socket-activated `backuphub-storage` helper. Neither
@@ -20,31 +20,37 @@ in the browser. Then browse `https://backup-host:8443/`. The initial
 certificate is self-signed; replace it with trusted TLS or a well-configured
 Nginx reverse proxy.
 
-## Upgrade from v0.8.0 (and older 0.7.x)
+## Upgrade from v0.9.0 (and older 0.8.x / 0.7.x)
 
 Export an [offline recovery kit](../../docs/recovery.md), finish active jobs and
 install the new package with apt. Existing sources retain their capture mode,
 paths and credentials; see the [direct-mount guide](../../docs/remote-mount.md).
 CIFS and SSHFS are mandatory package dependencies.
 
-For v0.8.0 the catalog migrates from schema v17 to **v18** in one transaction.
-All existing snapshots, snapshots' files, jobs, schedules, keys, check and
-restore history, retention history and policies are preserved. Completed
-deletions without a later successful prune receive one queued automatic prune
-per repository, which the service runs after startup; policies remain
-unchanged. The migration validates foreign keys before commit and rolls back
-if integrity is violated. Older v0.7.x catalogs first receive the previous
-migrations (including v17 with retention disabled by default), then v18;
-their retention policies stay disabled (retain-all) until explicitly enabled.
-Release CI exercises real upgrades from published 0.7.2, 0.7.3, 0.7.4 and
-0.8.0 packages; the 0.8.0 upgrade additionally verifies v17 → v18 migration,
-preserved history and automatic cleanup of previously deleted snapshots.
+For v0.9.0 the catalog stays at schema v18: snapshots, jobs, schedules, keys,
+check and restore history, retention history, policies and schedule settings
+are preserved without recalculation. The clarified retention semantics apply
+on the next preview or routine rotation; no unscheduled rotation starts on
+upgrade. For older catalogs, the database migrates to **v18** in one
+transaction. All existing snapshots, snapshots' files, jobs, schedules, keys,
+check and restore history, retention history and policies are preserved.
+Completed deletions without a later successful prune receive one queued
+automatic prune per repository, which the service runs after startup;
+policies remain unchanged. The migration validates foreign keys before commit
+and rolls back if integrity is violated. Older v0.7.x catalogs first receive
+the previous migrations (including v17 with retention disabled by default),
+then v18; their retention policies stay disabled (retain-all) until explicitly
+enabled. Release CI exercises real upgrades from published 0.7.2, 0.7.3,
+0.7.4, 0.8.0 and 0.9.0 packages; the 0.8.0 upgrade additionally verifies
+v17 → v18 migration, preserved history and automatic cleanup of previously
+deleted snapshots.
 
 Existing file-tree snapshots remain eligible for restore checks after migration. After the service restarts, sign
 in, confirm that the expected volumes are available, check the execution
-journal and any automatic cleanup, and configure storage checks/retention as
-needed. Start a metadata check and try a restore check of a historical file
-snapshot. See the [verification runbook](../../docs/verification.md) and
+journal and any automatic cleanup, review existing retention policies in the
+preview, and configure storage checks/retention as needed. Start a metadata
+check and try a restore check of a historical file snapshot. See the
+[verification runbook](../../docs/verification.md) and
 [retention runbook](../../docs/retention.md) for limits and diagnostics. Retain
 the pre-upgrade kit if you may need to return to the older schema: the 0.8.0
 binary refuses to open schema v18.

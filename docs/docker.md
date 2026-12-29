@@ -1,6 +1,6 @@
 # BackupHub в Docker
 
-Официальный образ: `ghcr.io/mirivlad/backuphub`. Теги релиза: `0.9.0`, `v0.9.0` и `latest`.
+Официальный образ: `ghcr.io/mirivlad/backuphub`. Теги релиза: `0.9.1`, `v0.9.1` и `latest`.
 
 ## Быстрый запуск
 
@@ -10,27 +10,27 @@ docker run -d --name backuphub \
   --restart unless-stopped \
   -p 8443:8443 \
   -v backuphub-state:/var/lib/backuphub \
-  ghcr.io/mirivlad/backuphub:0.9.0
+  ghcr.io/mirivlad/backuphub:0.9.1
 ```
 
 При первом запуске создаётся самоподписанный сертификат в `/etc/backuphub` внутри контейнера. Откройте `https://IP-сервера:8443/` и создайте администратора:
 
 ```sh
 docker run --rm -v backuphub-state:/var/lib/backuphub \
-  ghcr.io/mirivlad/backuphub:0.9.0 bootstrap -data-dir /var/lib/backuphub
+  ghcr.io/mirivlad/backuphub:0.9.1 bootstrap -data-dir /var/lib/backuphub
 ```
 
 Для постоянного сертификата смонтируйте `server.crt`/`server.key` и задайте `BACKUPHUB_TLS_CERT`/`BACKUPHUB_TLS_KEY`. Альтернативно используйте `packaging/docker/compose.yaml` как пример Compose/Portainer.
 
 ## Обновление
 
-Сохраните том состояния и ключи (`/var/lib/backuphub/master.key`, `restic.key`), затем замените тег образа и перезапустите контейнер с тем же томом. При переходе с 0.8.0 на 0.9.0 каталог SQLite v17 → v18 мигрирует автоматически в одной транзакции: снимки, политики и история сохраняются, а завершённые удаления без последующего успешного prune получают одну ожидающую задачу очистки на репозиторий, которую служба автоматически выполняет после запуска. При переходе с 0.7.x сначала применяются прежние миграции (включая v17 с выключенной по умолчанию ротацией), затем v18.
+Сохраните том состояния и ключи (`/var/lib/backuphub/master.key`, `restic.key`), затем замените тег образа и перезапустите контейнер с тем же томом. При переходе с 0.9.0 на 0.9.1 схема SQLite остаётся v18, данные, политики и расписания не мигрируют и не пересчитываются; уточнённая семантика правил хранения применяется при следующем предпросмотре и штатной ротации. При переходе с 0.8.0 на 0.9.0 каталог SQLite v17 → v18 мигрирует автоматически в одной транзакции: снимки, политики и история сохраняются, а завершённые удаления без последующего успешного prune получают одну ожидающую задачу очистки на репозиторий, которую служба автоматически выполняет после запуска. При переходе с 0.7.x сначала применяются прежние миграции (включая v17 с выключенной по умолчанию ротацией), затем v18.
 
 ```sh
-docker pull ghcr.io/mirivlad/backuphub:0.9.0
+docker pull ghcr.io/mirivlad/backuphub:0.9.1
 docker rm -f backuphub
 docker run -d --name backuphub --restart unless-stopped -p 8443:8443 \
-  -v backuphub-state:/var/lib/backuphub ghcr.io/mirivlad/backuphub:0.9.0
+  -v backuphub-state:/var/lib/backuphub ghcr.io/mirivlad/backuphub:0.9.1
 ```
 
 ## Возможности и ограничения образа
@@ -46,7 +46,7 @@ docker run -d --name backuphub --restart unless-stopped -p 8443:8443 \
 
 ```sh
 docker build -f packaging/docker/Dockerfile \
-  --build-arg VERSION=0.9.0 \
+  --build-arg VERSION=0.9.1 \
   --build-arg BUILD_COMMIT="$(git rev-parse HEAD)" \
   --build-arg VITE_BUILD_COMMIT="$(git rev-parse HEAD)" \
   -t backuphub:local .
