@@ -3,7 +3,7 @@
  import {checkDate} from './verification';
 
  type Policy={enabled:boolean;keep_last:number;daily_days:number;weekly_weeks:number;monthly_months:number;yearly_years:number;min_age_days:number;timezone:string;schedule_interval_hours:number};
- type PreviewItem={snapshot_id:string;committed_at:string;verification:string;pinned:boolean;action:string;reason:string};
+ type PreviewItem={snapshot_id:string;committed_at:string;verification:string;pinned:boolean;action:string;reason:string;reasons?:string[]};
  type Preview={policy:Policy;keep:PreviewItem[];delete:PreviewItem[];excluded?:PreviewItem[];excluded_other_jobs:number};
  type RunItem={snapshot_id:string;committed_at:string;state:string;detail:string};
  type RetentionRun={id:string;job_id:string;repository_id:string;source_id:string;trigger:string;state:string;policy:Policy;created_at:string;started_at?:string;finished_at?:string;next_attempt_at?:string;attempts?:number;planned_delete:number;deleted_count:number;not_deleted?:number;skipped_count?:number;failed_count?:number;detail:string;notes?:string;prune_run_id?:string;prune_state?:string;prune_reported_blobs:number|null;prune_reported_size:string|null;prune_attempts?:number;items:RunItem[]};
@@ -70,7 +70,7 @@
  async function runRotation(){
   if(!data||!data.policy.enabled)return;
   const count=data.preview.delete.length;
-  if(!window.confirm('Запустить ротацию сейчас? Будет удалено снимков: '+count+'. Будут удалены точные снимки из предпросмотра вместе с манифестами Restic. Действие необратимо.'))return;
+  if(!window.confirm('Запустить ротацию сейчас? Будет удалено снимков: '+count+'. Будут удалены точные снимки из предпросмотра вместе с манифестами Restic. После удаления снимков BackupHub автоматически поставит prune в очередь. Действие необратимо.'))return;
   busy=true;error='';notice='';
   try{
    await request('/jobs/'+encodeURIComponent(jobId)+'/retention/run',{method:'POST',headers:{'X-BackupHub-CSRF':csrf()},signal:controller.signal});
@@ -83,7 +83,7 @@
  function stateLabel(state:string){return ({queued:'В очереди',running:'Выполняется',passed:'Завершено',partial:'Частично',failed:'Ошибка',interrupted:'Прервано'} as Record<string,string>)[state]??state;}
  function stateTone(state:string){return state==='passed'?'good-state':state==='queued'||state==='running'?'info-state':'warn-state';}
  function pruneLabel(state?:string){return ({queued:'в очереди',running:'выполняется',passed:'завершён',failed:'ошибка',interrupted:'прервано'} as Record<string,string>)[state??'']??(state||'—');}
- function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){if(blobs===null||blobs===undefined||!size)return 'Restic total prune: неизвестно';return 'Restic total prune: '+new Intl.NumberFormat('ru-RU').format(blobs)+' блобов / '+size;}
+ function pruneReportLabel(blobs:number|null|undefined,size:string|null|undefined){if(blobs===null||blobs===undefined||!size)return 'Restic prune: объём обработанных данных неизвестен';return 'Restic prune: обработано '+new Intl.NumberFormat('ru-RU').format(blobs)+' блобов / '+size+' (логический объём, не гарантирует освобождение места на диске)';}
  function itemLabel(state:string){return ({planned:'Запланирован',marker_removed:'Манифест удалён',restic_removed:'Снимок Restic удалён',done:'Удалён',skipped:'Пропущен',failed:'Ошибка'} as Record<string,string>)[state]??state;}
  function triggerLabel(trigger:string){return trigger==='scheduled'?'По расписанию':'Вручную';}
  function verificationLabel(value:string){return value==='data_sha256_verified'?'Проверено при записи':value||'Не проверено';}
@@ -113,9 +113,10 @@
    {#if !form.enabled}
     <p class="helper full">Режим без удаления: все снимки сохраняются независимо от значений ниже. Включите политику, чтобы разрешить удаление.</p>
    {:else}
-    <p class="helper full">Перед первым запуском проверьте предпросмотр точных снимков на удаление. Последняя проверенная копия и закреплённые снимки защищены всегда.</p>
+    <p class="helper full">Перед первым запуском проверьте предпросмотр точных снимков на удаление. При всех нулях сохранится только актуальная и прочие защищённые копии.</p>
    {/if}
-   <label>Хранить последних снимков<input type="number" min="0" max="10000" step="1" required bind:value={form.keep_last} oninput={()=>{previewStale=true;formDirty=true;}}/></label>
+   <p class="helper full">Актуальная последняя успешно проверенная копия сохраняется всегда и не расходует квоты исторических снимков; закреплённые снимки защищены всегда. «Дополнительных последних снимков» задаёт число исторических снимков сверх актуального. Правила периодов сохраняют по одному самому свежему пригодному снимку за каждый из N предыдущих календарных периодов и не заполняют пустые периоды; текущий незавершённый период не учитывается.</p>
+   <label>Дополнительных последних снимков<input type="number" min="0" max="10000" step="1" required bind:value={form.keep_last} oninput={()=>{previewStale=true;formDirty=true;}}/></label>
    <label>Ежедневных (дней)<input type="number" min="0" max="36500" step="1" required bind:value={form.daily_days} oninput={()=>{previewStale=true;formDirty=true;}}/></label>
    <label>Еженедельных (недель)<input type="number" min="0" max="5200" step="1" required bind:value={form.weekly_weeks} oninput={()=>{previewStale=true;formDirty=true;}}/></label>
    <label>Ежемесячных (месяцев)<input type="number" min="0" max="1200" step="1" required bind:value={form.monthly_months} oninput={()=>{previewStale=true;formDirty=true;}}/></label>
@@ -123,7 +124,7 @@
    <label>Не удалять моложе (дней)<input type="number" min="0" max="36500" step="1" required bind:value={form.min_age_days} oninput={()=>{previewStale=true;formDirty=true;}}/></label>
    <label>Часовой пояс<input required maxlength="100" bind:value={form.timezone} placeholder="Europe/Moscow" oninput={()=>{previewStale=true;formDirty=true;}}/></label>
    <label>Плановый запуск каждые (часов)<input type="number" min="0" max="8760" step="1" required bind:value={form.schedule_interval_hours} oninput={()=>{previewStale=true;formDirty=true;}}/></label>
-   <p class="helper full">Часовой пояс определяет границы дней, недель, месяцев и лет. Плановый запуск: 0 — только вручную. Ручной запуск и предпросмотр никогда не меняют настройки задания копирования.</p>
+   <p class="helper full">Часовой пояс определяет границы дней, недель (с понедельника), месяцев и лет. Плановый запуск: 0 — только вручную. Ручной запуск и предпросмотр никогда не меняют настройки задания копирования.</p>
    <div class="form-actions full">
     <button type="button" class="outline" disabled={busy} onclick={()=>void runPreview()}>Предпросмотр</button>
     <button type="submit" class="primary" disabled={busy||runningRun}>{saving?'Сохранение…':'Сохранить политику'}</button>
@@ -160,9 +161,9 @@
     {/if}
     {#if preview.keep.length>0}
      <details class="keep-details"><summary>Снимки, которые останутся ({preview.keep.length})</summary>
-      <div class="table-scroll"><table><thead><tr><th>Снимок</th><th>Дата</th><th>Проверка</th><th>Закреплён</th><th>Причина</th></tr></thead><tbody>
+      <div class="table-scroll"><table><thead><tr><th>Снимок</th><th>Дата</th><th>Проверка</th><th>Закреплён</th><th>Сработавшие правила и защиты</th></tr></thead><tbody>
        {#each preview.keep as item(item.snapshot_id)}
-        <tr><td><code title={item.snapshot_id}>{item.snapshot_id}</code></td><td>{fmtFull(item.committed_at)}</td><td>{verificationLabel(item.verification)}</td><td>{item.pinned?'Да':'Нет'}</td><td>{item.reason}</td></tr>
+        <tr><td><code title={item.snapshot_id}>{item.snapshot_id}</code></td><td>{fmtFull(item.committed_at)}</td><td>{verificationLabel(item.verification)}</td><td>{item.pinned?'Да':'Нет'}</td><td>{#if item.reasons&&item.reasons.length}<ul class="reason-list">{#each item.reasons as reason}<li>{reason}</li>{/each}</ul>{:else}{item.reason}{/if}</td></tr>
        {/each}
       </tbody></table></div>
      </details>
@@ -185,7 +186,7 @@
         {#if run.detail}<p class="run-detail-text">{run.detail}</p>{/if}
         {#if run.prune_run_id}
          <div class="linked-prune">
-          <small title="Показатель Restic total prune — логический объём данных, обработанных prune; не гарантирует освобождение места на диске">Очистка (prune): <strong>{pruneLabel(run.prune_state)}</strong> · {pruneReportLabel(run.prune_reported_blobs,run.prune_reported_size)}{#if run.prune_attempts&&run.prune_attempts>1} · попыток {run.prune_attempts}{/if}</small>
+          <small title="Показатели Restic prune — логический объём данных, обработанных prune; не означает освобождённое место на диске">Очистка (prune): <strong>{pruneLabel(run.prune_state)}</strong> · {pruneReportLabel(run.prune_reported_blobs,run.prune_reported_size)}{#if run.prune_attempts&&run.prune_attempts>1} · попыток {run.prune_attempts}{/if}</small>
           <button class="text-button" type="button" onclick={()=>navigatePath('/storages/'+encodeURIComponent(run.repository_id)+'/checks')}>Проверки хранилища</button>
          </div>
         {/if}
@@ -220,6 +221,7 @@
  .error{border:1px solid #f3b5b5;border-radius:9px;color:#a03939;background:#fff2f2;padding:11px 13px}
  .notice{border:1px solid #cbe9d5;border-radius:9px;background:#effaf3;color:#226d46;padding:11px 13px}
  .keep-details summary{cursor:pointer;font-weight:650;margin:8px 0}
+ .reason-list{margin:0;padding-left:16px}
  code{overflow-wrap:anywhere}
  .run-detail-text{white-space:pre-wrap;margin:0 0 5px;overflow-wrap:anywhere}
  .linked-prune{display:grid;gap:3px;margin:6px 0;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:#f7f9fc}

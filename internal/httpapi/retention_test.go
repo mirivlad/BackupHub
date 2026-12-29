@@ -84,7 +84,11 @@ func TestRetentionAndPruneHTTPContracts(t *testing.T) {
 	send("GET", base, "", false, false, http.StatusUnauthorized)
 	send("GET", base, "", true, false, http.StatusOK)
 	send("PUT", base, `{"enabled":true,"keep_last":1,"timezone":"UTC"}`, true, false, http.StatusForbidden)
-	send("PUT", base, `{"enabled":true,"keep_last":0,"timezone":"UTC"}`, true, true, http.StatusBadRequest)
+	zeroPolicy := send("PUT", base, `{"enabled":true,"keep_last":0,"timezone":"UTC"}`, true, true, http.StatusOK)
+	var zeroStatus backup.JobRetentionStatus
+	if err = json.Unmarshal(zeroPolicy.Body.Bytes(), &zeroStatus); err != nil || !zeroStatus.Policy.Enabled || zeroStatus.Policy.KeepLast != 0 {
+		t.Fatalf("unexpected explicit zero policy: %+v %v", zeroStatus, err)
+	}
 	saved := send("PUT", base, `{"enabled":true,"keep_last":1,"timezone":"UTC","schedule_interval_hours":0}`, true, true, http.StatusOK)
 	var status backup.JobRetentionStatus
 	if err = json.Unmarshal(saved.Body.Bytes(), &status); err != nil || !status.Policy.Enabled || status.Policy.KeepLast != 1 {

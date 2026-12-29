@@ -9,7 +9,7 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
  const oldSnapshot={...snapshot,id:oldSnapshotId,created_at:'2026-11-01T12:00:00Z'};
  let retentionPolicy={enabled:false,keep_last:0,daily_days:0,weekly_weeks:0,monthly_months:0,yearly_years:0,min_age_days:0,timezone:'UTC',schedule_interval_hours:0};
  let retentionRuns=[],pruneRuns=[];
- function retentionPreview(policy){return {policy:{...policy},keep:[{snapshot_id:snapshot.id,committed_at:snapshot.created_at,verification:snapshot.verification,pinned,action:'keep',reason:policy.enabled?'Последний проверенный снимок':'Режим без удаления: снимок сохраняется'}],delete:policy.enabled?[{snapshot_id:oldSnapshot.id,committed_at:oldSnapshot.created_at,verification:oldSnapshot.verification,pinned:false,action:'delete',reason:'Удаляется по политике хранения'}]:[],excluded:[{snapshot_id:'fixture-legacy-snapshot',committed_at:'2026-10-01T12:00:00Z',verification:snapshot.verification,pinned:false,action:'exclude',reason:'Принадлежность заданию не подтверждена (старый или восстановленный снимок) — снимок сохранён'}],excluded_other_jobs:0};}
+ function retentionPreview(policy){const keepReasons=policy.enabled?['Актуальная последняя успешно проверенная копия','Снимок закреплён']:['Режим без удаления: снимок сохраняется','Актуальная последняя успешно проверенная копия'];return {policy:{...policy},keep:[{snapshot_id:snapshot.id,committed_at:snapshot.created_at,verification:snapshot.verification,pinned,action:'keep',reason:keepReasons.join('; '),reasons:keepReasons}],delete:policy.enabled?[{snapshot_id:oldSnapshot.id,committed_at:oldSnapshot.created_at,verification:oldSnapshot.verification,pinned:false,action:'delete',reason:'Удаляется по политике хранения'}]:[],excluded:[{snapshot_id:'fixture-legacy-snapshot',committed_at:'2026-10-01T12:00:00Z',verification:snapshot.verification,pinned:false,action:'exclude',reason:'Принадлежность заданию не подтверждена (старый или восстановленный снимок) — снимок сохранён'}],excluded_other_jobs:0};}
  function retentionStatus(){return {job_id:job.id,policy:{...retentionPolicy},preview:retentionPreview(retentionPolicy),runs:retentionRuns,next_run:retentionPolicy.enabled&&retentionPolicy.schedule_interval_hours>0?'2099-01-01T01:00:00Z':undefined};}
  const journalBase=journalItems??failedRuns.map(run=>({
   id:run.id,type:'backup',kind:'backup',state:run.state==='completed'?'passed':run.state,trigger:run.trigger??'manual',
@@ -289,22 +289,28 @@ test('retention policy has dedicated route, exact preview, explicit enable and c
  await expect(page).toHaveURL(/#\/jobs\/fixture-job\/retention$/);
  await expect(page.getByRole('heading',{level:1,name:'Политика хранения',exact:true})).toBeVisible();
  await expect(page.getByText('Режим без удаления: все снимки сохраняются независимо от значений ниже.')).toBeVisible();
+ await expect(page.getByText(/Актуальная последняя успешно проверенная копия сохраняется всегда и не расходует квоты/)).toBeVisible();
  await expect(page.getByRole('button',{name:'Запустить ротацию сейчас'})).toBeDisabled();
  await page.getByLabel('Явно включить удаление по политике хранения').check();
- await page.getByLabel('Хранить последних снимков').fill('1');
+ await page.getByLabel('Дополнительных последних снимков').fill('1');
  await page.getByRole('button',{name:'Предпросмотр',exact:true}).click();
  await expect(page.getByText('Будут удалены')).toBeVisible();
  await expect(page.getByText('fixture-old-snapshot',{exact:true})).toBeVisible();
  await expect(page.getByText('Принадлежность заданию не подтверждена (старый или восстановленный снимок) — снимок сохранён')).toBeVisible();
+ await page.getByText('Снимки, которые останутся (1)').click();
+ await expect(page.getByText('Актуальная последняя успешно проверенная копия',{exact:true})).toBeVisible();
+ await expect(page.getByText('Снимок закреплён',{exact:true})).toBeVisible();
  await page.getByRole('button',{name:'Сохранить политику'}).click();
  await expect(page.getByRole('status').filter({hasText:'Политика сохранена'})).toBeVisible();
  await expect(page.getByRole('button',{name:'Запустить ротацию сейчас'})).toBeEnabled();
  page.once('dialog',d=>d.dismiss());
  await page.getByRole('button',{name:'Запустить ротацию сейчас'}).click();
  await expect(page.getByText('Ротация ещё не запускалась.')).toBeVisible();
- page.once('dialog',d=>d.accept());
+ let confirmText='';
+ page.once('dialog',d=>{confirmText=d.message();d.accept();});
  await page.getByRole('button',{name:'Запустить ротацию сейчас'}).click();
  await expect(page.getByRole('status').filter({hasText:'Ротация поставлена в очередь'})).toBeVisible();
+ expect(confirmText).toContain('автоматически поставит prune');
  await expect(page.getByText('В очереди',{exact:true})).toBeVisible();
  await page.getByText('Точные снимки (1)').click();
  await expect(page.getByText('fixture-old-snapshot',{exact:true}).last()).toBeVisible();
@@ -326,10 +332,11 @@ test('non-admin cannot open retention policy route',async({page})=>{
  await expect(page.getByRole('heading',{name:'Нет доступа'})).toBeVisible();
 });
 
-test('storage maintenance exposes separate confirmed prune',async({page})=>{
+test('storage maintenance explains automatic prune and exposes manual confirmed prune',async({page})=>{
  await fixture(page);
  await page.goto('/#/storages/primary/checks');
  await expect(page.getByRole('heading',{name:'Проверки · Тестовое хранилище'})).toBeVisible();
+ await expect(page.getByText(/BackupHub автоматически ставит его после ротации/)).toBeVisible();
  await expect(page.getByText('Prune ещё не запускался.')).toBeVisible();
  page.once('dialog',d=>d.dismiss());
  await page.getByRole('button',{name:'Запустить prune'}).click();
@@ -346,7 +353,7 @@ test('retention policy shows running conflict returned by API',async({page})=>{
  await page.goto('/#/jobs/fixture-job/retention');
  await expect(page.getByLabel('Явно включить удаление по политике хранения')).not.toBeChecked();
  await page.getByLabel('Явно включить удаление по политике хранения').check();
- await page.getByLabel('Хранить последних снимков').fill('1');
+ await page.getByLabel('Дополнительных последних снимков').fill('1');
  await page.getByRole('button',{name:'Сохранить политику'}).click();
  await expect(page.getByRole('alert')).toContainText('ротация хранения выполняется');
 });
@@ -372,7 +379,7 @@ test('unified execution journal supports filters, sorting, pagination and state 
   repository_id:'primary',repository_name:storage.name,created_at:'2026-12-20T10:00:02Z',started_at:'2026-12-20T10:00:02Z',
   finished_at:'2026-12-20T10:00:05Z',duration_ms:3000,
   retention_run_id:'retention-1',retention_job_id:job.id,reported_blobs:3,reported_size:'1.250 MiB',prune_reported_blobs:null,prune_reported_size:null,
-  detail:'Restic prune завершён без ошибок. Restic сообщил (total prune): 3 блобов / 1.250 MiB.'});
+  detail:'Restic prune завершён без ошибок. Restic prune: обработано 3 блобов / 1.250 MiB — логический объём данных, обработанных prune; это не гарантирует освобождение места на диске.'});
  journalItems.push({id:'check-1',type:'check',kind:'data',state:'failed',trigger:'scheduled',
   repository_id:'primary',repository_name:storage.name,created_at:'2026-12-20T11:00:00Z',started_at:'2026-12-20T11:00:00Z',
   finished_at:'2026-12-20T11:00:04Z',duration_ms:4000,failure_reason:'Restic обнаружил повреждение репозитория.',
@@ -405,7 +412,7 @@ test('unified execution journal supports filters, sorting, pagination and state 
  await expect(page.getByText('fixture-old-snapshot',{exact:true})).toBeVisible();
  await expect(page.getByRole('button',{name:'Проверки хранилища'})).toBeVisible();
  await expect(page.locator('.linked-maintenance')).toContainText('завершён');
- await expect(page.locator('.linked-maintenance')).toContainText('Restic total prune: 3 блобов / 1.250 MiB');
+ await expect(page.locator('.linked-maintenance')).toContainText('Restic prune: обработано 3 блобов / 1.250 MiB');
 
  await page.getByLabel('Тип операции',{exact:true}).selectOption('prune');
  await expect(page.locator('tbody tr')).toHaveCount(1);
@@ -475,7 +482,7 @@ test('journal keeps historical metadata, deleted snapshot history and separate r
  await expect(historicalRow).toContainText('Historical storage');
  await expect(historicalRow).toContainText('отсутствует в текущем каталоге');
  await expect(historicalRow.getByRole('button',{name:'Открыть снимок'})).toHaveCount(0);
- const pruneRow=page.locator('tbody tr').filter({hasText:'Restic total prune: 1 блобов / 1.000 KiB'});
+ const pruneRow=page.locator('tbody tr').filter({hasText:'Restic prune: обработано 1 блобов / 1.000 KiB'});
  await expect(pruneRow).toContainText('Historical job');
  await expect(pruneRow.getByRole('button',{name:'Политика хранения'})).toHaveCount(0);
  await expect(pruneRow).toContainText('deleted-job');

@@ -55,7 +55,7 @@ func TestPruneReconciliationRecoversSQLiteErrorAndNeverDuplicates(t *testing.T) 
 	s := serviceFixture(t)
 	ctx := context.Background()
 	source, job, ids := backupRetentionFixture(t, s, 2)
-	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err := s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.catalog.DB.ExecContext(ctx, `CREATE TRIGGER fail_prune_enqueue BEFORE INSERT ON prune_runs

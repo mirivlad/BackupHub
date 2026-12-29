@@ -190,7 +190,7 @@ func TestJournalHistorySurvivesSnapshotRotationAndJobDeletion(t *testing.T) {
 	if initial := journalAll(t, s, ctx, ExecutionJournalFilter{}); initial.Total == 0 {
 		t.Fatal("journal fixture is empty")
 	}
-	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, KeepLast: 1, Timezone: "UTC"}); err != nil {
+	if _, err = s.SetJobRetention(ctx, job.ID, JobRetention{Enabled: true, Timezone: "UTC"}); err != nil {
 		t.Fatal(err)
 	}
 	retention, err := s.QueueJobRetention(ctx, job.ID)
