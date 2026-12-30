@@ -19,6 +19,7 @@
   snapshot_id?:string;snapshot_available?:boolean;selection?:string;files?:number;bytes?:number;progress?:number;notes?:string;
  };
  type Page={items:Item[];total:number;limit:number;offset:number};
+ type MetaLine={value:string;code:boolean;title?:string;primary:boolean};
  let {jobs,sources,storages,navigatePath}:{jobs:Job[];sources:Source[];storages:Storage[];navigatePath:Navigate}=$props();
  const pageSize=25;
  let typeFilter=$state(journalState.type);
@@ -126,6 +127,16 @@
   if(item.trigger==='scheduled')return 'По расписанию';
   return 'Не указан';
  }
+ function metadataLines(item:Item):MetaLine[]{
+  const lines:MetaLine[]=[];
+  const job=item.job_name||item.job_id||'';
+  if(job)lines.push({value:job,code:!item.job_name&&!!item.job_id,title:item.job_id,primary:false});
+  const source=item.source_name||item.source_id||'';
+  if(source&&(item.source_name||item.source_id!==item.job_id))lines.push({value:source,code:!item.source_name&&!!item.source_id,title:item.source_id,primary:false});
+  const repository=item.repository_name||item.repository_id||'';
+  if(repository)lines.push({value:repository,code:!item.repository_name&&!!item.repository_id,title:item.repository_id,primary:false});
+  return lines.map((line,index)=>({...line,title:line.code?line.title:undefined,primary:index===0}));
+ }
  function retentionItemLabel(state:string){
   return ({planned:'Запланирован',marker_removed:'Манифест удалён',restic_removed:'Данные Restic удалены',done:'Удалён',skipped:'Пропущен',failed:'Ошибка'} as Record<string,string>)[state]??state;
  }
@@ -175,17 +186,20 @@
  {:else}
   <div class="table-scroll"><table class="journal-table"><thead><tr><th>Начало</th><th>Тип</th><th>Задание · источник · хранилище</th><th>Способ</th><th>Состояние</th><th>Длительность</th><th>Итог и подробности</th></tr></thead><tbody>
    {#each items as item(item.type+':'+item.id)}
+    {@const metadata=metadataLines(item)}
     <tr>
-     <td class="wrap-cell">{fmt(item.started_at??item.created_at)}{#if item.finished_at}<small class="subline">Завершено {fmt(item.finished_at)}</small>{:else if item.next_attempt_at}<small class="subline">Повтор {fmt(item.next_attempt_at)}</small>{/if}</td>
-     <td class="wrap-cell"><strong>{typeLabel(item.type,item.kind)}</strong>{#if item.operation_id}<small class="subline" title={item.operation_id}>Операция {item.operation_id.slice(0,8)}{#if item.attempts&&item.attempts>1} · попытка {item.attempts}{/if}</small>{:else if item.attempts&&item.attempts>1}<small class="subline">Попыток: {item.attempts}</small>{/if}</td>
-     <td class="wrap-cell">
-      {#if item.job_name}<strong>{item.job_name}</strong>{:else if item.job_id}<strong><code title={item.job_id}>{item.job_id}</code></strong>{:else if item.source_name}<strong>{item.source_name}</strong>{:else if item.source_id}<strong><code title={item.source_id}>{item.source_id}</code></strong>{:else if item.repository_name}<strong>{item.repository_name}</strong>{:else if item.repository_id}<strong><code title={item.repository_id}>{item.repository_id}</code></strong>{:else}<span class="secondary">—</span>{/if}
-      {#if item.source_id && (item.source_name || item.source_id!==item.job_id)}<small class="subline">{item.source_name || item.source_id}</small>{/if}
-      {#if item.repository_id || item.repository_name}<small class="subline">{item.repository_name || item.repository_id}</small>{/if}
+     <td class="wrap-cell start-cell"><span class="cell-main">{fmt(item.started_at??item.created_at)}</span>{#if item.finished_at}<small class="subline">Завершено <span class="nowrap-date">{fmt(item.finished_at)}</span></small>{:else if item.next_attempt_at}<small class="subline">Повтор <span class="nowrap-date">{fmt(item.next_attempt_at)}</span></small>{/if}</td>
+     <td class="wrap-cell type-cell"><strong class="cell-main">{typeLabel(item.type,item.kind)}</strong>{#if item.operation_id}<small class="subline" title={item.operation_id}>Операция {item.operation_id.slice(0,8)}{#if item.attempts&&item.attempts>1} · попытка {item.attempts}{/if}</small>{:else if item.attempts&&item.attempts>1}<small class="subline">Попыток: {item.attempts}</small>{/if}</td>
+     <td class="wrap-cell meta-cell">
+      {#if metadata.length===0}<span class="secondary">—</span>{:else}
+       {#each metadata as line(line.value)}
+        {#if line.primary}<strong class="meta-line meta-main" title={line.title}>{#if line.code}<code>{line.value}</code>{:else}{line.value}{/if}</strong>{:else}<small class="subline meta-line" title={line.title}>{#if line.code}<code>{line.value}</code>{:else}{line.value}{/if}</small>{/if}
+       {/each}
+      {/if}
      </td>
-     <td class="wrap-cell">{triggerLabel(item)}</td>
-     <td><span class={'status '+stateTone(item)}>{stateLabel(item)}</span>{#if item.retry_pending&&item.next_attempt_at}<small class="subline">Повтор {fmt(item.next_attempt_at)}</small>{/if}</td>
-     <td>{duration(item)}</td>
+     <td class="wrap-cell trigger-cell"><span class="cell-main">{triggerLabel(item)}</span></td>
+     <td class="wrap-cell state-cell"><span class={'status '+stateTone(item)}>{stateLabel(item)}</span>{#if item.retry_pending&&item.next_attempt_at}<small class="subline">Повтор {fmt(item.next_attempt_at)}</small>{/if}</td>
+     <td class="wrap-cell duration-cell">{duration(item)}</td>
      <td class="run-detail">
       {#if item.type==='retention'}
        <span class="metric-line">Запланировано: {item.planned_delete??0} · удалено: {item.deleted_count??0} · не удалено: {item.not_deleted??0}</span>
@@ -237,24 +251,51 @@
 </dialog>
 
 <style>
- .journal-card{display:grid;gap:14px}
- .journal-filters{display:flex;flex-wrap:wrap;gap:12px;align-items:end}
- .journal-filters label{display:grid;gap:5px;font-size:12px;min-width:130px;flex:1}
+ .journal-card{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;min-width:0}
+ .journal-card>*{min-width:0}
+ .journal-filters{display:flex;flex-wrap:wrap;gap:12px;align-items:end;min-width:0}
+ .journal-filters label{display:grid;gap:5px;font-size:12px;min-width:140px;flex:1}
  .journal-filters select,.journal-filters input{padding:8px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--text);min-width:0}
- .journal-table td{vertical-align:top}
+ .journal-card .table-scroll{width:100%;max-width:100%;min-width:0;overflow-x:auto;overscroll-behavior-x:contain}
+ .journal-table{width:100%;min-width:880px;table-layout:fixed}
+ .journal-table th,.journal-table td{padding-left:6px;padding-right:6px;white-space:normal;vertical-align:top;overflow-wrap:break-word}
+ .journal-table th:first-child,.journal-table td:first-child{padding-left:4px;padding-right:4px}
+ .journal-table th{letter-spacing:0}
+ .journal-table th:nth-child(1){width:21.5%}
+ .journal-table th:nth-child(2){width:13%}
+ .journal-table th:nth-child(3){width:14.5%}
+ .journal-table th:nth-child(4){width:11%}
+ .journal-table th:nth-child(5){width:13%}
+ .journal-table th:nth-child(6){width:12%}
+ .journal-table th:nth-child(7){width:15%}
+ .cell-main,.meta-line{display:block;min-width:0;overflow-wrap:break-word}
+ .start-cell .cell-main{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+ .duration-cell{font-variant-numeric:tabular-nums}
+ .subline{display:block;min-width:0;margin-top:4px;font-size:12px;line-height:1.35;color:var(--muted);overflow-wrap:break-word}
+ .nowrap-date{white-space:nowrap}
+ .subline code,.meta-main code{overflow-wrap:anywhere}
+ .status{display:inline-block;max-width:100%;white-space:normal;overflow-wrap:anywhere;border-radius:7px;padding:5px 7px;color:#fff;background:#48576e;font-size:11px;font-weight:750;line-height:1.25}
+ .status.muted{background:#48576e}
+ .status.error-state{background:#a22230}
+ .status.good-state{background:#146541}
+ .status.warn-state{background:#865010}
+ .status.active-state{background:#2252a0}
+ .run-detail{min-width:0;overflow-wrap:anywhere}
  .metric-line{display:block;font-size:12px;overflow-wrap:anywhere}
  .run-detail-text{white-space:pre-wrap;margin:0 0 5px;overflow-wrap:anywhere;font-size:13px}
- .journal-items{margin:6px 0 0;padding-left:18px;max-height:220px;overflow:auto;font-size:12px}
+ .journal-items{margin:6px 0 0;padding-left:18px;max-width:100%;max-height:220px;overflow:auto;font-size:12px}
  .journal-items code{overflow-wrap:anywhere}
- .linked-maintenance{display:grid;gap:3px;margin-top:6px;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:#f7f9fc;font-size:12px}
- .journal-notes{margin-top:6px;font-size:12px}
- .journal-notes pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fb;padding:8px;border-radius:6px;margin:5px 0 0}
- .run-failure{display:flex;align-items:center;gap:6px;white-space:normal;flex-wrap:wrap}
- .run-info{display:inline-flex;align-items:center;justify-content:center;min-height:30px;padding:5px 7px}
+ .linked-maintenance{display:grid;gap:3px;min-width:0;margin-top:6px;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:#f7f9fc;font-size:12px;overflow-wrap:anywhere}
+ .linked-maintenance .text-button{justify-self:start;max-width:100%;padding:5px 6px;text-align:left;white-space:normal;overflow-wrap:anywhere}
+ .journal-notes{min-width:0;margin-top:6px;font-size:12px}
+ .journal-notes pre{max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fb;padding:8px;border-radius:6px;margin:5px 0 0}
+ .run-detail .text-button{max-width:100%;padding:5px 6px;text-align:left;white-space:normal;overflow-wrap:anywhere}
+ .run-failure{display:flex;align-items:center;gap:6px;min-width:0;white-space:normal;flex-wrap:wrap;overflow-wrap:anywhere}
+ .run-info{display:inline-flex;align-items:center;justify-content:center;min-height:32px;min-width:32px;padding:5px 7px;flex:0 0 auto}
  .run-error-dialog{width:min(660px,calc(100vw - 32px));max-height:85vh;border:1px solid var(--line);border-radius:14px;padding:24px;color:var(--text);background:white}
  .run-error-dialog::backdrop{background:#12203988}
  .run-error-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;padding:14px;background:#f4f6fb;border-radius:8px;font-size:12px}
- .pagination{display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap}
+ .pagination{display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;min-width:0;max-width:100%}
  .journal-card .empty-state{padding:24px 12px;text-align:center;color:var(--muted)}
  @media(max-width:700px){.journal-filters{display:grid;grid-template-columns:1fr}}
 </style>
