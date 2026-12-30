@@ -82,8 +82,8 @@ function representativeItems(){
 }
 const journalItems=representativeItems();
 
-function journalPage(q){
- let list=[...journalItems];
+function journalPage(q,items=journalItems){
+ let list=[...items];
  for(const [key,param] of [['type','type'],['state','state'],['job_id','job_id'],['source_id','source_id'],['repository_id','repository_id']]){
   const value=q.get(param);
   if(value)list=list.filter(item=>item[key]===value);
@@ -105,7 +105,7 @@ function journalPage(q){
  return {items:list.slice(offset,offset+limit),total,limit,offset};
 }
 
-async function installFixture(page){
+async function installFixture(page,{items=journalItems}={}){
  const routes={
   '/setup/status':{setup_required:false},'/auth/me':{id:'fixture',username:'fixture',role:'administrator'},
   '/health':{service:'running',version:'0.9.1',build_commit:'fixture-build',backups_available:true,timestamp:'2026-12-30T12:00:00Z'},
@@ -116,7 +116,7 @@ async function installFixture(page){
  };
  await page.route('**/api/v1/**',async route=>{
   const req=route.request(),url=new URL(req.url()),p=url.pathname.slice(7);
-  const body=p==='/backup/journal'?journalPage(url.searchParams):routes[p];
+  const body=p==='/backup/journal'?journalPage(url.searchParams,items):routes[p];
   await route.fulfill({status:body===undefined?404:200,json:body??{error:'fixture endpoint unavailable'}});
  });
 }
@@ -352,5 +352,66 @@ test('journal shows separate metadata lines, completed time, details and error d
  await expect(failedRow.locator('.journal-notes pre')).toContainText('Повтор запланирован');
  await checksButton.click();
  await expect(page).toHaveURL(/#\/storages\/primary\/checks$/);
+});
+
+test('journal renders equal names per role and handles missing metadata fields without page errors',async({page})=>{
+ const pageErrors=[],consoleErrors=[];
+ page.on('pageerror',error=>pageErrors.push(error.message));
+ page.on('console',message=>{if(message.type()==='error')consoleErrors.push(message.text());});
+ const sameName='Одинаковое имя';
+ const item=(id,started,fields)=>({...base,id,type:'backup',kind:'backup',state:'passed',trigger:'manual',
+  created_at:started,started_at:started,finished_at:started,duration_ms:1000,attempts:1,...fields});
+ const items=[
+  item('same-names','2026-12-30T12:00:00Z',{job_id:job.id,job_name:sameName,source_id:source.id,source_name:sameName,repository_id:storage.id,repository_name:sameName}),
+  item('missing-job','2026-12-30T11:50:00Z',{source_id:source.id,source_name:'Источник без задания',repository_id:storage.id,repository_name:'Хранилище без задания'}),
+  item('missing-source','2026-12-30T11:40:00Z',{job_id:job.id,job_name:'Задание без источника',repository_id:storage.id,repository_name:'Хранилище без источника'}),
+  item('missing-storage','2026-12-30T11:30:00Z',{job_id:job.id,job_name:'Задание без хранилища',source_id:source.id,source_name:'Источник без хранилища'}),
+  item('only-job','2026-12-30T11:20:00Z',{job_id:job.id,job_name:'Только задание'}),
+  item('only-source','2026-12-30T11:10:00Z',{source_id:source.id,source_name:'Только источник'}),
+  item('only-repository','2026-12-30T11:00:00Z',{repository_id:storage.id,repository_name:'Только хранилище'}),
+  item('missing-all','2026-12-30T10:50:00Z',{detail:'Запись без метаданных'})
+ ];
+ await installFixture(page,{items});
+ await page.goto('/#/runs');
+ await expect(page.getByRole('heading',{level:1,name:'Журнал выполнения'})).toBeVisible();
+ await expect(page.locator('.journal-table tbody tr')).toHaveCount(items.length);
+ const rowFor=text=>page.locator('.journal-table tbody tr').filter({hasText:text});
+ const sameRow=rowFor(sameName);
+ await expect(sameRow).toHaveCount(1);
+ const sameMeta=sameRow.locator('td').nth(2).locator('.meta-line');
+ await expect(sameMeta).toHaveCount(3);
+ await expect(sameMeta.nth(0)).toHaveText(sameName);
+ await expect(sameMeta.nth(1)).toHaveText(sameName);
+ await expect(sameMeta.nth(2)).toHaveText(sameName);
+ const sameBoxes=await sameMeta.evaluateAll(elements=>elements.map(element=>{
+  const rect=element.getBoundingClientRect();
+  return {tag:element.tagName,text:element.textContent.trim(),top:rect.top,bottom:rect.bottom};
+ }));
+ expect(sameBoxes.map(box=>box.tag)).toEqual(['STRONG','SMALL','SMALL']);
+ expect(sameBoxes[1].top).toBeGreaterThanOrEqual(sameBoxes[0].bottom-1);
+ expect(sameBoxes[2].top).toBeGreaterThanOrEqual(sameBoxes[1].bottom-1);
+
+ const metadataExpectations=[
+  ['Источник без задания',['Источник без задания','Хранилище без задания']],
+  ['Задание без источника',['Задание без источника','Хранилище без источника']],
+  ['Задание без хранилища',['Задание без хранилища','Источник без хранилища']],
+  ['Только задание',['Только задание']],
+  ['Только источник',['Только источник']],
+  ['Только хранилище',['Только хранилище']]
+ ];
+ for(const [marker,expected] of metadataExpectations){
+  const row=rowFor(marker);
+  await expect(row,`metadata row ${marker}`).toHaveCount(1);
+  const lines=row.locator('td').nth(2).locator('.meta-line');
+  await expect(lines).toHaveCount(expected.length);
+  for(const [index,text] of expected.entries())await expect(lines.nth(index)).toHaveText(text);
+ }
+ const missingAll=rowFor('Запись без метаданных');
+ await expect(missingAll).toHaveCount(1);
+ await expect(missingAll.locator('td').nth(2)).toHaveText('—');
+ await expect(missingAll.locator('.meta-line')).toHaveCount(0);
+ expect(pageErrors,`page errors: ${pageErrors.join('; ')}`).toEqual([]);
+ expect(consoleErrors,`console errors: ${consoleErrors.join('; ')}`).toEqual([]);
+ await capture(page,`${process.env.JOURNAL_SCREENSHOT_PREFIX||'journal'}-equal-names`);
 });
 

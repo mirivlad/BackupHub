@@ -19,7 +19,8 @@
   snapshot_id?:string;snapshot_available?:boolean;selection?:string;files?:number;bytes?:number;progress?:number;notes?:string;
  };
  type Page={items:Item[];total:number;limit:number;offset:number};
- type MetaLine={value:string;code:boolean;title?:string;primary:boolean};
+ type MetaKey='job'|'source'|'repository';
+ type MetaLine={key:MetaKey;value:string;code:boolean;title?:string;primary:boolean};
  let {jobs,sources,storages,navigatePath}:{jobs:Job[];sources:Source[];storages:Storage[];navigatePath:Navigate}=$props();
  const pageSize=25;
  let typeFilter=$state(journalState.type);
@@ -130,11 +131,11 @@
  function metadataLines(item:Item):MetaLine[]{
   const lines:MetaLine[]=[];
   const job=item.job_name||item.job_id||'';
-  if(job)lines.push({value:job,code:!item.job_name&&!!item.job_id,title:item.job_id,primary:false});
+  if(job)lines.push({key:'job',value:job,code:!item.job_name&&!!item.job_id,title:item.job_id,primary:false});
   const source=item.source_name||item.source_id||'';
-  if(source&&(item.source_name||item.source_id!==item.job_id))lines.push({value:source,code:!item.source_name&&!!item.source_id,title:item.source_id,primary:false});
+  if(source&&(item.source_name||item.source_id!==item.job_id))lines.push({key:'source',value:source,code:!item.source_name&&!!item.source_id,title:item.source_id,primary:false});
   const repository=item.repository_name||item.repository_id||'';
-  if(repository)lines.push({value:repository,code:!item.repository_name&&!!item.repository_id,title:item.repository_id,primary:false});
+  if(repository)lines.push({key:'repository',value:repository,code:!item.repository_name&&!!item.repository_id,title:item.repository_id,primary:false});
   return lines.map((line,index)=>({...line,title:line.code?line.title:undefined,primary:index===0}));
  }
  function retentionItemLabel(state:string){
@@ -192,7 +193,7 @@
      <td class="wrap-cell type-cell"><strong class="cell-main">{typeLabel(item.type,item.kind)}</strong>{#if item.operation_id}<small class="subline" title={item.operation_id}>Операция {item.operation_id.slice(0,8)}{#if item.attempts&&item.attempts>1} · попытка {item.attempts}{/if}</small>{:else if item.attempts&&item.attempts>1}<small class="subline">Попыток: {item.attempts}</small>{/if}</td>
      <td class="wrap-cell meta-cell">
       {#if metadata.length===0}<span class="secondary">—</span>{:else}
-       {#each metadata as line(line.value)}
+       {#each metadata as line(line.key)}
         {#if line.primary}<strong class="meta-line meta-main" title={line.title}>{#if line.code}<code>{line.value}</code>{:else}{line.value}{/if}</strong>{:else}<small class="subline meta-line" title={line.title}>{#if line.code}<code>{line.value}</code>{:else}{line.value}{/if}</small>{/if}
        {/each}
       {/if}
