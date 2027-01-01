@@ -528,7 +528,7 @@ test('job list and details show live phase progress with reliable total, speed a
   phases:[
    {key:'prepare',state:'done',started_at:started,finished_at:started,detail:'Подключение к SFTP'},
    {key:'read',state:'done',started_at:started,finished_at:started,bytes:52428800,files:120,last_progress_at:started,current_path:'images/photo.jpg'},
-   {key:'restic',state:'running',bytes:5000000,files:10,total_bytes:10000000,total_files:20,percent:0.5,speed_bps:1048576,eta_seconds:5,current_path:'very/long/source/path/'+('segment/'.repeat(30))+'file.bin',last_progress_at:now},
+   {key:'restic',state:'running',bytes:5000000,files:10,total_bytes:10000000,total_files:20,percent:0.2,speed_bps:1048576,eta_seconds:5,current_path:'very/long/source/path/'+('segment/'.repeat(30))+'file.bin',last_progress_at:now},
    {key:'verify',state:'pending'},{key:'publish',state:'pending'}
   ]
  };

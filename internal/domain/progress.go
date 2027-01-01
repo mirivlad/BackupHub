@@ -59,6 +59,8 @@ type ProgressPhase struct {
 const ProgressVersion = 1
 
 // ParseProgress tolerates empty or legacy values and never fails a read.
+// Derived totals/percent are normalized on read so API and UI consumers never
+// observe stale estimates or percentages disagreeing with actual counters.
 func ParseProgress(raw string) *BackupProgress {
 	if raw == "" {
 		return nil
@@ -66,6 +68,9 @@ func ParseProgress(raw string) *BackupProgress {
 	var progress BackupProgress
 	if err := json.Unmarshal([]byte(raw), &progress); err != nil || progress.Version != ProgressVersion {
 		return nil
+	}
+	for i := range progress.Phases {
+		NormalizeProgressTotals(&progress.Phases[i])
 	}
 	return &progress
 }
@@ -96,26 +101,56 @@ func terminalPhaseState(outcome string) ProgressState {
 	}
 }
 
+// NormalizeProgressTotals keeps phase totals, counters and percent consistent:
+// invalid/zero totals are treated as unknown, percent is derived only from a
+// known positive total, and percent is cleared when the total is unknown.
+func NormalizeProgressTotals(phase *ProgressPhase) {
+	if phase.TotalBytes != nil && *phase.TotalBytes == 0 {
+		phase.TotalBytes = nil
+	}
+	if phase.TotalFiles != nil && *phase.TotalFiles == 0 {
+		phase.TotalFiles = nil
+	}
+	if phase.TotalBytes != nil && *phase.TotalBytes > 0 {
+		ratio := min(1, max(0, float64(phase.Bytes)/float64(*phase.TotalBytes)))
+		phase.Percent = &ratio
+	} else if phase.TotalFiles != nil && *phase.TotalFiles > 0 {
+		ratio := min(1, max(0, float64(phase.Files)/float64(*phase.TotalFiles)))
+		phase.Percent = &ratio
+	} else {
+		phase.Percent = nil
+	}
+}
+
 // FinalizeProgressJSON applies the scheduler's authoritative terminal outcome,
-// clears live speed/ETA, and marks still-running phases with the matching
-// terminal state. Existing counters and paths are preserved.
+// clears live speed/ETA, and marks currently running phases with the matching
+// terminal state. Earlier completed/skipped phases stay intact; only a
+// contradictory previous final record with no running phase has its last
+// completed/failed phase reconciled to the durable state.
 func FinalizeProgressJSON(raw, outcome string, at time.Time) string {
 	progress := ParseProgress(raw)
 	if progress == nil {
 		return raw
 	}
 	finished := at.UTC()
+	previousFinal := progress.Final
 	previousOutcome := progress.Outcome
 	progress.Final = true
 	progress.Outcome = outcome
-	progress.UpdatedAt = finished
+	if progress.UpdatedAt.IsZero() {
+		progress.UpdatedAt = finished
+	} else {
+		progress.UpdatedAt = progress.UpdatedAt.UTC()
+	}
 	lastActive := -1
+	hadRunning := false
 	for i := range progress.Phases {
 		phase := &progress.Phases[i]
 		phase.SpeedBPS = 0
 		phase.ETASeconds = nil
 		switch phase.State {
 		case ProgressRunning:
+			hadRunning = true
 			phase.State = terminalPhaseState(outcome)
 			if phase.FinishedAt == nil {
 				phase.FinishedAt = &finished
@@ -123,14 +158,20 @@ func FinalizeProgressJSON(raw, outcome string, at time.Time) string {
 		case ProgressDone, ProgressFailed:
 			lastActive = i
 		}
+		NormalizeProgressTotals(phase)
 	}
-	// If the executor recorded a different final outcome (or recovery marked
-	// the scheduler attempt terminal after executor progress), make the last
-	// active phase match the authoritative scheduler outcome.
-	if outcome != previousOutcome && outcome != "completed" && lastActive >= 0 {
-		progress.Phases[lastActive].State = terminalPhaseState(outcome)
-		if progress.Phases[lastActive].FinishedAt == nil {
-			progress.Phases[lastActive].FinishedAt = &finished
+	// Preserve completed/skipped earlier phases when a current running phase
+	// carries the terminal state. Only reconcile a contradictory previous
+	// final record (already marked final with a different outcome) when no
+	// running phase exists; the last completed/failed phase then takes the
+	// durable terminal state.
+	if previousFinal && previousOutcome != "" && previousOutcome != outcome && !hadRunning && lastActive >= 0 {
+		target := terminalPhaseState(outcome)
+		if progress.Phases[lastActive].State != target {
+			progress.Phases[lastActive].State = target
+			if progress.Phases[lastActive].FinishedAt == nil {
+				progress.Phases[lastActive].FinishedAt = &finished
+			}
 		}
 	}
 	encoded, err := json.Marshal(progress)

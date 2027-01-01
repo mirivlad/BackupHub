@@ -53,7 +53,8 @@ func TestProgressExposedInJobsRunsAndJournal(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	total := uint64(10000)
-	percent := 0.25
+	// Deliberately stale percentage: API must derive it from bytes/total.
+	percent := 0.5
 	speed := 1234.5
 	eta := int64(6)
 	progress := domain.BackupProgress{
@@ -89,7 +90,7 @@ func TestProgressExposedInJobsRunsAndJournal(t *testing.T) {
 		}
 		read := got.Phases[1]
 		if read.Bytes != 2500 || read.CurrentPath != "folder/long-file.txt" || read.SpeedBPS != speed ||
-			read.ETASeconds == nil || *read.ETASeconds != eta {
+			read.ETASeconds == nil || *read.ETASeconds != eta || read.Percent == nil || *read.Percent != 0.25 {
 			t.Fatalf("%s: wrong read progress: %+v", path, read)
 		}
 	}

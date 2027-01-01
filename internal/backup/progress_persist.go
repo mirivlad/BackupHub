@@ -235,7 +235,10 @@ func terminalAttemptState(state domain.JobState) bool {
 // mergeProgressCounters supplements the durable/base snapshot with counters
 // and newer path/progress data from a late snapshot. Base terminal states and
 // outcome stay authoritative; pending base phases may adopt a started state
-// and FinalizeProgressJSON maps it to the durable terminal outcome.
+// and FinalizeProgressJSON maps it to the durable terminal outcome. Counters
+// are monotonic, while totals/percent follow the newest trustworthy snapshot:
+// a newer snapshot with unknown/invalid totals clears stale estimates and the
+// percentage is always derived from the merged counters and valid totals.
 func mergeProgressCounters(base, other domain.BackupProgress) domain.BackupProgress {
 	if base.SourceKind == "" {
 		base.SourceKind = other.SourceKind
@@ -243,62 +246,108 @@ func mergeProgressCounters(base, other domain.BackupProgress) domain.BackupProgr
 	if base.Transport == "" {
 		base.Transport = other.Transport
 	}
-	copyUint := func(dst **uint64, src *uint64) {
-		if *dst == nil && src != nil {
-			v := *src
-			*dst = &v
-		}
+	if base.Phase == "" {
+		base.Phase = other.Phase
 	}
-	copyUint(&base.NewDataBytes, other.NewDataBytes)
-	copyUint(&base.NewDataPackedBytes, other.NewDataPackedBytes)
-	copyUint(&base.FilesNew, other.FilesNew)
-	copyUint(&base.FilesChanged, other.FilesChanged)
-	copyUint(&base.FilesUnmodified, other.FilesUnmodified)
+	base.NewDataBytes = maxProgressUint(base.NewDataBytes, other.NewDataBytes)
+	base.NewDataPackedBytes = maxProgressUint(base.NewDataPackedBytes, other.NewDataPackedBytes)
+	base.FilesNew = maxProgressUint(base.FilesNew, other.FilesNew)
+	base.FilesChanged = maxProgressUint(base.FilesChanged, other.FilesChanged)
+	base.FilesUnmodified = maxProgressUint(base.FilesUnmodified, other.FilesUnmodified)
 	for i := range base.Phases {
+		basePhase := &base.Phases[i]
+		var otherPhase *domain.ProgressPhase
 		for j := range other.Phases {
-			if base.Phases[i].Key != other.Phases[j].Key {
-				continue
+			if basePhase.Key == other.Phases[j].Key {
+				otherPhase = &other.Phases[j]
+				break
 			}
-			if other.Phases[j].Bytes > base.Phases[i].Bytes {
-				base.Phases[i].Bytes = other.Phases[j].Bytes
+		}
+		if otherPhase != nil {
+			otherNewer := progressPhaseTime(other, *otherPhase).After(progressPhaseTime(base, *basePhase))
+			if otherPhase.Bytes > basePhase.Bytes {
+				basePhase.Bytes = otherPhase.Bytes
 			}
-			if other.Phases[j].Files > base.Phases[i].Files {
-				base.Phases[i].Files = other.Phases[j].Files
+			if otherPhase.Files > basePhase.Files {
+				basePhase.Files = otherPhase.Files
 			}
-			if base.Phases[i].State == domain.ProgressPending && other.Phases[j].State != domain.ProgressPending {
-				base.Phases[i].State = other.Phases[j].State
+			if basePhase.State == domain.ProgressPending && otherPhase.State != domain.ProgressPending {
+				basePhase.State = otherPhase.State
 			}
-			if base.Phases[i].StartedAt == nil && other.Phases[j].StartedAt != nil {
-				v := *other.Phases[j].StartedAt
-				base.Phases[i].StartedAt = &v
+			if basePhase.StartedAt == nil && otherPhase.StartedAt != nil {
+				v := *otherPhase.StartedAt
+				basePhase.StartedAt = &v
 			}
-			if base.Phases[i].FinishedAt == nil && other.Phases[j].FinishedAt != nil {
-				v := *other.Phases[j].FinishedAt
-				base.Phases[i].FinishedAt = &v
+			if basePhase.FinishedAt == nil && otherPhase.FinishedAt != nil {
+				v := *otherPhase.FinishedAt
+				basePhase.FinishedAt = &v
 			}
-			if base.Phases[i].TotalBytes == nil && other.Phases[j].TotalBytes != nil {
-				v := *other.Phases[j].TotalBytes
-				base.Phases[i].TotalBytes = &v
-			}
-			if base.Phases[i].TotalFiles == nil && other.Phases[j].TotalFiles != nil {
-				v := *other.Phases[j].TotalFiles
-				base.Phases[i].TotalFiles = &v
-			}
-			otherTime := other.Phases[j].LastProgressAt
-			baseTime := base.Phases[i].LastProgressAt
+			basePhase.TotalBytes = mergeProgressTotal(basePhase.TotalBytes, otherPhase.TotalBytes, otherNewer)
+			basePhase.TotalFiles = mergeProgressTotal(basePhase.TotalFiles, otherPhase.TotalFiles, otherNewer)
+			otherTime := otherPhase.LastProgressAt
+			baseTime := basePhase.LastProgressAt
 			if otherTime != nil && (baseTime == nil || otherTime.After(*baseTime)) {
-				base.Phases[i].LastProgressAt = otherTime
-				if other.Phases[j].CurrentPath != "" {
-					base.Phases[i].CurrentPath = other.Phases[j].CurrentPath
+				v := *otherTime
+				basePhase.LastProgressAt = &v
+				if otherPhase.CurrentPath != "" {
+					basePhase.CurrentPath = otherPhase.CurrentPath
 				}
 			}
-			if base.Phases[i].CurrentPath == "" {
-				base.Phases[i].CurrentPath = other.Phases[j].CurrentPath
+			if basePhase.CurrentPath == "" {
+				basePhase.CurrentPath = otherPhase.CurrentPath
 			}
-			break
 		}
+		domain.NormalizeProgressTotals(basePhase)
+	}
+	if other.UpdatedAt.After(base.UpdatedAt) {
+		base.UpdatedAt = other.UpdatedAt
 	}
 	return base
+}
+
+func maxProgressUint(base, other *uint64) *uint64 {
+	if base == nil && other == nil {
+		return nil
+	}
+	value := uint64(0)
+	if base != nil {
+		value = *base
+	}
+	if other != nil && *other > value {
+		value = *other
+	}
+	return &value
+}
+
+func mergeProgressTotal(base, other *uint64, otherNewer bool) *uint64 {
+	baseValid := base != nil && *base > 0
+	otherValid := other != nil && *other > 0
+	if otherNewer {
+		if !otherValid {
+			return nil
+		}
+		value := *other
+		return &value
+	}
+	if baseValid {
+		value := *base
+		return &value
+	}
+	if otherValid {
+		value := *other
+		return &value
+	}
+	return nil
+}
+
+func progressPhaseTime(progress domain.BackupProgress, phase domain.ProgressPhase) time.Time {
+	latest := progress.UpdatedAt
+	for _, candidate := range []*time.Time{phase.StartedAt, phase.FinishedAt, phase.LastProgressAt} {
+		if candidate != nil && candidate.After(latest) {
+			latest = *candidate
+		}
+	}
+	return latest
 }
 
 func permanentProgressDBError(err error) bool {

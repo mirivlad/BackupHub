@@ -86,8 +86,14 @@ export function outcomeLabel(outcome:string|undefined):string{
  return ({completed:'Успешно',failed:'Ошибка',interrupted:'Прервано',cancelled:'Отменено'} as Record<string,string>)[outcome??'']??'';
 }
 export function progressPercentText(phase:ProgressPhase):string{
- if(phase.percent!==undefined&&phase.percent!==null&&Number.isFinite(phase.percent))return Math.round(Math.min(1,Math.max(0,phase.percent))*100)+'%';
- return '';
+ let ratio:number|undefined;
+ if(phase.total_bytes!==undefined&&phase.total_bytes!==null&&Number.isFinite(phase.total_bytes)&&phase.total_bytes>0){
+  ratio=(phase.bytes??0)/phase.total_bytes;
+ }else if(phase.total_files!==undefined&&phase.total_files!==null&&Number.isFinite(phase.total_files)&&phase.total_files>0){
+  ratio=(phase.files??0)/phase.total_files;
+ }
+ if(ratio===undefined||!Number.isFinite(ratio))return '';
+ return Math.round(Math.min(1,Math.max(0,ratio))*100)+'%';
 }
 export const PROGRESS_STALE_MS=10000;
 export function isPhaseStale(phase:ProgressPhase,now:number):boolean{
