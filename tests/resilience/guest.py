@@ -154,7 +154,7 @@ if not phase.exists():
     assert http('/api/v1/backup/snapshots/'+old['id']+'/download?mode=single&path=proof')==b'before power loss\n'
     retention = json.loads(http('/api/v1/backup/jobs/'+job['id']+'/retention'))
     assert retention['policy']['enabled'] is False and retention['preview']['delete']==[], retention
-    assert json.loads(http('/api/v1/system/identity'))['schema_version']==19
+    assert json.loads(http('/api/v1/system/identity'))['schema_version']==20
     upgraded = json.loads(http('/api/v1/backup/jobs/'+job['id'], dict(configuration,retry_interval_minutes=1), 'PUT'))
     assert upgraded['retry_interval_minutes']==1
     print('BACKUPHUB_UPGRADE_KEYS_SCHEDULE_AND_OLD_SNAPSHOT_OK',flush=True)

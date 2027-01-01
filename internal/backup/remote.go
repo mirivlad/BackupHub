@@ -97,6 +97,7 @@ func copyFile(ctx context.Context, target string, src io.Reader, mode os.FileMod
 }
 
 func withSMBDirectory(ctx context.Context, c Settings, password string, legacy func() error, visit func(fs.FS, string) error) error {
+	noteProgressPrepare(ctx, "Подключение к SMB")
 	dialCtx, cancelDial := context.WithTimeout(ctx, connectTimeout(ctx))
 	if c.Host == "" {
 		cancelDial()
@@ -117,6 +118,7 @@ func withSMBDirectory(ctx context.Context, c Settings, password string, legacy f
 	if err != nil {
 		if trySMB1(ctx, c.Host, err) {
 			noteAttemptDialect(ctx, "1.0")
+			noteReadStart(ctx, "Получение данных SMB1")
 			return legacy()
 		}
 		return fmt.Errorf("SMB connection failed: %w", err)
@@ -144,6 +146,7 @@ func withSMBDirectory(ctx context.Context, c Settings, password string, legacy f
 	if !info.IsDir() {
 		return errors.New("SMB source must be a directory")
 	}
+	noteReadStart(ctx, "Получение данных SMB")
 	return visit(fsys, remote)
 }
 
@@ -234,6 +237,7 @@ func captureSMBEncoding(ctx context.Context, c Settings, password, target string
 }
 
 func (s *Service) withSFTPDirectory(ctx context.Context, sourceID string, c Settings, password string, visit func(*sftp.Client, string) error) error {
+	noteProgressPrepare(ctx, "Подключение к SFTP")
 	client, err := s.connectSSH(ctx, sourceID, c, password)
 	if err != nil {
 		return err
@@ -275,6 +279,7 @@ func (s *Service) withSFTPDirectory(ctx context.Context, sourceID string, c Sett
 	if !stat.IsDir() {
 		return errors.New("SFTP source must be a directory")
 	}
+	noteReadStart(ctx, "Получение данных SFTP")
 	return visit(remote, base)
 }
 
@@ -368,6 +373,7 @@ func (s *Service) captureSFTPEncoding(ctx context.Context, sourceID string, c Se
 }
 
 func capturePostgres(ctx context.Context, c Settings, password, target string) error {
+	noteProgressPrepare(ctx, "Подключение к PostgreSQL")
 	pgDump, err := exec.LookPath("pg_dump")
 	if err != nil {
 		return errors.New("postgresql-client (pg_dump) not installed")
@@ -389,7 +395,7 @@ func capturePostgres(ctx context.Context, c Settings, password, target string) e
 	var stderr boundedOutput
 	stderr.max = 4096
 	cmd.Stderr = &stderr
-	stop := watchFileProgress(ctx, output)
+	stop := watchCaptureFileProgress(ctx, output, "database.dump")
 	err = cmd.Run()
 	stop()
 	if err != nil {

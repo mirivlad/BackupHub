@@ -46,6 +46,7 @@ type postgres1CFile struct {
 // The exporter holds one MVCC point across pg_dump and the binary COPY.
 // The archive retains the table DDL and dependencies in their native sections.
 func capturePostgres1C(ctx context.Context, settings Settings, password, target string) error {
+	noteProgressPrepare(ctx, "Подключение к PostgreSQL 1С")
 	host, port := settings.Host, "5432"
 	if h, p, err := net.SplitHostPort(host); err == nil {
 		host, port = h, p
@@ -117,9 +118,11 @@ FROM pg_database d WHERE d.datname=current_database();`
 	if !meta.ConfigSupported {
 		return errors.New("PostgreSQL 1C requires a plain public.config table with a binarydata bytea column")
 	}
+	noteReadStart(ctx, "Получение данных PostgreSQL 1С")
+	noteCapturePath(ctx, "database.dump")
 
 	dumpPath := filepath.Join(target, "database.dump")
-	stopDump := watchFileProgress(ctx, dumpPath)
+	stopDump := watchCaptureFileProgress(ctx, dumpPath, "database.dump")
 	err = runPostgres1C(command("pg_dump", "-w", "--format=custom", "--no-owner", "--no-acl",
 		"--lock-wait-timeout="+connectSeconds(ctx)+"s", "--exclude-table-data=public.config", "--snapshot="+snapshot, "--file="+dumpPath))
 	stopDump()
@@ -147,7 +150,8 @@ FROM pg_database d WHERE d.datname=current_database();`
 		"-c", "SET TRANSACTION SNAPSHOT '"+snapshot+"'",
 		"-c", "SET LOCAL row_security=off",
 		"-c", "COPY public.config TO STDOUT WITH (FORMAT binary)", "-c", "COMMIT")
-	copyCmd.Stdout = progressWriter{ctx, config}
+	noteCapturePath(ctx, "config.copy")
+	copyCmd.Stdout = captureProgressWriter{ctx, config}
 	if err = errors.Join(runPostgres1C(copyCmd), config.Close()); err != nil {
 		return err
 	}

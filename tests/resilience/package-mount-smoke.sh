@@ -171,7 +171,7 @@ if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
  expected_version="$(basename "$BACKUPHUB_UPGRADE_DEB" | sed -E 's/^backuphub_(.+)_amd64\.deb$/\1/')"
  python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
  test "$key_before" = "$(sudo sha256sum /var/lib/backuphub/master.key)"
- call "$api/system/identity" | python3 -c 'import json,sys;assert json.load(sys.stdin)["schema_version"]==19'
+ call "$api/system/identity" | python3 -c 'import json,sys;assert json.load(sys.stdin)["schema_version"]==20'
  call "$api/backup/storages/mounts" | python3 -c 'import json,sys;assert isinstance(json.load(sys.stdin)["mounts"],list)'
  if [ -n "$upgrade_retention_job" ]; then
   # The migration must keep the old journal/history, leave the deleted

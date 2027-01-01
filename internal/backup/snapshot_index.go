@@ -46,6 +46,7 @@ type snapshotIndex struct {
 	nameStandaloneDB     *sql.DB
 	nameStandaloneTx     *sql.Tx
 	nameStandaloneDir    string
+	totalBytes           uint64
 }
 
 func snapshotIndexRoot(stateDir string) string {
@@ -150,6 +151,9 @@ func (i *snapshotIndex) add(ctx context.Context, name string, entry snapshotArch
 		return fmt.Errorf("index snapshot tree entry %q: %w", name, err)
 	}
 	i.remaining++
+	if entry.kind == "file" && entry.size > 0 {
+		i.totalBytes += uint64(entry.size)
+	}
 	return nil
 }
 
@@ -372,6 +376,7 @@ func (i *snapshotIndex) resetForRawFallback(ctx context.Context) error {
 		}
 	}
 	i.remaining = 0
+	i.totalBytes = 0
 	return nil
 }
 

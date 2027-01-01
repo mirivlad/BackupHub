@@ -49,6 +49,18 @@ func TestSMB1CaptureAndRestore(t *testing.T) {
 	if history[0].NameEncoding != nameEncodingNone {
 		t.Fatalf("ordinary SMB source unexpectedly used encoded names: %q", history[0].NameEncoding)
 	}
+	_, progress := requireLatestFinalProgress(t, service, "completed")
+	if progress.Transport != "staging" || progress.SourceKind != "smb" {
+		t.Fatalf("SMB1 progress metadata: %+v", progress)
+	}
+	read := requireProgressPhase(t, progress, "read", "done")
+	if read.Bytes == 0 || read.Files == 0 || read.CurrentPath == "" {
+		t.Fatalf("SMB1 read progress incomplete: %+v", read)
+	}
+	restic := requireProgressPhase(t, progress, "restic", "done")
+	if restic.Bytes == 0 || restic.Files == 0 || progress.NewDataBytes == nil {
+		t.Fatalf("SMB1 restic progress incomplete: %+v", progress)
+	}
 	dir, err := service.RestoreToNewDirectory(ctx, history[0].ID, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +86,9 @@ func TestSMB1CaptureAndRestore(t *testing.T) {
 	runs, err := service.RecentRuns(ctx)
 	if err != nil || len(runs) != 2 || runs[0].State != "failed" || runs[0].FailureCode != "source_unavailable" || runs[0].SnapshotID != "" || runs[0].NextRetry == nil {
 		t.Fatalf("failed capture must have a diagnostic and no snapshot: %#v %v", runs, err)
+	}
+	if runs[0].Progress == nil || !runs[0].Progress.Final || runs[0].Progress.Outcome != "failed" {
+		t.Fatalf("failed SMB1 attempt progress missing: %+v", runs[0])
 	}
 }
 

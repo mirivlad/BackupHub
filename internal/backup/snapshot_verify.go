@@ -27,6 +27,9 @@ func (r *repository) verifySnapshotEncoding(ctx context.Context, id, root, encod
 		if err := index.load(ctx, r, id); err != nil {
 			return err
 		}
+		totalEntries := uint64(max(int64(0), index.remaining))
+		totalBytes := index.totalBytes
+		noteVerifyTotals(ctx, totalEntries, totalBytes)
 		return r.readStream(ctx, func(reader io.Reader) error {
 			return index.verifyArchive(ctx, r, id, reader)
 		}, "dump", "--archive", "tar", id, "/")
@@ -37,6 +40,7 @@ func (index *snapshotIndex) verifyArchive(ctx context.Context, repo *repository,
 	input := &tarInput{Reader: reader, tracking: true}
 	archive := tar.NewReader(input)
 	var padding int64
+	processedEntries, processedBytes := uint64(0), uint64(0)
 	for {
 		input.bytes, input.lastNonzero, input.tracking = 0, 0, true
 		header, err := archive.Next()
@@ -85,6 +89,13 @@ func (index *snapshotIndex) verifyArchive(ctx context.Context, repo *repository,
 		if _, err := io.Copy(io.Discard, archive); err != nil {
 			return fmt.Errorf("read restic archive entry %q: %w", name, err)
 		}
+		processedEntries++
+		if header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeRegA {
+			if header.Size > 0 {
+				processedBytes += uint64(header.Size)
+			}
+		}
+		noteVerifyEntry(ctx, processedEntries, processedBytes, safeResticRelPath(strings.TrimPrefix(name, "/"), index.nameEncoding))
 		padding = (512 - header.Size%512) % 512
 	}
 }

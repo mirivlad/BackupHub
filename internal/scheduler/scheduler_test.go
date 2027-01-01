@@ -122,7 +122,8 @@ func TestCrashRecoveryMarksRunInterrupted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = c.DB.Exec(`INSERT INTO schedule_runs(id,schedule_id,state,started_at) VALUES('in-flight','schedule-1',?,'2026-01-01T00:00:00Z')`, domain.JobCapturing)
+	progress := `{"version":1,"phase":"read","transport":"staging","updated_at":"2026-01-01T00:00:00Z","phases":[{"key":"prepare","state":"done"},{"key":"read","state":"running","bytes":42,"current_path":"file.txt"},{"key":"restic","state":"pending"},{"key":"verify","state":"pending"},{"key":"publish","state":"pending"}]}`
+	_, err = c.DB.Exec(`INSERT INTO schedule_runs(id,schedule_id,state,started_at,progress_json) VALUES('in-flight','schedule-1',?,'2026-01-01T00:00:00Z',?)`, domain.JobCapturing, progress)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +137,11 @@ func TestCrashRecoveryMarksRunInterrupted(t *testing.T) {
 	}
 	if runs[0].State != domain.JobInterrupted || runs[0].FinishedAt == nil {
 		t.Fatalf("false success after crash: %+v", runs)
+	}
+	if runs[0].Progress == nil || !runs[0].Progress.Final || runs[0].Progress.Outcome != "interrupted" ||
+		runs[0].Progress.Phases[1].State != domain.ProgressInterrupted || runs[0].Progress.Phases[1].Bytes != 42 ||
+		runs[0].Progress.Phases[1].CurrentPath != "file.txt" {
+		t.Fatalf("interrupted progress was not finalized with last counters: %+v", runs[0].Progress)
 	}
 	ran, err := s.RunDue(context.Background())
 	if err != nil || !ran {

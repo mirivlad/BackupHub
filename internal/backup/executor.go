@@ -18,9 +18,12 @@ import (
 )
 
 func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(domain.JobState) error) (result error) {
-	stats := &attemptProgress{}
+	stats := newProgressTracker(func(progress domain.BackupProgress) { s.saveProgress(t.RunID, progress) })
 	parent = context.WithValue(parent, attemptProgressKey{}, stats)
-	defer func() { result = stats.failure(result) }()
+	defer func() {
+		result = stats.failure(result)
+		stats.finish(result, parent.Err() != nil)
+	}()
 	ctx, stop := s.watchOperation(parent)
 	defer stop()
 	ctx, resticNotes := withResticNotes(ctx)
@@ -38,6 +41,13 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 	if err != nil {
 		return err
 	}
+	transport := "staging"
+	if source.Kind == "local" {
+		transport = "local"
+	} else if mountedMode(settings.CaptureMode) {
+		transport = "direct"
+	}
+	noteProgressSource(ctx, source.Kind, transport)
 	if t.Kind != "backup" {
 		return errors.New("unsupported executor kind")
 	}
@@ -54,6 +64,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 		return err
 	}
 	if pending.runID != "" {
+		noteResumePublication(ctx)
 		return s.resumePublication(ctx, t, destination, pending, report)
 	}
 	if source.Kind == "local" {
@@ -76,6 +87,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 			if err = checkLocalMount(ctx, settings); err != nil {
 				return err
 			}
+			noteReadSkipped(ctx, "local")
 		case "missing":
 			return fmt.Errorf("%w: local directory not found or hidden: %s", scheduler.ErrSourceUnavailable, settings.Path)
 		case "denied":
@@ -140,6 +152,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 		if err = checkMount(); err != nil {
 			return err
 		}
+		noteReadSkipped(ctx, "direct")
 	} else {
 		root, cleanup, nameEncoding, err = s.capture(ctx, t.RunID, source.ID, source.Kind, settings, password, staging)
 	}
@@ -151,12 +164,15 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 		}
 		return sourceFailure(ctx, err)
 	}
+	notePhaseDone(ctx, "read", "")
 	if !useMount {
 		defer cleanup()
 	}
 	if err = report(domain.JobCommitting); err != nil {
 		return err
 	}
+	noteProgressNameEncoding(ctx, nameEncoding)
+	notePhaseStart(ctx, "restic", "Запись в Restic")
 	native, err := destination.treeBackupWithRead(ctx, root, source.ID, read)
 	if err != nil {
 		if useMount && ctx.Err() == nil {
@@ -191,6 +207,8 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 	if err = report(domain.JobVerifying); err != nil {
 		return err
 	}
+	notePhaseDone(ctx, "restic", "")
+	notePhaseStart(ctx, "verify", "Проверка данных снимка")
 	if err = destination.verifySnapshotEncoding(ctx, native, root, nameEncoding); err != nil {
 		if ctx.Err() == nil {
 			slog.WarnContext(ctx, "restic snapshot verification failed", "run_id", t.RunID,
@@ -201,6 +219,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 	if err = checkMount(); err != nil {
 		return err
 	}
+	notePhaseDone(ctx, "verify", "")
 	captured := time.Now()
 	at := captured.UTC().Format(time.RFC3339Nano)
 	duration := max(int64(0), captured.Sub(started).Milliseconds())
@@ -221,10 +240,15 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 		fidelity = "content_and_timestamps"
 	}
 	marker := portableRecord{Format: portableTreeFormat, ID: t.OperationID, AttemptID: t.RunID, SourceID: source.ID, SourceName: source.Name, Kind: source.Kind, Root: root, ResticID: native, NameEncoding: nameEncoding, At: at, DataVerified: true, Consistency: consistency, Fidelity: fidelity, CaptureDurationMS: &duration}
+	notePhaseStart(ctx, "publish", "Сохранение манифеста")
 	if err = s.savePublication(ctx, t, marker); err != nil {
 		return err
 	}
-	return s.publish(ctx, t, destination, marker, report, false)
+	if err = s.publish(ctx, t, destination, marker, report, false); err != nil {
+		return err
+	}
+	notePhaseDone(ctx, "publish", "Снимок опубликован")
+	return nil
 }
 
 func localSourceMount(path string) (string, error) {

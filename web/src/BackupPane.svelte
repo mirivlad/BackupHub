@@ -4,6 +4,8 @@
  import StoragePane from './StoragePane.svelte';
  import RetentionPane from './RetentionPane.svelte';
  import ExecutionJournal from './ExecutionJournal.svelte';
+ import BackupProgressView from './BackupProgress.svelte';
+ import type {BackupProgress} from './progress';
  import ActionMenu from './ActionMenu.svelte';
  import NavIcon from './NavIcon.svelte';
  import StatusHint from './StatusHint.svelte';
@@ -16,9 +18,9 @@
  type Source={id:string;name:string;kind:string;host:string;share:string;path:string;username:string;domain?:string;database:string;access_status?:string;access_hint?:string;access_checked_at?:string;auth_method?:string;host_key_fingerprint?:string;capture_mode?:string;full_interval_days?:number;smb_dialect?:string;last_smb_dialect?:string;};
  type Storage={id:string;name:string;path:string;free_bytes:number;status:string;password_mode:string};
  type Profile={mode:'interval'|'daily'|'weekly'|'cron';interval_value:number;interval_unit:string;days_of_week:string;hour:number;minute:number;timezone:string;first_run:string;cron_expression?:string};
- type Job={id:string;name:string;source_id:string;source_name:string;repository_id:string;schedule:Profile;enabled:boolean;next_run:string;last_copy?:string;copy_due?:string;copy_status?:string;running:boolean;manual_queued:boolean;current_state?:string; retry_count:number; retry_interval_minutes:number; operation_id?:string; attempt?:number; next_retry?:string; wait_reason?:string; reconciling?:boolean; retention_enabled?:boolean};
+ type Job={id:string;name:string;source_id:string;source_name:string;repository_id:string;schedule:Profile;enabled:boolean;next_run:string;last_copy?:string;copy_due?:string;copy_status?:string;running:boolean;manual_queued:boolean;current_state?:string; retry_count:number; retry_interval_minutes:number; operation_id?:string; attempt?:number; next_retry?:string; wait_reason?:string; reconciling?:boolean; retention_enabled?:boolean; progress?:BackupProgress};
  type Snapshot={id:string;source_id:string;source_name:string;repository_id:string;kind:string;created_at:string;verification:string;fidelity:string;consistency:string;duration_ms?:number;restore_check:CheckStatus;can_test_restore:boolean;pinned?:boolean;partial_deletion?:boolean};
- type Run={id:string;task_id:string;state:string;started_at:string;finished_at?:string;failure_code?:string;snapshot_id?:string; operation_id?:string; attempt:number; failure_stage?:string; failure_detail?:string; operation_state?:string; operation_failure?:string; next_retry?:string};
+ type Run={id:string;task_id:string;state:string;started_at:string;finished_at?:string;failure_code?:string;snapshot_id?:string; operation_id?:string; attempt:number; failure_stage?:string; failure_detail?:string; operation_state?:string; operation_failure?:string; next_retry?:string; progress?:BackupProgress};
  let {route,role,onNavigate,navigatePath,backTo,registerGuard,onPageTitle}:{route:Route;role:string;onNavigate:(section:AppSection)=>void;navigatePath:Navigate;backTo:(fallback?:string,force?:boolean)=>void;registerGuard:(guard:()=>boolean,dirty:()=>boolean)=>()=>void;onPageTitle:(title:string)=>void}=$props();
  let section=$derived(route.section as Section);
  let editorBaseline=$state('');
@@ -82,6 +84,9 @@
  let totalCopies=$derived(summaries.reduce((n,s)=>n+s.count,0));
  let runs=$state<Run[]>([]);
  let errorRun=$state<Run|null>(null);
+ let progressJobID=$state<string|null>(null);
+ let progressDialog:HTMLDialogElement;
+ let progressJob=$derived(jobs.find(j=>j.id===progressJobID)??null);
  let errorDialog:HTMLDialogElement;
  let copiedError=$state('');
  function showRunError(r:Run){errorRun=r;copiedError='';errorDialog.showModal();}
@@ -120,6 +125,8 @@
  function activeRun(job:Job){
   return runs.find(r=>r.task_id===job.id&&!r.finished_at);
  }
+ function jobProgress(job:Job){return job.progress??activeRun(job)?.progress;}
+ function showProgress(job:Job){progressJobID=job.id;progressDialog?.showModal();}
  const fmt=(v:string)=>{if(!v)return '—';const d=new Date(v);return Number.isNaN(d.getTime())?'—':d.toLocaleString('ru-RU',{dateStyle:'short',timeStyle:'short'});};
  const size=(bytes:number)=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:1}).format(bytes/1073741824)+' ГиБ';
  function sourceType(kind:string){return ({smb:'SMB',smb1:'SMB',sftp:'SFTP',postgres:'PostgreSQL',postgres_1c:'Postgres Pro для 1С',local:'Локальный каталог'} as Record<string,string>)[kind]??kind;}
@@ -415,7 +422,7 @@
  onMount(()=>{
   const unregister=registerGuard(canLeave,dirty);
   void refresh();
-  const poll=setInterval(()=>{if(!busy&&!saving)void refreshRuntime();},5000);
+  const poll=setInterval(()=>{if(!busy&&!saving)void refreshRuntime();},2000);
   return ()=>{rememberFilters();snapshotRouteRequest++;clearInterval(poll);unregister();};
  });
  $effect(()=>{
@@ -429,6 +436,8 @@
   untrack(()=>{
    if(routeKey===current.path)return;
    if(errorDialog?.open)errorDialog.close();
+   if(progressDialog?.open)progressDialog.close();
+   progressJobID=null;
    rememberFilters();routeKey=current.path;
    editing=false;editorBaseline='';editorUnavailable=false;error='';snapshotLoadError='';snapshotRouteRequest++;
    // Clear secret fields as soon as the editor is left.
@@ -631,7 +640,7 @@
     <section class="detail-card"><div class="section-head"><h2>Последние запуски источника (до 100)</h2></div>
      {#if !sourceRunsReady}<p>Журнал пока недоступен.</p>{:else if !sourceRuns.length}<p>Нет запусков.</p>{:else}
       <div class="table-scroll"><table><thead><tr><th>Начало</th><th>Задание</th><th>Результат</th><th>Длительность</th><th>Подробности</th></tr></thead><tbody>
-       {#each sourceRuns as r(r.id)}<tr><td>{fmt(r.started_at)}</td><td>{jobs.find(j=>j.id===r.task_id)?.name??r.task_id}</td><td><span class={'status '+runTone(r.state)}>{stateLabel(r.state)}</span></td><td>{runDuration(r)}</td><td>{#if r.failure_code}{@render runFailure(r)}{/if}{#if r.snapshot_id}<button class="text-button" onclick={()=>openRunSnapshot(r.snapshot_id!)}>Открыть снимок</button>{/if}</td></tr>{/each}
+       {#each sourceRuns as r(r.id)}<tr><td>{fmt(r.started_at)}</td><td>{jobs.find(j=>j.id===r.task_id)?.name??r.task_id}</td><td><span class={'status '+runTone(r.state)}>{stateLabel(r.state)}</span></td><td>{runDuration(r)}</td><td>{#if r.progress}<div class="run-progress-cell"><BackupProgressView progress={r.progress} compact={true}/></div>{/if}{#if r.failure_code}{@render runFailure(r)}{/if}{#if r.snapshot_id}<button class="text-button" onclick={()=>openRunSnapshot(r.snapshot_id!)}>Открыть снимок</button>{/if}</td></tr>{/each}
       </tbody></table></div>{/if}
     </section>
    {:else}
@@ -725,7 +734,7 @@
    {#if jobs.length===0}<div class="empty-state"><strong>Заданий пока нет</strong><p>Создайте задание, выберите источник, хранилище и расписание.</p></div>
    {:else if !visibleJobs.length}<p class="secondary">Нет заданий по выбранным условиям.</p>
    {:else}<div class="table-scroll"><table class="compact-table"><thead><tr><th>Задание</th><th>Хранилище</th><th>Расписание</th><th>Состояние</th><th>Действия</th></tr></thead><tbody>
-    {#each visibleJobs as j(j.id)}<tr><td><strong>{j.name}</strong><small class="subline"><button class="text-button" onclick={()=>void goToSource(j.source_id)}>{j.source_name}</button></small></td>
+    {#each visibleJobs as j(j.id)}{@const progress=jobProgress(j)}<tr><td><strong>{j.name}</strong><small class="subline"><button class="text-button" onclick={()=>void goToSource(j.source_id)}>{j.source_name}</button></small></td>
      <td>{storages.find(s=>s.id===j.repository_id)?.name??j.repository_id}</td>
      <td class="wrap-cell">{scheduleText(j.schedule)}<small class="subline">Следующий: {j.enabled?fmt(j.next_run):'—'}</small>{#if j.retention_enabled}<small class="subline">Политика хранения включена</small>{/if}</td>
      <td>
@@ -737,6 +746,12 @@
       {/if}
       {#if j.running&&activeRun(j)}
        <small class="subline">Выполняется: {elapsed(activeRun(j)!.started_at)}</small>
+      {/if}
+      {#if j.running&&progress}
+       <div class="job-progress"><BackupProgressView progress={progress} compact={true}/></div>
+       <button class="text-button progress-details-button" type="button" aria-label={'Подробнее о ходе · '+j.name} onclick={()=>showProgress(j)}>Подробнее о ходе</button>
+      {:else if j.running}
+       <small class="subline">Ожидание первого отчёта о ходе…</small>
       {/if}
      </td>
      <td class="action-cell"><div class="row-actions">
@@ -765,6 +780,13 @@
  {:else if section==='history'}
   {@render snapshotList(true)}
  {/if}
+<dialog class="run-error-dialog progress-dialog" bind:this={progressDialog} aria-labelledby="progress-dialog-title" onclose={()=>{progressJobID=null;}}>
+ {#if progressJob}
+  <h2 id="progress-dialog-title">Ход выполнения · {progressJob.name}</h2>
+  {#if jobProgress(progressJob)}<BackupProgressView progress={jobProgress(progressJob)!}/>{:else}<p class="secondary">Прогресс ещё не получен.</p>{/if}
+  <div class="form-actions"><button class="primary" type="button" onclick={()=>progressDialog.close()}>Закрыть</button></div>
+ {/if}
+</dialog>
 <dialog class="run-error-dialog" bind:this={errorDialog} aria-labelledby="run-error-title" onclose={()=>{errorRun=null;copiedError='';}}>
  {#if errorRun}<h2 id="run-error-title">Подробности ошибки</h2><pre>{runErrorText(errorRun)}</pre><p class="secondary">Показана сохранённая безопасная диагностика. Сырой stderr и секреты в журнал запусков не записываются.</p>
  <div class="form-actions"><button class="outline" onclick={()=>void copyRunError()}>Копировать</button><button class="primary" onclick={()=>errorDialog.close()}>Закрыть</button></div>{#if copiedError}<p role="status">{copiedError}</p>{/if}{/if}
@@ -833,6 +855,10 @@
  .list-filters label{display:grid;gap:5px;font-size:12px;min-width:120px;flex:1}
  .list-filters label:first-child{min-width:min(100%,210px);flex:2}
  .run-error-dialog{width:min(660px,calc(100vw - 32px));max-height:85vh;border:1px solid var(--line);border-radius:14px;padding:24px;color:var(--text);background:white}
+ .progress-dialog{width:min(760px,calc(100vw - 32px));overflow:auto}
+ .run-progress-cell{min-width:190px;max-width:360px;margin-bottom:4px}
+ .job-progress{min-width:200px;max-width:340px;margin-top:7px}
+ .progress-details-button{display:inline-block;margin-top:3px;padding-left:0}
  .run-error-dialog::backdrop{background:#12203988}
  .run-error-dialog pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;padding:14px;background:#f4f6fb;border-radius:8px;font-size:12px}
  .run-failure{display:flex;align-items:center;gap:6px;white-space:normal}
