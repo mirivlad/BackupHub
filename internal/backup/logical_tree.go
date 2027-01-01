@@ -114,47 +114,6 @@ func walkSnapshotDirectory(ctx context.Context, repo *repository, snapshotID str
 	return found, nil
 }
 
-// walkResolvedLongPhysicalEntries streams every final file/directory reached
-// through a synthetic chunk chain. Different long names may share a base64
-// prefix and intermediate directories; branches are processed one at a time
-// and never buffered as a whole.
-func walkResolvedLongPhysicalEntries(ctx context.Context, repo *repository, snapshotID string, snap Snapshot, first physicalTreeEntry, visit func(physicalTreeEntry) error) error {
-	component := path.Base(first.Rel)
-	seq, total, _, synthetic, err := parseLongComponent(component)
-	if err != nil || !synthetic || seq != 1 {
-		return errors.New("invalid long-name chain start")
-	}
-	var walk func(current physicalTreeEntry, currentSeq, total int) error
-	walk = func(current physicalTreeEntry, currentSeq, total int) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if currentSeq == total {
-			return visit(current)
-		}
-		if current.Type != "dir" {
-			return errors.New("long-name intermediate component is not a directory")
-		}
-		count := 0
-		_, err := walkSnapshotDirectory(ctx, repo, snapshotID, snap, current.Rel, func(child physicalTreeEntry) error {
-			count++
-			s, t, _, synthetic, err := parseLongComponent(path.Base(child.Rel))
-			if err != nil || !synthetic || s != currentSeq+1 || t != total {
-				return errors.New("broken long-name chunk chain")
-			}
-			return walk(child, s, total)
-		})
-		if err != nil {
-			return err
-		}
-		if count == 0 {
-			return errors.New("incomplete long-name chain without next chunk")
-		}
-		return nil
-	}
-	return walk(first, seq, total)
-}
-
 func collectEncodedSearchWalk(ctx context.Context, walk func(func(treeEntry) error) error, snap Snapshot, needle string, foldersOnly bool, collector *browsePageCollector) error {
 	return walk(func(entry treeEntry) error {
 		if err := ctx.Err(); err != nil {
@@ -221,27 +180,35 @@ func (s *Service) browseEncodedSnapshot(ctx context.Context, snap Snapshot, repo
 	if err != nil {
 		return page, ErrBrowseInvalidRequest
 	}
-	found, err := walkSnapshotDirectory(ctx, repo, snap.ResticID, snap, physicalDir, func(child physicalTreeEntry) error {
-		process := func(final physicalTreeEntry) error {
-			logical, complete, err := decodeSnapshotRel(snap, final.Rel)
-			if err != nil || !complete {
-				if err == nil {
-					err = errors.New("incomplete long-name chain after resolution")
-				}
-				return err
+	process := func(final physicalTreeEntry) error {
+		logical, complete, err := decodeSnapshotRel(snap, final.Rel)
+		if err != nil || !complete {
+			if err == nil {
+				err = errors.New("incomplete long-name chain after resolution")
 			}
-			if path.Dir(logical) != dir || logical == "." || logical == dir {
-				return errors.New("decoded entry is outside the requested directory")
-			}
-			kind := final.Type
-			if kind != "file" && kind != "dir" {
-				kind = "other"
-			}
-			if foldersOnly && kind != "dir" {
-				return nil
-			}
-			return collector.Add(ctx, File{Path: logical, Name: path.Base(logical), Type: kind, Size: final.Size, Modified: final.MTime})
+			return err
 		}
+		if path.Dir(logical) != dir || logical == "." || logical == dir {
+			return errors.New("decoded entry is outside the requested directory")
+		}
+		kind := final.Type
+		if kind != "file" && kind != "dir" {
+			kind = "other"
+		}
+		if foldersOnly && kind != "dir" {
+			return nil
+		}
+		return collector.Add(ctx, File{Path: logical, Name: path.Base(logical), Type: kind, Size: final.Size, Modified: final.MTime})
+	}
+	var pending *browsePendingQueue
+	defer func() {
+		if pending != nil {
+			if closeErr := pending.Close(); resultErr == nil && closeErr != nil {
+				resultErr = closeErr
+			}
+		}
+	}()
+	found, err := walkSnapshotDirectory(ctx, repo, snap.ResticID, snap, physicalDir, func(child physicalTreeEntry) error {
 		_, complete, err := decodeSnapshotRel(snap, child.Rel)
 		if err != nil {
 			return err
@@ -249,13 +216,62 @@ func (s *Service) browseEncodedSnapshot(ctx context.Context, snap Snapshot, repo
 		if complete {
 			return process(child)
 		}
-		return walkResolvedLongPhysicalEntries(ctx, repo, snap.ResticID, snap, child, process)
+		if pending == nil {
+			pending, err = newBrowsePendingQueue(s.catalog.DataDir)
+			if err != nil {
+				return err
+			}
+		}
+		return pending.Push(child)
 	})
 	if err != nil {
 		return page, err
 	}
 	if !found {
 		return page, ErrBrowseDirectoryNotFound
+	}
+	for pending != nil {
+		item, ok, err := pending.Pop()
+		if err != nil {
+			return page, err
+		}
+		if !ok {
+			break
+		}
+		seq, total, _, synthetic, err := parseLongComponent(path.Base(item.Rel))
+		if err != nil || !synthetic {
+			return page, errors.New("invalid long-name chain component")
+		}
+		if seq == total {
+			if err = process(item); err != nil {
+				return page, err
+			}
+			continue
+		}
+		if item.Type != "dir" {
+			return page, errors.New("long-name intermediate component is not a directory")
+		}
+		count := 0
+		_, err = walkSnapshotDirectory(ctx, repo, snap.ResticID, snap, item.Rel, func(child physicalTreeEntry) error {
+			count++
+			s, t, _, synthetic, err := parseLongComponent(path.Base(child.Rel))
+			if err != nil || !synthetic || s != seq+1 || t != total {
+				return errors.New("broken long-name chunk chain")
+			}
+			if s == t {
+				return process(child)
+			}
+			if child.Type != "dir" {
+				return errors.New("long-name intermediate component is not a directory")
+			}
+			return pending.Push(child)
+		})
+		if err != nil {
+			return page, err
+		}
+		if count == 0 {
+			return page, errors.New("incomplete long-name chain without next chunk")
+		}
 	}
 	files, hasMore, err := collector.Page(ctx)
 	if err != nil {

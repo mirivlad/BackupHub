@@ -1,11 +1,14 @@
 package backup
 
 import (
+	"bufio"
 	"container/heap"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -210,6 +213,92 @@ func (s *browseDiskStore) Close() error {
 	}
 	if s.dir != "" {
 		err = errors.Join(err, os.RemoveAll(s.dir))
+	}
+	return err
+}
+
+type browsePendingEntry struct {
+	Path  string `json:"path"`
+	Rel   string `json:"rel"`
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+	Size  uint64 `json:"size"`
+	MTime string `json:"mtime"`
+}
+
+// browsePendingQueue keeps synthetic long-name directories on disk while
+// resolving them sequentially, avoiding both RAM growth and concurrent Restic
+// readers on the same repository.
+type browsePendingQueue struct {
+	path                 string
+	file                 *os.File
+	readOffset, writeOff int64
+}
+
+func newBrowsePendingQueue(stateDir string) (*browsePendingQueue, error) {
+	root := ""
+	if stateDir != "" {
+		root = filepath.Join(stateDir, "snapshot-checks")
+		if err := privateRestoreRoot(root); err != nil {
+			return nil, err
+		}
+	}
+	file, err := os.CreateTemp(root, "browse-pending-")
+	if err != nil {
+		return nil, err
+	}
+	return &browsePendingQueue{path: file.Name(), file: file}, nil
+}
+
+func (q *browsePendingQueue) Push(entry physicalTreeEntry) error {
+	data, err := json.Marshal(browsePendingEntry{
+		Path: entry.Path, Rel: entry.Rel, Name: entry.Name, Type: entry.Type, Size: entry.Size,
+		MTime: entry.MTime.UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if _, err = q.file.WriteAt(data, q.writeOff); err != nil {
+		return err
+	}
+	q.writeOff += int64(len(data))
+	return nil
+}
+
+func (q *browsePendingQueue) Pop() (physicalTreeEntry, bool, error) {
+	if q.readOffset >= q.writeOff {
+		return physicalTreeEntry{}, false, nil
+	}
+	if _, err := q.file.Seek(q.readOffset, io.SeekStart); err != nil {
+		return physicalTreeEntry{}, false, err
+	}
+	line, err := bufio.NewReader(q.file).ReadBytes('\n')
+	if err != nil {
+		return physicalTreeEntry{}, false, err
+	}
+	q.readOffset += int64(len(line))
+	var raw browsePendingEntry
+	if err = json.Unmarshal(line[:len(line)-1], &raw); err != nil {
+		return physicalTreeEntry{}, false, err
+	}
+	modified, err := time.Parse(time.RFC3339Nano, raw.MTime)
+	if err != nil {
+		return physicalTreeEntry{}, false, err
+	}
+	return physicalTreeEntry{Path: raw.Path, Rel: raw.Rel, Name: raw.Name, Type: raw.Type, Size: raw.Size, MTime: modified}, true, nil
+}
+
+func (q *browsePendingQueue) Close() error {
+	if q == nil {
+		return nil
+	}
+	var err error
+	if q.file != nil {
+		err = errors.Join(err, q.file.Close())
+	}
+	if q.path != "" {
+		err = errors.Join(err, os.Remove(q.path))
 	}
 	return err
 }

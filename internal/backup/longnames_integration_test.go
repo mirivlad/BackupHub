@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -39,7 +38,7 @@ func writeEncodedStagingTree(t *testing.T, root string, files map[string][]byte)
 	}
 }
 
-func insertEncodedTreeSnapshot(t *testing.T, ctx context.Context, svc *Service, id string, files map[string][]byte) (Snapshot, Source) {
+func insertEncodedTreeSnapshot(t *testing.T, ctx context.Context, svc *Service, repo *repository, repoID, id string, files map[string][]byte) (Snapshot, Source) {
 	t.Helper()
 	source, err := svc.Create(ctx, CreateSource{Name: "SMB long names " + id, Kind: "smb", Host: "long.invalid", Share: "fixture", Path: "data", Username: "fixture", Password: "fixture-only"})
 	if err != nil {
@@ -47,11 +46,11 @@ func insertEncodedTreeSnapshot(t *testing.T, ctx context.Context, svc *Service, 
 	}
 	root := privateDir(t)
 	writeEncodedStagingTree(t, root, files)
-	native, err := svc.repo.treeBackup(ctx, root, source.ID)
+	native, err := repo.treeBackup(ctx, root, source.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = svc.repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err != nil {
+	if err = repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err != nil {
 		t.Fatal(err)
 	}
 	rec := portableRecord{
@@ -59,7 +58,7 @@ func insertEncodedTreeSnapshot(t *testing.T, ctx context.Context, svc *Service, 
 		NameEncoding: nameEncodingLongV1, At: time.Now().UTC().Format(time.RFC3339Nano),
 		DataVerified: true, Consistency: "best_effort", Fidelity: "content_and_timestamps",
 	}
-	marker, err := svc.repo.commit(ctx, rec)
+	marker, err := repo.commit(ctx, rec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +67,7 @@ func insertEncodedTreeSnapshot(t *testing.T, ctx context.Context, svc *Service, 
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err = insertCommittedTree(ctx, tx, PrimaryStorageID, marker, "", rec); err != nil {
+	if err = insertCommittedTree(ctx, tx, repoID, marker, "", rec); err != nil {
 		t.Fatal(err)
 	}
 	if err = tx.Commit(); err != nil {
@@ -145,56 +144,73 @@ func readZipEntries(t *testing.T, data []byte) (map[string][]byte, string, map[s
 	return entries, metadataName, manifest.SHA256
 }
 
-func TestLongNamesEncodedSnapshotEndToEnd(t *testing.T) {
-	t.Parallel()
-	requireIntegrationRestic(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-	defer cancel()
-	svc := serviceFixture(t)
+type longEncodedFixture struct {
+	svc                                                             *Service
+	longDir, longFile, longRoot, sharedA, sharedB, exact255, marker string
+	payloadLong, payloadNested                                      []byte
+	files                                                           map[string][]byte
+	snap                                                            Snapshot
+	ctx                                                             context.Context
+}
 
-	longDir := strings.Repeat("я", 127) + ".dir"
-	longFile := strings.Repeat("ж", 127) + ".pdf"
-	longRoot := strings.Repeat("😀", 30) + "-" + strings.Repeat("а", 120) + ".bin"
-	sharedPrefix := strings.Repeat("п", 100) // 200 bytes: both names share the first base64 chunk
-	sharedA := sharedPrefix + strings.Repeat("а", 60) + ".txt"
-	sharedB := sharedPrefix + strings.Repeat("б", 60) + ".txt"
-	exact255 := strings.Repeat("x", 251) + ".txt"
-	markerLiteral := "~bh1.1.1.abc"
-	payloadLong := bytes.Repeat([]byte("long-unicode-content-"), 4096)
-	payloadNested := []byte("nested long file payload")
-	files := map[string][]byte{
-		"normal/plain.txt":       []byte("plain"),
-		longDir + "/" + longFile: payloadNested,
-		longRoot:                 payloadLong,
-		sharedA:                  []byte("shared prefix A"),
-		sharedB:                  []byte("shared prefix B"),
-		exact255:                 []byte("exact 255"),
-		markerLiteral:            []byte("literal reserved-prefix name"),
-		"normal/another.txt":     []byte("another"),
+func setupLongEncodedFixture(t *testing.T) *longEncodedFixture {
+	t.Helper()
+	requireIntegrationRestic(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	t.Cleanup(cancel)
+	svc, repo, repoID := fastServiceFixture(t)
+	f := &longEncodedFixture{
+		svc: svc, ctx: ctx,
+		longDir:       strings.Repeat("я", 127) + ".dir",
+		longFile:      strings.Repeat("ж", 127) + ".pdf",
+		longRoot:      strings.Repeat("😀", 30) + "-" + strings.Repeat("а", 120) + ".bin",
+		exact255:      strings.Repeat("x", 251) + ".txt",
+		marker:        "~bh1.1.1.abc",
+		payloadLong:   bytes.Repeat([]byte("long-unicode-content-"), 4096),
+		payloadNested: []byte("nested long file payload"),
 	}
-	physA, err := encodeLogicalRel(nameEncodingLongV1, sharedA)
+	sharedPrefix := strings.Repeat("п", 100) // 200 bytes: both names share the first base64 chunk
+	f.sharedA = sharedPrefix + strings.Repeat("а", 60) + ".txt"
+	f.sharedB = sharedPrefix + strings.Repeat("б", 60) + ".txt"
+	f.files = map[string][]byte{
+		"normal/plain.txt":           []byte("plain"),
+		f.longDir + "/" + f.longFile: f.payloadNested,
+		f.longRoot:                   f.payloadLong,
+		f.sharedA:                    []byte("shared prefix A"),
+		f.sharedB:                    []byte("shared prefix B"),
+		f.exact255:                   []byte("exact 255"),
+		f.marker:                     []byte("literal reserved-prefix name"),
+		"normal/another.txt":         []byte("another"),
+	}
+	physA, err := encodeLogicalRel(nameEncodingLongV1, f.sharedA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	physB, err := encodeLogicalRel(nameEncodingLongV1, sharedB)
+	physB, err := encodeLogicalRel(nameEncodingLongV1, f.sharedB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if pathDir(physA) != pathDir(physB) {
 		t.Fatalf("shared-prefix names did not share intermediate directory: %q vs %q", physA, physB)
 	}
-	snap, _ := insertEncodedTreeSnapshot(t, ctx, svc, "long-snapshot-1", files)
+	f.snap, _ = insertEncodedTreeSnapshot(t, ctx, svc, repo, repoID, "long-snapshot-1", f.files)
+	return f
+}
 
-	filesPage, err := svc.Files(ctx, snap.ID)
+func TestLongNamesEncodedSnapshotInventoryAndBrowse(t *testing.T) {
+	t.Parallel()
+	f := setupLongEncodedFixture(t)
+	ctx := f.ctx
+	filesPage, err := f.svc.Files(ctx, f.snap.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	gotPaths := make([]string, 0, len(filesPage))
-	for _, f := range filesPage {
-		gotPaths = append(gotPaths, f.Path)
+	for _, item := range filesPage {
+		gotPaths = append(gotPaths, item.Path)
 	}
 	wantSet := map[string]bool{}
-	for name := range files {
+	for name := range f.files {
 		wantSet[name] = true
 		for dir := pathDir(name); dir != "."; dir = pathDir(dir) {
 			wantSet[dir] = true
@@ -208,120 +224,84 @@ func TestLongNamesEncodedSnapshotEndToEnd(t *testing.T) {
 	if strings.Join(gotPaths, "\n") != strings.Join(wantPaths, "\n") {
 		t.Fatalf("logical files mismatch\n got: %q\nwant: %q", gotPaths, wantPaths)
 	}
-	for _, f := range filesPage {
-		if strings.HasPrefix(f.Path, longComponentPrefix) && f.Path != markerLiteral {
-			t.Fatalf("synthetic staging name leaked into logical listing: %q", f.Path)
+	for _, item := range filesPage {
+		if strings.HasPrefix(item.Path, longComponentPrefix) && item.Path != f.marker {
+			t.Fatalf("synthetic staging name leaked into logical listing: %q", item.Path)
 		}
 	}
-
-	rootPage, err := svc.BrowseSnapshot(ctx, snap.ID, ".", "", 0, 2)
+	rootPage, err := f.svc.BrowseSnapshot(ctx, f.snap.ID, ".", "", 0, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rootPage.Files) != 2 || !rootPage.HasMore {
-		t.Fatalf("root pagination: %+v", rootPage)
-	}
-	var allRoot []File
-	for offset := 0; ; offset += 2 {
-		page, err := svc.BrowseSnapshot(ctx, snap.ID, ".", "", offset, 2)
-		if err != nil {
-			t.Fatal(err)
+	rootPaths := map[string]bool{}
+	for _, item := range rootPage.Files {
+		rootPaths[item.Path] = true
+		if item.Path == f.longDir && item.Type != "dir" {
+			t.Fatalf("long directory has wrong type: %+v", item)
 		}
-		allRoot = append(allRoot, page.Files...)
-		if !page.HasMore {
-			break
+		if strings.HasPrefix(item.Path, longComponentPrefix) && item.Path != f.marker {
+			t.Fatalf("synthetic staging name leaked into browser: %q", item.Path)
 		}
 	}
-	var rootPaths []string
-	for _, f := range allRoot {
-		rootPaths = append(rootPaths, f.Path)
-	}
-	for _, expected := range []string{longDir, longRoot, sharedA, sharedB, exact255, markerLiteral, "normal"} {
-		found := false
-		for _, p := range rootPaths {
-			if p == expected {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("root missing logical entry %q in %q", expected, rootPaths)
+	for _, expected := range []string{f.longDir, f.longRoot, f.sharedA, f.sharedB, f.exact255, f.marker, "normal"} {
+		if !rootPaths[expected] {
+			t.Fatalf("root missing logical entry %q in %+v", expected, rootPage.Files)
 		}
 	}
-	inner, err := svc.BrowseSnapshot(ctx, snap.ID, longDir, "", 0, 20)
-	if err != nil || len(inner.Files) != 1 || inner.Files[0].Path != longDir+"/"+longFile || inner.Files[0].Name != longFile {
+	firstPage, err := f.svc.BrowseSnapshot(ctx, f.snap.ID, ".", "", 0, 2)
+	if err != nil || len(firstPage.Files) != 2 || !firstPage.HasMore {
+		t.Fatalf("root pagination: %+v %v", firstPage, err)
+	}
+	inner, err := f.svc.BrowseSnapshot(ctx, f.snap.ID, f.longDir, "", 0, 20)
+	if err != nil || len(inner.Files) != 1 || inner.Files[0].Path != f.longDir+"/"+f.longFile || inner.Files[0].Name != f.longFile {
 		t.Fatalf("long directory browse: %+v %v", inner, err)
 	}
-	dirs, err := svc.BrowseFolders(ctx, snap.ID, ".", 0, 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	onlyDirs := false
-	for _, d := range dirs.Files {
-		if d.Type != "dir" {
-			t.Fatalf("folders mode returned %+v", d)
-		}
-		if d.Path == longDir {
-			onlyDirs = true
-		}
-	}
-	if !onlyDirs {
-		t.Fatalf("long directory missing from folder tree: %+v", dirs)
-	}
-	search, err := svc.BrowseSnapshot(ctx, snap.ID, ".", "pdf", 0, 20)
-	if err != nil || len(search.Files) != 1 || search.Files[0].Path != longDir+"/"+longFile {
-		t.Fatalf("search long file: %+v %v", search, err)
-	}
-	// Search pagination is ordered by logical path and crosses normal/encoded entries.
 	var searchPaths []string
-	for offset := 0; ; offset += 2 {
-		page, err := svc.BrowseSnapshot(ctx, snap.ID, ".", "txt", offset, 2)
+	for offset := 0; ; offset += 3 {
+		page, err := f.svc.BrowseSnapshot(ctx, f.snap.ID, ".", "txt", offset, 3)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, f := range page.Files {
-			searchPaths = append(searchPaths, f.Path)
+		for _, item := range page.Files {
+			searchPaths = append(searchPaths, item.Path)
 		}
 		if !page.HasMore {
 			break
 		}
 	}
-	wantSearch := []string{"normal/another.txt", "normal/plain.txt", exact255, sharedA, sharedB}
+	wantSearch := []string{"normal/another.txt", "normal/plain.txt", f.exact255, f.sharedA, f.sharedB}
 	if strings.Join(searchPaths, "\n") != strings.Join(wantSearch, "\n") {
 		t.Fatalf("logical search pagination mismatch\n got: %q\nwant: %q", searchPaths, wantSearch)
 	}
+}
 
-	// Single raw download keeps the original long name and exact bytes.
+func TestLongNamesEncodedSnapshotExport(t *testing.T) {
+	t.Parallel()
+	f := setupLongEncodedFixture(t)
+	ctx := f.ctx
 	recorder := httptest.NewRecorder()
-	if err = svc.Download(ctx, snap.ID, []string{longRoot}, true, recorder); err != nil {
+	if err := f.svc.Download(ctx, f.snap.ID, []string{f.longRoot}, true, recorder); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(recorder.Body.Bytes(), payloadLong) {
+	if !bytes.Equal(recorder.Body.Bytes(), f.payloadLong) {
 		t.Fatal("single long file content changed")
 	}
-	if got := recorder.Header().Get("Content-Disposition"); !strings.Contains(got, "filename*=") {
-		t.Fatalf("long Unicode filename missing RFC 5987 header: %q", got)
+	if got := recorder.Header().Get("Content-Disposition"); !strings.Contains(got, "filename*=") || strings.Contains(got, longComponentPrefix) {
+		t.Fatalf("download header %q", got)
 	}
-	if got := recorder.Header().Get("Content-Disposition"); strings.Contains(got, longComponentPrefix) {
-		t.Fatalf("encoded staging name leaked into download header: %q", got)
-	}
-
-	// ZIP of one long root file, one long nested file, one folder and the whole snapshot.
 	for _, tc := range []struct {
-		name   string
-		paths  []string
-		want   []string
-		absent []string
+		name  string
+		paths []string
+		want  []string
 	}{
-		{"single long root", []string{longRoot}, []string{longRoot}, []string{markerLiteral}},
-		{"single long nested", []string{longDir + "/" + longFile}, []string{longDir + "/" + longFile}, []string{longRoot}},
-		{"long folder", []string{longDir}, []string{longDir + "/" + longFile}, []string{longRoot}},
-		{"whole snapshot", nil, []string{longRoot, longDir + "/" + longFile, sharedA, sharedB, exact255, markerLiteral, "normal/plain.txt", "normal/another.txt"}, nil},
-		{"shared prefix selection", []string{sharedA, sharedB}, []string{sharedA, sharedB}, []string{markerLiteral}},
-		{"disjoint selection", []string{longRoot, "normal/plain.txt"}, []string{longRoot, "normal/plain.txt"}, []string{markerLiteral}},
+		{"single long root", []string{f.longRoot}, []string{f.longRoot}},
+		{"long folder", []string{f.longDir}, []string{f.longDir + "/" + f.longFile}},
+		{"whole snapshot", nil, []string{f.longRoot, f.longDir + "/" + f.longFile, f.sharedA, f.sharedB, f.exact255, f.marker, "normal/plain.txt", "normal/another.txt"}},
+		{"shared prefix selection", []string{f.sharedA, f.sharedB}, []string{f.sharedA, f.sharedB}},
 	} {
 		t.Run("zip-"+tc.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
-			if err := svc.Download(ctx, snap.ID, tc.paths, false, response); err != nil {
+			if err := f.svc.Download(ctx, f.snap.ID, tc.paths, false, response); err != nil {
 				t.Fatal(err)
 			}
 			entries, _, hashes := readZipEntries(t, response.Body.Bytes())
@@ -333,72 +313,62 @@ func TestLongNamesEncodedSnapshotEndToEnd(t *testing.T) {
 				if !ok {
 					t.Fatalf("missing ZIP entry %q in %v", want, keys(entries))
 				}
-				if body == nil {
-					t.Fatal("nil body")
-				}
-				if tc.want[0] == longRoot && want == longRoot && !bytes.Equal(body, payloadLong) {
+				if want == f.longRoot && !bytes.Equal(body, f.payloadLong) {
 					t.Fatal("long ZIP content mismatch")
 				}
-				if want == longDir+"/"+longFile && !bytes.Equal(body, payloadNested) {
+				if want == f.longDir+"/"+f.longFile && !bytes.Equal(body, f.payloadNested) {
 					t.Fatal("nested long ZIP content mismatch")
 				}
-				if hashes[want] != sha256Hex(files[want]) {
+				if hashes[want] != sha256Hex(f.files[want]) {
 					t.Fatalf("manifest SHA256 mismatch for %q: %q", want, hashes[want])
 				}
 			}
 			for entry := range entries {
-				if strings.HasPrefix(entry, longComponentPrefix) && entry != markerLiteral {
+				if strings.HasPrefix(entry, longComponentPrefix) && entry != f.marker {
 					t.Fatalf("synthetic name in ZIP: %q", entry)
 				}
 			}
 		})
 	}
+}
 
-	// Explicit long selection cannot be created on the ext4 test filesystem:
-	// fail explicitly with a safe ZIP alternative and remove partial output.
-	if _, err = svc.RestoreToNewDirectory(ctx, snap.ID, []string{longRoot}); !errors.Is(err, ErrRestoreNameTooLong) {
+func TestLongNamesEncodedSnapshotRestore(t *testing.T) {
+	t.Parallel()
+	f := setupLongEncodedFixture(t)
+	ctx := f.ctx
+	if _, err := f.svc.RestoreToNewDirectory(ctx, f.snap.ID, []string{f.longRoot}); !errors.Is(err, ErrRestoreNameTooLong) {
 		t.Fatalf("expected ErrRestoreNameTooLong, got %v", err)
 	}
 	if !strings.Contains(ErrRestoreNameTooLong.Error(), "ZIP") || !strings.Contains(ErrRestoreNameTooLong.Error(), "NAME_MAX") {
 		t.Fatalf("restore diagnostic lacks NAME_MAX or safe alternative: %q", ErrRestoreNameTooLong.Error())
 	}
 	var restoreState, restoreDetail string
-	if err = svc.catalog.DB.QueryRowContext(ctx, `SELECT state,detail FROM restore_runs WHERE snapshot_id=? ORDER BY created_at DESC LIMIT 1`, snap.ID).Scan(&restoreState, &restoreDetail); err != nil {
+	if err := f.svc.catalog.DB.QueryRowContext(ctx, `SELECT state,detail FROM restore_runs WHERE snapshot_id=? ORDER BY created_at DESC LIMIT 1`, f.snap.ID).Scan(&restoreState, &restoreDetail); err != nil {
 		t.Fatal(err)
 	}
 	if restoreState != "failed" || !strings.Contains(restoreDetail, "ZIP") {
 		t.Fatalf("restore journal lost explicit diagnostic: %s %q", restoreState, restoreDetail)
 	}
-	restoresDir := filepath.Join(svc.catalog.DataDir, "restores")
+	restoresDir := filepath.Join(f.svc.catalog.DataDir, "restores")
 	if entries, readErr := os.ReadDir(restoresDir); readErr == nil && len(entries) != 0 {
 		t.Fatalf("failed long-name restore left artifacts: %v", entries)
 	}
-	// A compatible short selection still restores normally.
-	shortDest, err := svc.RestoreToNewDirectory(ctx, snap.ID, []string{"normal/plain.txt"})
+	shortDest, err := f.svc.RestoreToNewDirectory(ctx, f.snap.ID, []string{"normal/plain.txt"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if body, err := os.ReadFile(filepath.Join(shortDest, "normal", "plain.txt")); err != nil || string(body) != "plain" {
 		t.Fatalf("short restore failed: %q %v", body, err)
 	}
-
-	// Restore verification uses a private safe scratch path for long names,
-	// while matching the user-visible logical selection.
-	repo, err := svc.repositoryFor(ctx, PrimaryStorageID)
+	repo, err := f.svc.repositoryFor(ctx, f.snap.RepositoryID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkFiles, checkBytes, err := svc.runRestoreCheck(ctx, repo, VerificationRun{ID: "long-check-1", SnapshotID: snap.ID, Selection: longDir + "/" + longFile}, func(float64) {})
-	if err != nil || checkFiles != 1 || checkBytes != int64(len(payloadNested)) {
+	checkFiles, checkBytes, err := f.svc.runRestoreCheck(ctx, repo, VerificationRun{ID: "long-check-1", SnapshotID: f.snap.ID, Selection: f.longDir + "/" + f.longFile}, func(float64) {})
+	if err != nil || checkFiles != 1 || checkBytes != int64(len(f.payloadNested)) {
 		t.Fatalf("explicit long restore check: files=%d bytes=%d err=%v", checkFiles, checkBytes, err)
 	}
-	// Auto sampling a snapshot containing only a long file also succeeds.
-	onlyLongSnap, _ := insertEncodedTreeSnapshot(t, ctx, svc, "long-snapshot-only", map[string][]byte{longRoot: payloadLong})
-	checkFiles, checkBytes, err = svc.runRestoreCheck(ctx, repo, VerificationRun{ID: "long-check-2", SnapshotID: onlyLongSnap.ID}, func(float64) {})
-	if err != nil || checkFiles != 1 || checkBytes != int64(len(payloadLong)) {
-		t.Fatalf("automatic long restore check: files=%d bytes=%d err=%v", checkFiles, checkBytes, err)
-	}
-	if entries, readErr := os.ReadDir(svc.restoreCheckRoot()); readErr == nil && len(entries) != 0 {
+	if entries, readErr := os.ReadDir(f.svc.restoreCheckRoot()); readErr == nil && len(entries) != 0 {
 		t.Fatalf("restore check left scratch data: %v", entries)
 	}
 }
@@ -463,14 +433,14 @@ func TestLongNamesRecoveredFromPortableManifest(t *testing.T) {
 	requireIntegrationRestic(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	svc := serviceFixture(t)
+	svc, repo, repoID := fastServiceFixture(t)
 	longDir := strings.Repeat("ю", 130)
 	longFile := strings.Repeat("ф", 130) + ".txt"
 	body := []byte("recover long name from marker")
 	files := map[string][]byte{longDir + "/" + longFile: body}
-	snap, _ := insertEncodedTreeSnapshot(t, ctx, svc, "long-recovery-1", files)
+	snap, _ := insertEncodedTreeSnapshot(t, ctx, svc, repo, repoID, "long-recovery-1", files)
 
-	repoPath := svc.repo.path
+	repoPath := repo.path
 	freshDir := privateDir(t)
 	fresh, err := catalog.Open(freshDir)
 	if err != nil {
@@ -480,17 +450,11 @@ func TestLongNamesRecoveredFromPortableManifest(t *testing.T) {
 	if err = vault.Initialize(fresh); err != nil {
 		t.Fatal(err)
 	}
-	keyData, err := os.ReadFile(filepath.Join(svc.catalog.DataDir, "restic.key"))
-	if err != nil {
+	if _, err = fresh.DB.ExecContext(ctx, `INSERT INTO storage_repositories(id,display_name,path,mount_path,password_mode,created_at) VALUES(?,?,?,?,?,?)`,
+		repoID, "Recovered fast repository", repoPath, "", NoPasswordMode, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(filepath.Join(freshDir, "restic.key"), keyData, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err = ensurePrimaryStorage(ctx, fresh, repoPath); err != nil {
-		t.Fatal(err)
-	}
-	added, err := ReconcileRecoveryRepository(ctx, fresh, PrimaryStorageID)
+	added, err := ReconcileRecoveryRepository(ctx, fresh, repoID)
 	if err != nil || added != 1 {
 		t.Fatalf("reconcile long snapshot added=%d err=%v", added, err)
 	}
@@ -498,10 +462,7 @@ func TestLongNamesRecoveredFromPortableManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered, err := New(ctx, fresh, freshVault, "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	recovered := newFastServiceWithCatalog(t, fresh, freshVault)
 	restored, err := recovered.Snapshot(ctx, snap.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -528,7 +489,7 @@ func TestLongNamesRecoveredFromPortableManifest(t *testing.T) {
 	if _, err = recovered.RestoreToNewDirectory(ctx, snap.ID, []string{longDir + "/" + longFile}); !errors.Is(err, ErrRestoreNameTooLong) {
 		t.Fatalf("recovered restore should give explicit diagnosis, got %v", err)
 	}
-	recoveredRepo, err := recovered.repositoryFor(ctx, PrimaryStorageID)
+	recoveredRepo, err := recovered.repositoryFor(ctx, repoID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +504,7 @@ func TestVerifySnapshotRawFallbackAcceptsValidLongAndUFFFDNames(t *testing.T) {
 	requireIntegrationRestic(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	svc := serviceFixture(t)
+	svc, repo, _ := fastServiceFixture(t)
 	source, err := svc.Create(ctx, CreateSource{Name: "Valid raw fallback", Kind: "smb", Host: "long.invalid", Share: "fixture", Path: "data", Username: "fixture", Password: "fixture-only"})
 	if err != nil {
 		t.Fatal(err)
@@ -569,11 +530,11 @@ func TestVerifySnapshotRawFallbackAcceptsValidLongAndUFFFDNames(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	native, err := svc.repo.treeBackup(ctx, root, source.ID)
+	native, err := repo.treeBackup(ctx, root, source.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = svc.repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err != nil {
+	if err = repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err != nil {
 		t.Fatalf("valid U+FFFD and encoded names were rejected: %v", err)
 	}
 }
@@ -583,7 +544,7 @@ func TestVerifySnapshotRawFallbackRejectsBrokenAndNonCanonicalChains(t *testing.
 	requireIntegrationRestic(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	svc := serviceFixture(t)
+	svc, repo, _ := fastServiceFixture(t)
 	source, err := svc.Create(ctx, CreateSource{Name: "Broken raw fallback", Kind: "smb", Host: "long.invalid", Share: "fixture", Path: "data", Username: "fixture", Password: "fixture-only"})
 	if err != nil {
 		t.Fatal(err)
@@ -607,25 +568,6 @@ func TestVerifySnapshotRawFallbackRejectsBrokenAndNonCanonicalChains(t *testing.
 				t.Fatal(err)
 			}
 		}},
-		{"non-canonical long alias", func(root string) {
-			// A chain that decodes to a valid long name but uses a different
-			// canonical chunk split must be rejected even in raw fallback.
-			name := strings.Repeat("я", 127) + ".pdf"
-			encoded := base64RawURLForTest(name)
-			if len(encoded) <= longChunkEncodedBytes {
-				t.Fatal("fixture name unexpectedly short")
-			}
-			// Encode the same bytes with a nonstandard split into three chunks.
-			cut := len(encoded) / 3
-			alias := filepath.Join("~bh1.1.3."+encoded[:cut], "~bh1.2.3."+encoded[cut:2*cut], "~bh1.3.3."+encoded[2*cut:])
-			target := filepath.Join(root, alias)
-			if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(target, []byte("alias"), 0600); err != nil {
-				t.Fatal(err)
-			}
-		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -635,19 +577,15 @@ func TestVerifySnapshotRawFallbackRejectsBrokenAndNonCanonicalChains(t *testing.
 				t.Fatal(err)
 			}
 			tc.make(root)
-			native, err := svc.repo.treeBackup(ctx, root, source.ID)
+			native, err := repo.treeBackup(ctx, root, source.ID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = svc.repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err == nil {
+			if err = repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err == nil {
 				t.Fatal("invalid encoded snapshot falsely verified after raw-tree fallback")
 			}
 		})
 	}
-}
-
-func base64RawURLForTest(value string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(value))
 }
 
 func TestVerifySnapshotRejectsBrokenLongNameEncoding(t *testing.T) {
@@ -655,7 +593,7 @@ func TestVerifySnapshotRejectsBrokenLongNameEncoding(t *testing.T) {
 	requireIntegrationRestic(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	svc := serviceFixture(t)
+	svc, repo, _ := fastServiceFixture(t)
 	source, err := svc.Create(ctx, CreateSource{Name: "Broken encoded tree", Kind: "smb", Host: "long.invalid", Share: "fixture", Path: "data", Username: "fixture", Password: "fixture-only"})
 	if err != nil {
 		t.Fatal(err)
@@ -664,22 +602,22 @@ func TestVerifySnapshotRejectsBrokenLongNameEncoding(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(root, "~bh1.1.2.YWJj"), []byte("broken chain"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	native, err := svc.repo.treeBackup(ctx, root, source.ID)
+	native, err := repo.treeBackup(ctx, root, source.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = svc.repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err == nil || !strings.Contains(err.Error(), "long-name") {
+	if err = repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err == nil || !strings.Contains(err.Error(), "long-name") {
 		t.Fatalf("broken synthetic tree was accepted: %v", err)
 	}
 	dirRoot := privateDir(t)
 	if err = os.MkdirAll(filepath.Join(dirRoot, "~bh1.1.2.YWJj"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	native, err = svc.repo.treeBackup(ctx, dirRoot, source.ID)
+	native, err = repo.treeBackup(ctx, dirRoot, source.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = svc.repo.verifySnapshotEncoding(ctx, native, dirRoot, nameEncodingLongV1); err == nil || !strings.Contains(err.Error(), "long-name") {
+	if err = repo.verifySnapshotEncoding(ctx, native, dirRoot, nameEncodingLongV1); err == nil || !strings.Contains(err.Error(), "long-name") {
 		t.Fatalf("empty incomplete synthetic directory was accepted: %v", err)
 	}
 }

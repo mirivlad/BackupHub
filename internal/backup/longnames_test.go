@@ -158,6 +158,43 @@ func encodeLongComponentForTest(t *testing.T, name string) string {
 	return strings.Join(parts, "/")
 }
 
+func TestLongNameEncodingRejectsNonCanonicalLongAlias(t *testing.T) {
+	name := strings.Repeat("я", 127) + ".pdf"
+	encoded := base64.RawURLEncoding.EncodeToString([]byte(name))
+	if len(encoded) <= longChunkEncodedBytes {
+		t.Fatal("fixture name unexpectedly short")
+	}
+	cut := len(encoded) / 3
+	alias := strings.Join([]string{
+		"~bh1.1.3." + encoded[:cut],
+		"~bh1.2.3." + encoded[cut:2*cut],
+		"~bh1.3.3." + encoded[2*cut:],
+	}, "/")
+	if decoded, complete, err := decodePhysicalRel(nameEncodingLongV1, alias); err == nil || complete || decoded != "" {
+		t.Fatalf("accepted non-canonical long alias: %q %v %v", decoded, complete, err)
+	}
+}
+
+func TestRestoreCheckPlannerAutoSelectsLongNameWithoutRestic(t *testing.T) {
+	longRoot := strings.Repeat("я", 127) + ".pdf"
+	physical, err := encodeLogicalRel(nameEncodingLongV1, longRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := []treeEntry{{Path: "/staging/" + physical, Type: "file", Size: 1234}}
+	got, size, err := planRestoreCheckEncoded(func(visit func(treeEntry) error) error {
+		for _, entry := range entries {
+			if err := visit(entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, "/staging", nameEncodingLongV1, "")
+	if err != nil || len(got) != 1 || size != 1234 || got[0].LogicalPath != longRoot {
+		t.Fatalf("auto planner long selection: %+v size=%d err=%v", got, size, err)
+	}
+}
+
 func TestLegacyNameEncodingIsIdentity(t *testing.T) {
 	for _, value := range []string{".", "plain.txt", "folder/файл.txt", "~bh1.1.1.abc"} {
 		physical, err := encodeLogicalRel(nameEncodingNone, value)
