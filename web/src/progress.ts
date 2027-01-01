@@ -83,7 +83,7 @@ export function phaseDuration(phase:ProgressPhase):string{
  return formatDuration(end-start);
 }
 export function outcomeLabel(outcome:string|undefined):string{
- return ({completed:'Успешно',failed:'Ошибка',interrupted:'Прервано'} as Record<string,string>)[outcome??'']??'';
+ return ({completed:'Успешно',failed:'Ошибка',interrupted:'Прервано',cancelled:'Отменено'} as Record<string,string>)[outcome??'']??'';
 }
 export function progressPercentText(phase:ProgressPhase):string{
  if(phase.percent!==undefined&&phase.percent!==null&&Number.isFinite(phase.percent))return Math.round(Math.min(1,Math.max(0,phase.percent))*100)+'%';

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/mirivlad/BackupHub/internal/domain"
@@ -17,12 +18,11 @@ func (s *Scheduler) RecoverInterrupted(ctx context.Context) (int64, error) {
 	defer tx.Rollback()
 	now := s.now()
 	type interrupted struct {
-		task     Task
-		stage    domain.JobState
-		progress string
+		task  Task
+		stage domain.JobState
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT e.id,e.interval_seconds,e.next_run_unix,e.retry_count,e.retry_interval_minutes,
-		o.id,o.attempt,o.last_run_id,o.recover_run_id IS NOT NULL,r.state,COALESCE(r.progress_json,'')
+		o.id,o.attempt,o.last_run_id,o.recover_run_id IS NOT NULL,r.state
 		FROM backup_operations o JOIN schedule_entries e ON e.id=o.schedule_id
 		JOIN schedule_runs r ON r.id=o.last_run_id WHERE o.state='running'`)
 	if err != nil {
@@ -33,7 +33,7 @@ func (s *Scheduler) RecoverInterrupted(ctx context.Context) (int64, error) {
 		var run interrupted
 		var seconds, next int64
 		t := &run.task
-		if err = rows.Scan(&t.ID, &seconds, &next, &t.retryCount, &t.retryMinutes, &t.OperationID, &t.Attempt, &t.RunID, &t.Recovering, &run.stage, &run.progress); err != nil {
+		if err = rows.Scan(&t.ID, &seconds, &next, &t.retryCount, &t.retryMinutes, &t.OperationID, &t.Attempt, &t.RunID, &t.Recovering, &run.stage); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -53,30 +53,17 @@ func (s *Scheduler) RecoverInterrupted(ctx context.Context) (int64, error) {
 		if err = finishAttempt(ctx, tx, run.task, run.stage, domain.JobInterrupted, "process_restart", FailureDetail("process_restart"), now); err != nil {
 			return 0, err
 		}
-		if run.progress != "" {
-			if _, err = tx.ExecContext(ctx, `UPDATE schedule_runs SET progress_json=? WHERE id=?`,
-				domain.FinalizeProgressJSON(run.progress, "interrupted", now), run.task.RunID); err != nil {
-				return 0, err
-			}
-		}
 	}
 	// The old schema had no logical operation ID or durable manual origin.
 	// Preserve its interrupted history and queue one catch-up.
-	legacyProgress, err := legacyProgressRows(ctx, tx)
-	if err != nil {
-		return 0, err
-	}
 	legacy, err := tx.ExecContext(ctx, `UPDATE schedule_runs SET failure_stage=state,state='interrupted',finished_at=?,
 		failure_code='process_restart',failure_detail=? WHERE finished_at IS NULL AND operation_id IS NULL`,
 		now.Format(time.RFC3339Nano), FailureDetail("process_restart"))
 	if err != nil {
 		return 0, err
 	}
-	for runID, raw := range legacyProgress {
-		if _, err = tx.ExecContext(ctx, `UPDATE schedule_runs SET progress_json=? WHERE id=?`,
-			domain.FinalizeProgressJSON(raw, "interrupted", now), runID); err != nil {
-			return 0, err
-		}
+	if err = reconcileTerminalProgressTx(ctx, tx, now); err != nil {
+		return 0, err
 	}
 	count, err := legacy.RowsAffected()
 	if err != nil {
@@ -89,20 +76,47 @@ func (s *Scheduler) RecoverInterrupted(ctx context.Context) (int64, error) {
 	return count + int64(len(runs)), tx.Commit()
 }
 
-func legacyProgressRows(ctx context.Context, tx *sql.Tx) (map[string]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,COALESCE(progress_json,'') FROM schedule_runs
-		WHERE finished_at IS NULL AND operation_id IS NULL AND progress_json<>''`)
+// reconcileTerminalProgressTx repairs terminal rows left by a crash between
+// an executor write and the scheduler transaction, or by an older version
+// that stored a contradictory final outcome. It is idempotent and runs inside
+// the recovery transaction.
+func reconcileTerminalProgressTx(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id,state,progress_json FROM schedule_runs
+		WHERE progress_json<>'' AND json_valid(progress_json)=1
+		AND (finished_at IS NOT NULL OR state IN ('completed','completed_with_warnings','failed','interrupted','cancelled','stale','waiting_for_source'))
+		AND (COALESCE(json_extract(progress_json,'$.final'),0)<>1
+		 OR COALESCE(json_extract(progress_json,'$.outcome'),'')<>CASE state
+			WHEN 'completed' THEN 'completed'
+			WHEN 'completed_with_warnings' THEN 'completed'
+			WHEN 'interrupted' THEN 'interrupted'
+			WHEN 'cancelled' THEN 'cancelled'
+			ELSE 'failed' END)`)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer rows.Close()
-	out := map[string]string{}
+	type repair struct {
+		id, state, raw string
+	}
+	var repairs []repair
 	for rows.Next() {
-		var id, raw string
-		if err = rows.Scan(&id, &raw); err != nil {
-			return nil, err
+		var item repair
+		if err = rows.Scan(&item.id, &item.state, &item.raw); err != nil {
+			_ = rows.Close()
+			return err
 		}
-		out[id] = raw
+		repairs = append(repairs, item)
 	}
-	return out, rows.Err()
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, item := range repairs {
+		finalized := domain.FinalizeProgressJSON(item.raw, domain.ProgressOutcomeForState(domain.JobState(item.state)), now)
+		if finalized == item.raw {
+			continue
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE schedule_runs SET progress_json=? WHERE id=?`, finalized, item.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }

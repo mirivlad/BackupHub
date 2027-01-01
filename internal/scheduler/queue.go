@@ -244,6 +244,9 @@ func finishAttempt(ctx context.Context, tx *sql.Tx, t Task, stage, state domain.
 		if err != nil {
 			return err
 		}
+		if err := finalizeRunProgressTx(ctx, tx, t.RunID, state, now); err != nil {
+			return err
+		}
 	} else if ready != nil {
 		if _, err := tx.ExecContext(ctx, `UPDATE schedule_runs SET next_retry_unix=? WHERE id=?`, ready, t.RunID); err != nil {
 			return err
@@ -264,6 +267,26 @@ func finishAttempt(ctx context.Context, tx *sql.Tx, t Task, stage, state domain.
 		}
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE schedule_entries SET active_run_id=NULL WHERE id=? AND active_run_id=?`, t.ID, t.RunID)
+	return err
+}
+
+func finalizeRunProgressTx(ctx context.Context, tx *sql.Tx, runID string, state domain.JobState, now time.Time) error {
+	var raw string
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(progress_json,'') FROM schedule_runs WHERE id=?`, runID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if raw == "" {
+		return nil
+	}
+	finalized := domain.FinalizeProgressJSON(raw, domain.ProgressOutcomeForState(state), now)
+	if finalized == raw {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE schedule_runs SET progress_json=? WHERE id=?`, finalized, runID)
 	return err
 }
 

@@ -70,8 +70,35 @@ func ParseProgress(raw string) *BackupProgress {
 	return &progress
 }
 
-// FinalizeProgressJSON marks any still-running phase as interrupted and saves
-// the final outcome after a service restart or hard interruption.
+// ProgressOutcomeForState maps the scheduler's durable run state to the
+// authoritative terminal progress outcome.
+func ProgressOutcomeForState(state JobState) string {
+	switch state {
+	case JobCompleted, JobWarnings:
+		return "completed"
+	case JobInterrupted:
+		return "interrupted"
+	case JobCancelled:
+		return "cancelled"
+	default:
+		return "failed"
+	}
+}
+
+func terminalPhaseState(outcome string) ProgressState {
+	switch outcome {
+	case "completed":
+		return ProgressDone
+	case "interrupted", "cancelled":
+		return ProgressInterrupted
+	default:
+		return ProgressFailed
+	}
+}
+
+// FinalizeProgressJSON applies the scheduler's authoritative terminal outcome,
+// clears live speed/ETA, and marks still-running phases with the matching
+// terminal state. Existing counters and paths are preserved.
 func FinalizeProgressJSON(raw, outcome string, at time.Time) string {
 	progress := ParseProgress(raw)
 	if progress == nil {
@@ -82,33 +109,28 @@ func FinalizeProgressJSON(raw, outcome string, at time.Time) string {
 	progress.Final = true
 	progress.Outcome = outcome
 	progress.UpdatedAt = finished
-	lastDone := -1
+	lastActive := -1
 	for i := range progress.Phases {
 		phase := &progress.Phases[i]
 		phase.SpeedBPS = 0
 		phase.ETASeconds = nil
 		switch phase.State {
 		case ProgressRunning:
-			if outcome == "completed" {
-				phase.State = ProgressDone
-			} else {
-				phase.State = ProgressInterrupted
-			}
+			phase.State = terminalPhaseState(outcome)
 			if phase.FinishedAt == nil {
 				phase.FinishedAt = &finished
 			}
-		case ProgressDone:
-			lastDone = i
+		case ProgressDone, ProgressFailed:
+			lastActive = i
 		}
 	}
-	// If the executor had already published a final completed record, but the
-	// scheduler's durable commit never happened and recovery marked the attempt
-	// interrupted, the scheduler is authoritative. Mark the last completed
-	// phase as interrupted so the progress timeline does not contradict it.
-	if outcome != "completed" && previousOutcome == "completed" && lastDone >= 0 {
-		progress.Phases[lastDone].State = ProgressInterrupted
-		if progress.Phases[lastDone].FinishedAt == nil {
-			progress.Phases[lastDone].FinishedAt = &finished
+	// If the executor recorded a different final outcome (or recovery marked
+	// the scheduler attempt terminal after executor progress), make the last
+	// active phase match the authoritative scheduler outcome.
+	if outcome != previousOutcome && outcome != "completed" && lastActive >= 0 {
+		progress.Phases[lastActive].State = terminalPhaseState(outcome)
+		if progress.Phases[lastActive].FinishedAt == nil {
+			progress.Phases[lastActive].FinishedAt = &finished
 		}
 	}
 	encoded, err := json.Marshal(progress)
