@@ -81,8 +81,8 @@ func TestFailedLocalResticAttemptPersistsProgressAndDiagnostics(t *testing.T) {
 case " $* " in
  *" backup --json "*)
   for last; do :; done
-  printf '{"message_type":"status","files_done":2,"bytes_done":2048,"total_files":10,"total_bytes":10000,"current_files":["%s/dir/inside.txt"]}\n' "$last"
-  printf '{"message_type":"status","files_done":3,"bytes_done":3072,"total_files":10,"total_bytes":10000,"current_files":["%s/dir/next.txt"]}\n' "$last"
+  printf '{"message_type":"status","seconds_remaining":10,"files_done":2,"bytes_done":2048,"total_files":10,"total_bytes":10000,"current_files":["%s/dir/inside.txt"]}\n' "$last"
+  printf '{"message_type":"status","seconds_remaining":8,"files_done":3,"bytes_done":3072,"total_files":10,"total_bytes":10000,"current_files":["%s/dir/next.txt"]}\n' "$last"
   echo "fixture-child-stderr" >&2
   exit 3
   ;;
@@ -192,8 +192,9 @@ func TestParallelAttemptsKeepIndependentProgress(t *testing.T) {
 	}
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
-	a := newProgressTrackerAt(func(progress domain.BackupProgress) { svc.saveProgress("run-a", progress) }, clock)
-	b := newProgressTrackerAt(func(progress domain.BackupProgress) { svc.saveProgress("run-b", progress) }, clock)
+	sinkA, sinkB := newProgressSink(svc.catalog.DB, "run-a"), newProgressSink(svc.catalog.DB, "run-b")
+	a := newProgressTrackerAt(sinkA.submit, clock)
+	b := newProgressTrackerAt(sinkB.submit, clock)
 	ctxA, ctxB := progressContext(a), progressContext(b)
 	noteProgressSource(ctxA, "smb", "staging")
 	noteProgressSource(ctxB, "sftp", "direct")
@@ -208,6 +209,8 @@ func TestParallelAttemptsKeepIndependentProgress(t *testing.T) {
 	noteResticStatus(ctxB, "/mnt/b", 4, 4000, 10, 10000, []string{"/mnt/b/four.bin"})
 	a.finish(errors.New("failed"), false)
 	b.finish(nil, false)
+	sinkA.waitFinal(progressFinalWait)
+	sinkB.waitFinal(progressFinalWait)
 	var rawA, rawB string
 	if err := svc.catalog.DB.QueryRow("SELECT progress_json FROM schedule_runs WHERE id='run-a'").Scan(&rawA); err != nil {
 		t.Fatal(err)
@@ -226,10 +229,12 @@ func TestParallelAttemptsKeepIndependentProgress(t *testing.T) {
 	if _, err := svc.catalog.DB.ExecContext(ctx, "INSERT INTO schedule_runs(id,schedule_id,state,started_at,attempt) VALUES('run-a2','job-a','queued','2027-01-01T00:05:00Z',2)"); err != nil {
 		t.Fatal(err)
 	}
-	retry := newProgressTrackerAt(func(progress domain.BackupProgress) { svc.saveProgress("run-a2", progress) }, clock)
+	sinkRetry := newProgressSink(svc.catalog.DB, "run-a2")
+	retry := newProgressTrackerAt(sinkRetry.submit, clock)
 	noteCapturePath(progressContext(retry), "retry/new.bin")
 	noteCaptureBytes(progressContext(retry), 7)
 	retry.finish(nil, false)
+	sinkRetry.waitFinal(progressFinalWait)
 	var rawRetry string
 	if err := svc.catalog.DB.QueryRow("SELECT progress_json FROM schedule_runs WHERE id='run-a2'").Scan(&rawRetry); err != nil {
 		t.Fatal(err)

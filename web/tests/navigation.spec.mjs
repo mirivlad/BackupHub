@@ -628,3 +628,40 @@ test('journal shows live run progress and final separate read/restic/new-data co
  await expect(finalRow).toContainText('Объём новых данных в пакетах (со сжатием): 512 КиБ');
  await expect(finalRow).toContainText('Файлы Restic: новых 3 · изменённых 1 · без изменений 9');
 });
+
+test('stalled progress hides speed and ETA, and final phases do not show remaining time',async({page})=>{
+ const old=new Date(Date.now()-30000).toISOString();
+ const now=new Date().toISOString();
+ const stalled={
+  version:1,phase:'restic',source_kind:'sftp',transport:'direct',updated_at:now,
+  phases:[
+   {key:'prepare',state:'done'},{key:'read',state:'skipped',detail:'Прямое чтение выполняет Restic'},
+   {key:'restic',state:'running',bytes:4000,files:4,total_bytes:10000,total_files:10,percent:0.4,speed_bps:0,current_path:'photos/current.jpg',last_progress_at:old},
+   {key:'verify',state:'pending'},{key:'publish',state:'pending'}
+  ]
+ };
+ const failedFinal={
+  version:1,phase:'',source_kind:'local',transport:'local',updated_at:now,final:true,outcome:'failed',
+  phases:[
+   {key:'prepare',state:'done'},{key:'read',state:'skipped'},
+   {key:'restic',state:'failed',bytes:4000,files:4,total_bytes:10000,total_files:10,percent:0.4,speed_bps:800,eta_seconds:8,current_path:'photos/current.jpg',last_progress_at:old},
+   {key:'verify',state:'pending'},{key:'publish',state:'pending'}
+  ]
+ };
+ const runs=[
+  {id:'run-stalled',task_id:job.id,state:'capturing',started_at:now,operation_id:'op-stalled',attempt:1,progress:stalled},
+  {id:'run-final-failed',task_id:job.id,state:'failed',started_at:old,finished_at:now,failure_code:'network_unavailable',failure_detail:'Соединение прервано.',operation_id:'op-final',attempt:1,progress:failedFinal}
+ ];
+ await fixture(page,{runningJob:true,jobProgress:stalled,failedRuns:runs});
+ await page.goto('/#/jobs');
+ const row=page.locator('tbody tr').filter({hasText:job.name});
+ await expect(row).toContainText('Нет прогресса');
+ await expect(row).not.toContainText('осталось');
+ await expect(row).not.toContainText('Б/с');
+ await page.goto('/#/runs');
+ const finalRow=page.locator('tbody tr').filter({hasText:'op-final'}).first();
+ await expect(finalRow).toContainText('Ошибка');
+ await finalRow.getByText('Этапы и итоги попытки').click();
+ await expect(finalRow).not.toContainText('осталось ~');
+ await expect(finalRow).not.toContainText('Б/с');
+});

@@ -445,7 +445,10 @@ func (r *repository) treeBackupWithRead(ctx context.Context, root, sourceID stri
 			BytesDone           uint64   `json:"bytes_done"`
 			TotalFiles          uint64   `json:"total_files"`
 			TotalBytes          uint64   `json:"total_bytes"`
+			SecondsRemaining    *uint64  `json:"seconds_remaining"`
 			CurrentFiles        []string `json:"current_files"`
+			Action              string   `json:"action"`
+			DataSize            *uint64  `json:"data_size"`
 			DataAdded           *uint64  `json:"data_added"`
 			DataAddedPacked     *uint64  `json:"data_added_packed"`
 			TotalFilesProcessed *uint64  `json:"total_files_processed"`
@@ -458,7 +461,19 @@ func (r *repository) treeBackupWithRead(ctx context.Context, root, sourceID stri
 			continue
 		}
 		if line.MessageType == "status" {
-			noteResticStatus(ctx, root, line.FilesDone, line.BytesDone, line.TotalFiles, line.TotalBytes, line.CurrentFiles)
+			// Restic only reports seconds_remaining after its scanner has
+			// finished (internal/ui/backup/progress.go). Until that signal,
+			// total_bytes/total_files may still grow and must stay an
+			// estimate rather than a determinate percentage/ETA.
+			scanFinished := line.SecondsRemaining != nil && *line.SecondsRemaining > 0
+			noteResticStatus(ctx, root, line.FilesDone, line.BytesDone, line.TotalFiles, line.TotalBytes, line.CurrentFiles, scanFinished)
+		}
+		if line.MessageType == "verbose_status" && line.Action == "scan_finished" {
+			var dataSize uint64
+			if line.DataSize != nil {
+				dataSize = *line.DataSize
+			}
+			noteResticScanFinished(ctx, line.TotalFiles, dataSize)
 		}
 		if line.MessageType == "summary" {
 			snapshot = line.SnapshotID

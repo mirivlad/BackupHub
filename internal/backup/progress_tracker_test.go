@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -76,29 +77,30 @@ func TestProgressResticETARequiresReliableTotalAndStability(t *testing.T) {
 	now = now.Add(2 * time.Second)
 	noteResticStatus(ctx, root, 4, 4000, 10, 10000, []string{root + "/four.bin"})
 	restic := phaseByKey(snapshots[len(snapshots)-1], "restic")
-	if restic.ETASeconds != nil {
-		t.Fatalf("ETA appeared before stable total and elapsed thresholds: %+v", restic)
+	if restic.ETASeconds != nil || restic.Percent != nil || restic.TotalBytes != nil {
+		t.Fatalf("total/percent/ETA appeared before a reliable total: %+v", restic)
 	}
-	if restic.Percent == nil || restic.TotalBytes == nil || *restic.TotalBytes != 10000 || restic.SpeedBPS <= 0 {
-		t.Fatalf("missing reliable total/percent/speed: %+v", restic)
+	if restic.SpeedBPS <= 0 || restic.Bytes != 4000 {
+		t.Fatalf("processed bytes/speed missing while total is indeterminate: %+v", restic)
 	}
 	now = now.Add(3 * time.Second)
 	noteResticStatus(ctx, root, 6, 6000, 10, 10000, []string{root + "/six.bin"})
 	restic = phaseByKey(snapshots[len(snapshots)-1], "restic")
-	if restic.ETASeconds == nil || *restic.ETASeconds <= 0 {
-		t.Fatalf("expected ETA with stable total: %+v", restic)
+	if restic.Percent == nil || restic.TotalBytes == nil || *restic.TotalBytes != 10000 ||
+		restic.ETASeconds == nil || *restic.ETASeconds <= 0 {
+		t.Fatalf("missing reliable total/percent/ETA: %+v", restic)
 	}
-	// A changed total makes the estimate unreliable until it stays stable.
+	// A changed total makes the estimate unreliable again.
 	now = now.Add(time.Second)
 	noteResticStatus(ctx, root, 7, 7000, 15, 20000, []string{root + "/seven.bin"})
 	restic = phaseByKey(snapshots[len(snapshots)-1], "restic")
-	if restic.ETASeconds != nil || restic.TotalBytes == nil || *restic.TotalBytes != 20000 {
-		t.Fatalf("changed total must hide ETA until stable: %+v", restic)
+	if restic.ETASeconds != nil || restic.TotalBytes != nil || restic.Percent != nil {
+		t.Fatalf("changed total must hide total/percent/ETA until stable: %+v", restic)
 	}
 	now = now.Add(4 * time.Second)
 	noteResticStatus(ctx, root, 9, 9000, 15, 20000, nil)
 	restic = phaseByKey(snapshots[len(snapshots)-1], "restic")
-	if restic.ETASeconds == nil || restic.CurrentPath != "seven.bin" {
+	if restic.ETASeconds == nil || restic.CurrentPath != "seven.bin" || restic.TotalBytes == nil || *restic.TotalBytes != 20000 {
 		t.Fatalf("ETA should return after stable total while preserving last path: %+v", restic)
 	}
 }
@@ -275,5 +277,153 @@ func TestProgressDirectModeFailurePreservesResticDiagnostics(t *testing.T) {
 	if restic.State != domain.ProgressFailed || restic.Files != 5 || restic.Bytes != 8192 ||
 		restic.CurrentPath != "photo/next.jpg" || restic.LastProgressAt == nil {
 		t.Fatalf("direct mode failed restic progress incomplete: %+v", restic)
+	}
+}
+
+func TestProgressStalledResticExpiresLiveSpeedAndETA(t *testing.T) {
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	var last domain.BackupProgress
+	tracker := newProgressTrackerAt(func(p domain.BackupProgress) { last = p }, func() time.Time { return now })
+	ctx := progressContext(tracker)
+	noteProgressSource(ctx, "sftp", "direct")
+	noteReadSkipped(ctx, "direct")
+	notePhaseStart(ctx, "restic", "")
+	noteResticStatus(ctx, "/source", 1, 1000, 10, 10000, []string{"/source/a"})
+	now = now.Add(5 * time.Second)
+	noteResticStatus(ctx, "/source", 4, 4000, 10, 10000, []string{"/source/b"})
+	restic := phaseByKey(last, "restic")
+	if restic.ETASeconds == nil || restic.SpeedBPS <= 0 {
+		t.Fatalf("fixture did not establish ETA: %+v", restic)
+	}
+	lastProgress := *restic.LastProgressAt
+	now = now.Add(90 * time.Second)
+	noteResticStatus(ctx, "/source", 4, 4000, 10, 10000, []string{"/source/b"})
+	restic = phaseByKey(last, "restic")
+	if restic.ETASeconds != nil || restic.SpeedBPS > 0 {
+		t.Fatalf("stalled restic kept live speed=%v eta=%v", restic.SpeedBPS, restic.ETASeconds)
+	}
+	if restic.LastProgressAt == nil || !restic.LastProgressAt.Equal(lastProgress) {
+		t.Fatalf("stall expiry fabricated a new LastProgressAt: %v want %v", restic.LastProgressAt, lastProgress)
+	}
+	if last.UpdatedAt.Before(now.Add(-time.Second)) {
+		t.Fatalf("stalled snapshot was not refreshed: updated=%s now=%s", last.UpdatedAt, now)
+	}
+}
+
+func TestProgressHeartbeatExpiresStaleAndFlushesThrottledDirty(t *testing.T) {
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	var last domain.BackupProgress
+	updates := make(chan struct{}, 8)
+	tracker := newProgressTrackerAt(func(p domain.BackupProgress) {
+		mu.Lock()
+		last = p
+		mu.Unlock()
+		select {
+		case updates <- struct{}{}:
+		default:
+		}
+	}, func() time.Time { return now })
+	ctx := progressContext(tracker)
+	noteProgressSource(ctx, "sftp", "direct")
+	noteReadSkipped(ctx, "direct")
+	notePhaseStart(ctx, "restic", "")
+	noteResticStatus(ctx, "/source", 1, 1000, 10, 10000, []string{"/source/a"}, true)
+	now = now.Add(5 * time.Second)
+	noteResticStatus(ctx, "/source", 4, 4000, 10, 10000, []string{"/source/b"}, true)
+	<-updates
+	mu.Lock()
+	restic := phaseByKey(last, "restic")
+	mu.Unlock()
+	if restic.ETASeconds == nil {
+		t.Fatalf("fixture missing ETA: %+v", restic)
+	}
+	lastProgress := *restic.LastProgressAt
+	// Advance within the throttle window: the counter must stay dirty even
+	// when no event/interval persistence is allowed yet.
+	now = now.Add(200 * time.Millisecond)
+	noteCapturePath(ctx, "late/file.bin")
+	noteCaptureBytes(ctx, 777)
+	// No event calls after this point; only the heartbeat can flush/expire.
+	now = now.Add(20 * time.Second)
+	stop := tracker.startHeartbeat(time.Millisecond)
+	defer stop()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case <-updates:
+			mu.Lock()
+			phase := phaseByKey(last, "restic")
+			read := phaseByKey(last, "read")
+			done := phase.SpeedBPS == 0 && phase.ETASeconds == nil && phase.LastProgressAt != nil &&
+				phase.LastProgressAt.Equal(lastProgress) && read.Bytes == 777 && read.CurrentPath == "late/file.bin"
+			mu.Unlock()
+			if done {
+				return
+			}
+		case <-deadline:
+			mu.Lock()
+			t.Fatalf("heartbeat did not expire stale metrics: %+v", phaseByKey(last, "restic"))
+			mu.Unlock()
+		}
+	}
+}
+
+func TestProgressFinalFailureClearsAllLiveMetrics(t *testing.T) {
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	var last domain.BackupProgress
+	tracker := newProgressTrackerAt(func(p domain.BackupProgress) { last = p }, func() time.Time { return now })
+	ctx := progressContext(tracker)
+	noteProgressSource(ctx, "sftp", "direct")
+	noteReadSkipped(ctx, "direct")
+	notePhaseStart(ctx, "restic", "")
+	noteResticStatus(ctx, "/source", 1, 1000, 10, 10000, []string{"/source/a"}, true)
+	now = now.Add(5 * time.Second)
+	noteResticStatus(ctx, "/source", 4, 4000, 10, 10000, []string{"/source/b"}, true)
+	tracker.finish(errors.New("connection lost"), false)
+	if !last.Final || last.Outcome != "failed" {
+		t.Fatalf("not finalized as failed: %+v", last)
+	}
+	for _, phase := range last.Phases {
+		if phase.SpeedBPS != 0 || phase.ETASeconds != nil {
+			t.Fatalf("final phase %s exposes live speed/ETA: %+v", phase.Key, phase)
+		}
+	}
+}
+
+func TestProgressResticScanningTotalIsIndeterminateUntilScanFinished(t *testing.T) {
+	now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	var snapshots []domain.BackupProgress
+	tracker := newProgressTrackerAt(func(p domain.BackupProgress) { snapshots = append(snapshots, p) }, func() time.Time { return now })
+	ctx := progressContext(tracker)
+	noteProgressSource(ctx, "sftp", "direct")
+	noteReadSkipped(ctx, "direct")
+	notePhaseStart(ctx, "restic", "")
+	noteResticStatus(ctx, "/source", 1, 1000, 10, 10000, []string{"/source/a"}, false)
+	now = now.Add(2 * time.Second)
+	// Scanner finds more files: total grows and must not be treated as final.
+	noteResticStatus(ctx, "/source", 3, 3000, 20, 30000, []string{"/source/b"}, false)
+	now = now.Add(5 * time.Second)
+	noteResticStatus(ctx, "/source", 5, 5000, 20, 30000, []string{"/source/c"}, false)
+	restic := phaseByKey(snapshots[len(snapshots)-1], "restic")
+	if restic.TotalBytes != nil || restic.TotalFiles != nil || restic.Percent != nil || restic.ETASeconds != nil {
+		t.Fatalf("scanning restic invented final total/percent/ETA: %+v", restic)
+	}
+	if restic.SpeedBPS <= 0 || restic.Bytes != 5000 || restic.Files != 5 || restic.CurrentPath != "c" {
+		t.Fatalf("processed counters missing during indeterminate scan: %+v", restic)
+	}
+	now = now.Add(time.Second)
+	noteResticScanFinished(ctx, 20, 30000)
+	restic = phaseByKey(snapshots[len(snapshots)-1], "restic")
+	if restic.TotalBytes == nil || *restic.TotalBytes != 30000 || restic.Percent == nil {
+		t.Fatalf("scan completion did not enable reliable total/percent: %+v", restic)
+	}
+	// Restic statuses after scan completion omit seconds_remaining when
+	// remaining reaches zero; once latched, the completed total stays trusted.
+	now = now.Add(time.Second)
+	noteResticStatus(ctx, "/source", 8, 8000, 20, 30000, []string{"/source/d"}, false)
+	restic = phaseByKey(snapshots[len(snapshots)-1], "restic")
+	if restic.TotalBytes == nil || *restic.TotalBytes != 30000 || restic.ETASeconds == nil {
+		t.Fatalf("scan-complete latch lost: %+v", restic)
 	}
 }

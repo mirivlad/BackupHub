@@ -1,7 +1,7 @@
 <script lang="ts">
  import {onMount} from 'svelte';
  import {
-  phaseLabel,phaseStateLabel,phaseTone,findPhase,activePhase,readPhaseLabel,formatBytes,formatSpeed,formatETA,formatAge,formatTime,phaseDuration,outcomeLabel,progressPercentText,shortPath,
+  phaseLabel,phaseStateLabel,phaseTone,findPhase,activePhase,readPhaseLabel,formatBytes,formatSpeed,formatETA,formatAge,formatTime,phaseDuration,outcomeLabel,progressPercentText,shortPath,isPhaseStale,
   type BackupProgress,type ProgressPhase
  } from './progress';
  let {progress,compact=false}:{progress:BackupProgress;compact?:boolean}=$props();
@@ -40,8 +40,10 @@
  }
  function lastProgressText(phase:ProgressPhase){
   if(!phase.last_progress_at)return '';
+  if(isPhaseStale(phase,now))return 'Нет прогресса: '+formatAge(phase.last_progress_at,now).replace(' назад','');
   return 'Прогресс: '+formatTime(phase.last_progress_at)+' ('+formatAge(phase.last_progress_at,now)+')';
  }
+ function isStale(phase:ProgressPhase){return isPhaseStale(phase,now);}
  function outcomeText(){return outcomeLabel(progress.outcome);}
  const numberFormat=new Intl.NumberFormat('ru-RU');
  function metricSummary(phase:ProgressPhase){
@@ -55,8 +57,9 @@
   }
   const parts=[];
   if(main)parts.push(main);
-  if(formatSpeed(phase.speed_bps))parts.push(formatSpeed(phase.speed_bps));
-  if(formatETA(phase.eta_seconds))parts.push('осталось ~'+formatETA(phase.eta_seconds));
+  const live=phase.state==='running'&&!progress.final&&!isPhaseStale(phase,now);
+  if(live&&formatSpeed(phase.speed_bps))parts.push(formatSpeed(phase.speed_bps));
+  if(live&&formatETA(phase.eta_seconds))parts.push('осталось ~'+formatETA(phase.eta_seconds));
   return parts.join(' · ');
  }
  function finalLine(){
@@ -99,7 +102,7 @@
      {#if metricSummary(current)}<p class="metric-line">{metricSummary(current)}</p>{/if}
     {/if}
     {#if current.current_path}<p class="progress-path" title={current.current_path}>{shortPath(current.current_path,120)}</p>{/if}
-    {#if lastProgressText(current)}<p class="progress-time">{lastProgressText(current)}</p>{/if}
+    {#if lastProgressText(current)}<p class:stalled={isStale(current)} class="progress-time">{lastProgressText(current)}</p>{/if}
    </div>
   {:else}
    <p class="final-line">Ожидание первого отчёта о ходе выполнения…</p>
@@ -123,7 +126,7 @@
        <p class="metric-line">{metricSummary(phase)}</p>
       {/if}
       {#if phase.current_path}<p class="progress-path" title={phase.current_path}>{compact?shortPath(phase.current_path,120):phase.current_path}</p>{/if}
-      {#if lastProgressText(phase)}<p class="progress-time">{lastProgressText(phase)}</p>{/if}
+      {#if lastProgressText(phase)}<p class:stalled={isStale(phase)} class="progress-time">{lastProgressText(phase)}</p>{/if}
      {/if}
     </li>
    {/each}
@@ -187,6 +190,7 @@
  .progress-path{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--text);overflow-wrap:anywhere;min-width:0}
  .compact .progress-path{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;overflow-wrap:normal}
  .progress-time{margin:0;font-size:10px;color:var(--muted)}
+ .progress-time.stalled{color:#865010;font-weight:700}
  .final-line{margin:0;font-size:11px;color:var(--muted);overflow-wrap:anywhere}
  .progress-summary{margin:0;font-weight:650;overflow-wrap:anywhere}
  .phase-timeline{display:grid;gap:7px;list-style:none;margin:0;padding:0}

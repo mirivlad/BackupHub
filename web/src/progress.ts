@@ -89,6 +89,13 @@ export function progressPercentText(phase:ProgressPhase):string{
  if(phase.percent!==undefined&&phase.percent!==null&&Number.isFinite(phase.percent))return Math.round(Math.min(1,Math.max(0,phase.percent))*100)+'%';
  return '';
 }
+export const PROGRESS_STALE_MS=10000;
+export function isPhaseStale(phase:ProgressPhase,now:number):boolean{
+ if(phase.state!=='running')return false;
+ if(!phase.last_progress_at)return true;
+ const at=Date.parse(phase.last_progress_at);
+ return Number.isNaN(at)||now-at>PROGRESS_STALE_MS;
+}
 export function shortPath(value:string|undefined,limit=140):string{
  if(!value)return '';
  const chars=Array.from(value);

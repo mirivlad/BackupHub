@@ -74,18 +74,41 @@ func ParseProgress(raw string) *BackupProgress {
 // the final outcome after a service restart or hard interruption.
 func FinalizeProgressJSON(raw, outcome string, at time.Time) string {
 	progress := ParseProgress(raw)
-	if progress == nil || progress.Final {
+	if progress == nil {
 		return raw
 	}
+	finished := at.UTC()
+	previousOutcome := progress.Outcome
 	progress.Final = true
 	progress.Outcome = outcome
-	progress.UpdatedAt = at.UTC()
+	progress.UpdatedAt = finished
+	lastDone := -1
 	for i := range progress.Phases {
 		phase := &progress.Phases[i]
-		if phase.State == ProgressRunning {
-			phase.State = ProgressInterrupted
-			finished := at.UTC()
-			phase.FinishedAt = &finished
+		phase.SpeedBPS = 0
+		phase.ETASeconds = nil
+		switch phase.State {
+		case ProgressRunning:
+			if outcome == "completed" {
+				phase.State = ProgressDone
+			} else {
+				phase.State = ProgressInterrupted
+			}
+			if phase.FinishedAt == nil {
+				phase.FinishedAt = &finished
+			}
+		case ProgressDone:
+			lastDone = i
+		}
+	}
+	// If the executor had already published a final completed record, but the
+	// scheduler's durable commit never happened and recovery marked the attempt
+	// interrupted, the scheduler is authoritative. Mark the last completed
+	// phase as interrupted so the progress timeline does not contradict it.
+	if outcome != "completed" && previousOutcome == "completed" && lastDone >= 0 {
+		progress.Phases[lastDone].State = ProgressInterrupted
+		if progress.Phases[lastDone].FinishedAt == nil {
+			progress.Phases[lastDone].FinishedAt = &finished
 		}
 	}
 	encoded, err := json.Marshal(progress)

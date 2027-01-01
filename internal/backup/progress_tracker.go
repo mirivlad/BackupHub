@@ -2,7 +2,6 @@ package backup
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +15,8 @@ const (
 	progressPersistInterval = time.Second
 	progressSampleInterval  = 100 * time.Millisecond
 	progressRateWindow      = 10 * time.Second
+	progressStaleAfter      = 10 * time.Second
+	progressHeartbeatEvery  = time.Second
 	progressMinSpeedSpan    = time.Second
 	progressMinETASpan      = 3 * time.Second
 	progressTotalStable     = 3 * time.Second
@@ -78,21 +79,15 @@ func durationSince(start *time.Time, now time.Time) time.Duration {
 	return now.Sub(*start)
 }
 
-func (a *attemptProgress) setTotalLocked(phase *domain.ProgressPhase, key string, now time.Time, totalFiles, totalBytes uint64) bool {
+func (a *attemptProgress) setTotalLocked(key string, now time.Time, totalFiles, totalBytes uint64) bool {
 	changed := false
-	if totalBytes > 0 {
-		if phase.TotalBytes == nil || *phase.TotalBytes != totalBytes {
-			value := totalBytes
-			phase.TotalBytes = &value
-			changed = true
-		}
+	if totalBytes > 0 && a.wantTotalBytes[key] != totalBytes {
+		a.wantTotalBytes[key] = totalBytes
+		changed = true
 	}
-	if totalFiles > 0 {
-		if phase.TotalFiles == nil || *phase.TotalFiles != totalFiles {
-			value := totalFiles
-			phase.TotalFiles = &value
-			changed = true
-		}
+	if totalFiles > 0 && a.wantTotalFiles[key] != totalFiles {
+		a.wantTotalFiles[key] = totalFiles
+		changed = true
 	}
 	if changed || a.totalSince[key].IsZero() {
 		a.totalSince[key] = now
@@ -139,35 +134,99 @@ func sanitizeProgressDetail(value string) string {
 	return sanitizeProgressText(value, 256)
 }
 
-func (a *attemptProgress) refreshMetricsLocked(now time.Time) {
+func (a *attemptProgress) refreshMetricsLocked(now time.Time) bool {
+	changed := false
 	for key, index := range a.phaseIndex {
 		phase := &a.progress.Phases[index]
-		rate := a.rates[key]
-		if rate == nil {
-			continue
+		oldSpeed, oldETA, oldPercent := phase.SpeedBPS, phase.ETASeconds, phase.Percent
+		oldTotalBytes, oldTotalFiles := phase.TotalBytes, phase.TotalFiles
+
+		active := phase.State == domain.ProgressRunning && !a.progress.Final
+		fresh := phase.LastProgressAt != nil && now.Sub(*phase.LastProgressAt) <= progressStaleAfter
+		speed := 0.0
+		if active && fresh {
+			if rate := a.rates[key]; rate != nil {
+				speed = rate.speed(now, phase.Bytes)
+			}
 		}
-		phase.SpeedBPS = rate.speed(now, phase.Bytes)
+		phase.SpeedBPS = speed
+
+		wantBytes, wantFiles := a.wantTotalBytes[key], a.wantTotalFiles[key]
+		trusted := false
+		switch key {
+		case "verify":
+			trusted = wantBytes > 0 || wantFiles > 0
+		case "restic":
+			if a.resticExplicit {
+				// Restic's scanner total is only final after Restic reports
+				// scan completion; time stability alone is not proof.
+				trusted = a.resticScanFinished && (wantBytes > 0 || wantFiles > 0)
+			} else {
+				// Compatibility path for direct tracker callers/tests without
+				// an explicit scan-complete signal.
+				stable := !a.totalSince[key].IsZero() && now.Sub(a.totalSince[key]) >= progressTotalStable
+				trusted = (wantBytes > 0 || wantFiles > 0) && stable &&
+					durationSince(phase.StartedAt, now) >= progressMinETASpan && phase.Bytes > 0
+			}
+		}
+		if trusted && wantBytes > 0 {
+			value := wantBytes
+			phase.TotalBytes = &value
+		} else {
+			phase.TotalBytes = nil
+		}
+		if trusted && wantFiles > 0 {
+			value := wantFiles
+			phase.TotalFiles = &value
+		} else {
+			phase.TotalFiles = nil
+		}
 		phase.Percent = nil
 		phase.ETASeconds = nil
-		if phase.TotalBytes != nil && *phase.TotalBytes > 0 {
-			ratio := float64(phase.Bytes) / float64(*phase.TotalBytes)
-			ratio = min(1, max(0, ratio))
-			phase.Percent = &ratio
-			stableSince := a.totalSince[key]
-			if phase.SpeedBPS > 0 && !stableSince.IsZero() && now.Sub(stableSince) >= progressTotalStable &&
-				durationSince(phase.StartedAt, now) >= progressMinETASpan && phase.Bytes < *phase.TotalBytes {
-				remaining := *phase.TotalBytes - phase.Bytes
-				eta := int64(float64(remaining)/phase.SpeedBPS + 0.999)
-				if eta >= 0 {
-					phase.ETASeconds = &eta
+		if trusted {
+			if phase.TotalBytes != nil && *phase.TotalBytes > 0 {
+				ratio := min(1, max(0, float64(phase.Bytes)/float64(*phase.TotalBytes)))
+				phase.Percent = &ratio
+				if active && fresh && speed > 0 && durationSince(phase.StartedAt, now) >= progressMinETASpan && phase.Bytes < *phase.TotalBytes {
+					remaining := *phase.TotalBytes - phase.Bytes
+					eta := int64(float64(remaining)/speed + 0.999)
+					if eta >= 0 {
+						phase.ETASeconds = &eta
+					}
 				}
+			} else if phase.TotalFiles != nil && *phase.TotalFiles > 0 {
+				ratio := min(1, max(0, float64(phase.Files)/float64(*phase.TotalFiles)))
+				phase.Percent = &ratio
 			}
-		} else if phase.TotalFiles != nil && *phase.TotalFiles > 0 {
-			ratio := float64(phase.Files) / float64(*phase.TotalFiles)
-			ratio = min(1, max(0, ratio))
-			phase.Percent = &ratio
+		}
+		if oldSpeed != phase.SpeedBPS || !int64PtrEqual(oldETA, phase.ETASeconds) ||
+			!floatPtrEqual(oldPercent, phase.Percent) || !uintPtrEqual(oldTotalBytes, phase.TotalBytes) ||
+			!uintPtrEqual(oldTotalFiles, phase.TotalFiles) {
+			changed = true
 		}
 	}
+	return changed
+}
+
+func int64PtrEqual(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func uintPtrEqual(a, b *uint64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func floatPtrEqual(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 func cloneProgress(progress domain.BackupProgress) domain.BackupProgress {
@@ -240,26 +299,6 @@ func safeResticRelPath(rel, encoding string) string {
 		return ""
 	}
 	return sanitizeProgressPath(logical)
-}
-
-// Service.saveProgress stores only the latest throttled snapshot of one
-// attempt row. It never overwrites a run already finalized by the scheduler.
-func (s *Service) saveProgress(runID string, progress domain.BackupProgress) {
-	if !safeID(runID) {
-		return
-	}
-	raw, err := jsonMarshalProgress(progress)
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_, _ = s.catalog.DB.ExecContext(ctx, `UPDATE schedule_runs SET progress_json=? WHERE id=? AND finished_at IS NULL`, raw, runID)
-}
-
-func jsonMarshalProgress(progress domain.BackupProgress) (string, error) {
-	raw, err := json.Marshal(progress)
-	return string(raw), err
 }
 
 // watchCaptureFileProgress turns growth of a locally written dump file into

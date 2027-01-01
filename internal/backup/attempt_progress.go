@@ -19,18 +19,22 @@ type attemptProgress struct {
 	Dialect                    string
 	CaptureAt, ResticAt        time.Time
 
-	progress     domain.BackupProgress
-	phaseIndex   map[string]int
-	rates        map[string]*rateWindow
-	totalSince   map[string]time.Time
-	lastProgress map[string]*time.Time
-	nameEncoding string
-	persist      func(domain.BackupProgress)
-	now          func() time.Time
-	persistEach  time.Duration
-	lastPersist  time.Time
-	dirty        bool
-	finished     bool
+	progress           domain.BackupProgress
+	phaseIndex         map[string]int
+	rates              map[string]*rateWindow
+	totalSince         map[string]time.Time
+	wantTotalFiles     map[string]uint64
+	wantTotalBytes     map[string]uint64
+	resticExplicit     bool
+	resticScanFinished bool
+	lastProgress       map[string]*time.Time
+	nameEncoding       string
+	persist            func(domain.BackupProgress)
+	now                func() time.Time
+	persistEach        time.Duration
+	lastPersist        time.Time
+	dirty              bool
+	finished           bool
 }
 
 type resticSummaryData struct {
@@ -92,6 +96,12 @@ func (a *attemptProgress) initLocked(now time.Time) {
 	if a.lastProgress == nil {
 		a.lastProgress = map[string]*time.Time{}
 	}
+	if a.wantTotalFiles == nil {
+		a.wantTotalFiles = map[string]uint64{}
+	}
+	if a.wantTotalBytes == nil {
+		a.wantTotalBytes = map[string]uint64{}
+	}
 }
 
 func (a *attemptProgress) markProgressLocked(phase *domain.ProgressPhase, key string, now time.Time) {
@@ -127,19 +137,56 @@ func (a *attemptProgress) recordRateLocked(key string, now time.Time, value uint
 }
 
 func (a *attemptProgress) maybePersistLocked(now time.Time, force bool) {
-	if a.finished || !a.dirty {
+	if a.finished {
+		return
+	}
+	if a.refreshMetricsLocked(now) {
+		a.dirty = true
+	}
+	if !a.dirty {
 		return
 	}
 	if !force && !a.lastPersist.IsZero() && now.Sub(a.lastPersist) < a.persistEach {
 		return
 	}
-	a.refreshMetricsLocked(now)
 	a.progress.UpdatedAt = now.UTC()
 	if a.persist != nil {
 		a.persist(cloneProgress(a.progress))
 	}
 	a.lastPersist = now
 	a.dirty = false
+}
+
+// startHeartbeat periodically refreshes freshness/speed/ETA and flushes the
+// last dirty snapshot after a throttle window even when the source is silent.
+func (a *attemptProgress) startHeartbeat(interval time.Duration) func() {
+	if interval <= 0 {
+		interval = progressHeartbeatEvery
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				a.mu.Lock()
+				if !a.finished {
+					now := a.nowLocked()
+					a.initLocked(now)
+					a.maybePersistLocked(now, false)
+				}
+				a.mu.Unlock()
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
+	}
 }
 
 func (a *attemptProgress) completePrepareLocked(now time.Time) {
@@ -424,7 +471,7 @@ func noteResticProgress(ctx context.Context, root string, files, bytes uint64, c
 	noteResticStatus(ctx, root, files, bytes, 0, 0, current)
 }
 
-func noteResticStatus(ctx context.Context, root string, files, bytes, totalFiles, totalBytes uint64, current []string) {
+func noteResticStatus(ctx context.Context, root string, files, bytes, totalFiles, totalBytes uint64, current []string, scanFinished ...bool) {
 	a := attemptStats(ctx)
 	if a == nil {
 		return
@@ -433,6 +480,10 @@ func noteResticStatus(ctx context.Context, root string, files, bytes, totalFiles
 	defer a.mu.Unlock()
 	now := a.nowLocked()
 	a.initLocked(now)
+	explicit := len(scanFinished) > 0
+	if explicit {
+		a.resticExplicit = true
+	}
 	changed := false
 	if files > a.ResticFiles || bytes > a.ResticBytes {
 		a.ResticAt = now.UTC()
@@ -453,7 +504,13 @@ func noteResticStatus(ctx context.Context, root string, files, bytes, totalFiles
 	phase := a.phaseLocked("restic")
 	totalChanged := false
 	if totalFiles > 0 || totalBytes > 0 {
-		totalChanged = a.setTotalLocked(phase, "restic", now, totalFiles, totalBytes)
+		totalChanged = a.setTotalLocked("restic", now, totalFiles, totalBytes)
+	}
+	if totalChanged && a.resticScanFinished {
+		a.resticScanFinished = false
+	}
+	if explicit && scanFinished[0] {
+		a.resticScanFinished = true
 	}
 	if phase.State == domain.ProgressPending && (changed || totalChanged) {
 		a.startPhaseLocked(now, "restic", "")
@@ -467,8 +524,34 @@ func noteResticStatus(ctx context.Context, root string, files, bytes, totalFiles
 		a.markProgressLocked(phase, "restic", now)
 		a.recordRateLocked("restic", now, phase.Bytes)
 		a.dirty = true
-		a.maybePersistLocked(now, false)
 	}
+	// Always evaluate freshness on status events. Identical events must be
+	// able to expire stale speed/ETA (and flush the last throttled counters)
+	// without inventing a new LastProgressAt.
+	a.maybePersistLocked(now, false)
+}
+
+func noteResticScanFinished(ctx context.Context, totalFiles, totalBytes uint64) {
+	a := attemptStats(ctx)
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.nowLocked()
+	a.initLocked(now)
+	phase := a.phaseLocked("restic")
+	a.resticExplicit = true
+	a.resticScanFinished = true
+	if totalFiles > 0 || totalBytes > 0 {
+		a.setTotalLocked("restic", now, totalFiles, totalBytes)
+	}
+	if phase.State == domain.ProgressPending {
+		a.startPhaseLocked(now, "restic", "")
+	}
+	a.markProgressLocked(phase, "restic", now)
+	a.dirty = true
+	a.maybePersistLocked(now, false)
 }
 
 func noteResticSummary(ctx context.Context, summary resticSummaryData) {
@@ -522,7 +605,7 @@ func noteVerifyTotals(ctx context.Context, totalFiles, totalBytes uint64) {
 	now := a.nowLocked()
 	a.initLocked(now)
 	phase := a.startPhaseLocked(now, "verify", "")
-	a.setTotalLocked(phase, "verify", now, totalFiles, totalBytes)
+	a.setTotalLocked("verify", now, totalFiles, totalBytes)
 	a.markProgressLocked(phase, "verify", now)
 	a.dirty = true
 	a.maybePersistLocked(now, false)
@@ -618,7 +701,11 @@ func (a *attemptProgress) finish(err error, serviceStopped bool) {
 			phase.FinishedAt = timePtr(now)
 		}
 	}
-	a.refreshMetricsLocked(now)
+	_ = a.refreshMetricsLocked(now)
+	for i := range a.progress.Phases {
+		a.progress.Phases[i].SpeedBPS = 0
+		a.progress.Phases[i].ETASeconds = nil
+	}
 	a.progress.UpdatedAt = now.UTC()
 	if a.persist != nil {
 		a.persist(cloneProgress(a.progress))

@@ -18,12 +18,16 @@ import (
 )
 
 func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(domain.JobState) error) (result error) {
-	stats := newProgressTracker(func(progress domain.BackupProgress) { s.saveProgress(t.RunID, progress) })
+	sink := newProgressSink(s.catalog.DB, t.RunID)
+	stats := newProgressTracker(sink.submit)
 	parent = context.WithValue(parent, attemptProgressKey{}, stats)
 	defer func() {
 		result = stats.failure(result)
 		stats.finish(result, parent.Err() != nil)
+		sink.waitFinal(progressFinalWait)
 	}()
+	stopHeartbeat := stats.startHeartbeat(progressHeartbeatEvery)
+	defer stopHeartbeat()
 	ctx, stop := s.watchOperation(parent)
 	defer stop()
 	ctx, resticNotes := withResticNotes(ctx)
