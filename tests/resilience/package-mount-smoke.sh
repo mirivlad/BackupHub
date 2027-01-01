@@ -225,7 +225,7 @@ assert r.get("prune_reported_blobs",0)>0 and r.get("prune_reported_size"),r
   call "$api/backup/snapshots/$upgrade_retention_kept/download?mode=single&path=payload" | grep -Fx 'retention second'
   call "$api/backup/snapshots?source_id=$upgrade_retention_source" |
    python3 -c 'import json,sys;s=json.load(sys.stdin)["snapshots"];assert [x["id"] for x in s]==[sys.argv[1]],s' "$upgrade_retention_kept"
-  echo "Upgrade 0.8.0 -> $expected_version: v17->v18->v19 migration, preserved history and automatic upgrade prune PASS"
+  echo "Upgrade 0.8.0 -> $expected_version: v17->v18->v19->v20 migration, preserved history and automatic upgrade prune PASS"
  fi
  for kind in smb sftp; do
   source_id="${old_source[$kind]}"; job_id="${old_job[$kind]}"

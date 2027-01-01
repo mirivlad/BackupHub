@@ -95,7 +95,11 @@ func (index *snapshotIndex) verifyArchive(ctx context.Context, repo *repository,
 				processedBytes += uint64(header.Size)
 			}
 		}
-		noteVerifyEntry(ctx, processedEntries, processedBytes, safeResticRelPath(strings.TrimPrefix(name, "/"), index.nameEncoding))
+		display := strings.TrimPrefix(name, "/")
+		if index.nameRoot != "" {
+			display = safeResticPath(index.nameRoot, name, index.nameEncoding)
+		}
+		noteVerifyEntry(ctx, processedEntries, processedBytes, display)
 		padding = (512 - header.Size%512) % 512
 	}
 }

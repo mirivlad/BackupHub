@@ -16,7 +16,7 @@ func migrateBackupProgressV20(ctx context.Context, tx *sql.Tx) error {
 	}
 	if !present {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE schedule_runs ADD COLUMN progress_json TEXT NOT NULL DEFAULT ''`); err != nil {
-			return fmt.Errorf("v19 backup progress migration: %w", err)
+			return fmt.Errorf("v20 backup progress migration: %w", err)
 		}
 	}
 	return nil
