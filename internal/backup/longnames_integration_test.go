@@ -568,6 +568,15 @@ func TestVerifySnapshotRawFallbackRejectsBrokenAndNonCanonicalChains(t *testing.
 				t.Fatal(err)
 			}
 		}},
+		{"duplicate logical name collision", func(root string) {
+			if err := os.WriteFile(filepath.Join(root, "abc"), []byte("plain"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			// ~bh1.1.1.YWJj is the canonical encoding of logical name "abc".
+			if err := os.WriteFile(filepath.Join(root, "~bh1.1.1.YWJj"), []byte("colliding alias"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
