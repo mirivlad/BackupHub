@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -270,6 +271,24 @@ func TestLongNamesEncodedSnapshotEndToEnd(t *testing.T) {
 	if err != nil || len(search.Files) != 1 || search.Files[0].Path != longDir+"/"+longFile {
 		t.Fatalf("search long file: %+v %v", search, err)
 	}
+	// Search pagination is ordered by logical path and crosses normal/encoded entries.
+	var searchPaths []string
+	for offset := 0; ; offset += 2 {
+		page, err := svc.BrowseSnapshot(ctx, snap.ID, ".", "txt", offset, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range page.Files {
+			searchPaths = append(searchPaths, f.Path)
+		}
+		if !page.HasMore {
+			break
+		}
+	}
+	wantSearch := []string{"normal/another.txt", "normal/plain.txt", exact255, sharedA, sharedB}
+	if strings.Join(searchPaths, "\n") != strings.Join(wantSearch, "\n") {
+		t.Fatalf("logical search pagination mismatch\n got: %q\nwant: %q", searchPaths, wantSearch)
+	}
 
 	// Single raw download keeps the original long name and exact bytes.
 	recorder := httptest.NewRecorder()
@@ -517,6 +536,118 @@ func TestLongNamesRecoveredFromPortableManifest(t *testing.T) {
 	if err != nil || checked != 1 || checkedBytes != int64(len(body)) {
 		t.Fatalf("recovered restore check: files=%d bytes=%d err=%v", checked, checkedBytes, err)
 	}
+}
+
+func TestVerifySnapshotRawFallbackAcceptsValidLongAndUFFFDNames(t *testing.T) {
+	t.Parallel()
+	requireIntegrationRestic(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	svc := serviceFixture(t)
+	source, err := svc.Create(ctx, CreateSource{Name: "Valid raw fallback", Kind: "smb", Host: "long.invalid", Share: "fixture", Path: "data", Username: "fixture", Password: "fixture-only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := privateDir(t)
+	if err = os.Mkdir(filepath.Join(root, "a-\uFFFD"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, logical := range []string{
+		strings.Repeat("я", 127) + ".pdf",
+		"~bh1.1.1.abc",
+		"~bh1.1.1.YWJj.pdf",
+	} {
+		physical, err := encodeLogicalRel(nameEncodingLongV1, logical)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(root, filepath.FromSlash(physical))
+		if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(target, []byte(logical), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	native, err := svc.repo.treeBackup(ctx, root, source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = svc.repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err != nil {
+		t.Fatalf("valid U+FFFD and encoded names were rejected: %v", err)
+	}
+}
+
+func TestVerifySnapshotRawFallbackRejectsBrokenAndNonCanonicalChains(t *testing.T) {
+	t.Parallel()
+	requireIntegrationRestic(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	svc := serviceFixture(t)
+	source, err := svc.Create(ctx, CreateSource{Name: "Broken raw fallback", Kind: "smb", Host: "long.invalid", Share: "fixture", Path: "data", Username: "fixture", Password: "fixture-only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		make func(root string)
+	}{
+		{"incomplete file chain", func(root string) {
+			if err := os.WriteFile(filepath.Join(root, "~bh1.1.2.YWJj"), []byte("broken"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"incomplete directory chain", func(root string) {
+			if err := os.Mkdir(filepath.Join(root, "~bh1.1.2."+strings.Repeat("A", longChunkEncodedBytes)), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"non-canonical short alias", func(root string) {
+			if err := os.WriteFile(filepath.Join(root, "~bh1.1.1.YWJj"), []byte("alias"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"non-canonical long alias", func(root string) {
+			// A chain that decodes to a valid long name but uses a different
+			// canonical chunk split must be rejected even in raw fallback.
+			name := strings.Repeat("я", 127) + ".pdf"
+			encoded := base64RawURLForTest(name)
+			if len(encoded) <= longChunkEncodedBytes {
+				t.Fatal("fixture name unexpectedly short")
+			}
+			// Encode the same bytes with a nonstandard split into three chunks.
+			cut := len(encoded) / 3
+			alias := filepath.Join("~bh1.1.3."+encoded[:cut], "~bh1.2.3."+encoded[cut:2*cut], "~bh1.3.3."+encoded[2*cut:])
+			target := filepath.Join(root, alias)
+			if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, []byte("alias"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := privateDir(t)
+			// Force the raw-tree fallback path used when restic ls is lossy.
+			if err := os.Mkdir(filepath.Join(root, "a-\uFFFD"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			tc.make(root)
+			native, err := svc.repo.treeBackup(ctx, root, source.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = svc.repo.verifySnapshotEncoding(ctx, native, root, nameEncodingLongV1); err == nil {
+				t.Fatal("invalid encoded snapshot falsely verified after raw-tree fallback")
+			}
+		})
+	}
+}
+
+func base64RawURLForTest(value string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(value))
 }
 
 func TestVerifySnapshotRejectsBrokenLongNameEncoding(t *testing.T) {

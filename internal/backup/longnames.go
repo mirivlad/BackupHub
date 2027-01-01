@@ -178,6 +178,9 @@ func decodePhysicalRel(encoding, rel string) (string, bool, error) {
 			if err := validateLogicalComponent(part); err != nil {
 				return "", false, err
 			}
+			if len(part) > longComponentMaxBytes {
+				return "", false, errors.New("non-canonical long-name component")
+			}
 			out = append(out, part)
 			i++
 			continue
@@ -198,15 +201,24 @@ func decodePhysicalRel(encoding, rel string) (string, bool, error) {
 		_ = payload
 		if i+total > len(parts) {
 			available := len(parts) - i
-			for j := 1; j < available; j++ {
-				s, t, _, synthetic, parseErr := parseLongComponent(parts[i+j])
+			var partial strings.Builder
+			for j := 0; j < available; j++ {
+				s, t, chunk, synthetic, parseErr := parseLongComponent(parts[i+j])
 				if parseErr != nil || !synthetic || s != j+1 || t != total {
 					return "", false, errors.New("invalid incomplete long-name chain")
 				}
+				if len(chunk) != longChunkEncodedBytes {
+					return "", false, errors.New("invalid incomplete long-name chunk size")
+				}
+				partial.WriteString(chunk)
+			}
+			if _, decodeErr := base64.RawURLEncoding.DecodeString(partial.String()); decodeErr != nil {
+				return "", false, errors.New("invalid incomplete long-name base64 encoding")
 			}
 			return "", false, nil
 		}
 		var joined strings.Builder
+		chain := make([]string, total)
 		for j := 0; j < total; j++ {
 			s, t, chunk, synthetic, parseErr := parseLongComponent(parts[i+j])
 			if parseErr != nil || !synthetic || s != j+1 || t != total {
@@ -218,6 +230,7 @@ func decodePhysicalRel(encoding, rel string) (string, bool, error) {
 			if j == total-1 && (len(chunk) == 0 || len(chunk) > longChunkEncodedBytes) {
 				return "", false, errors.New("invalid final long-name chunk size")
 			}
+			chain[j] = parts[i+j]
 			joined.WriteString(chunk)
 		}
 		raw, decodeErr := base64.RawURLEncoding.DecodeString(joined.String())
@@ -227,6 +240,15 @@ func decodePhysicalRel(encoding, rel string) (string, bool, error) {
 		name := string(raw)
 		if err := validateLogicalComponent(name); err != nil {
 			return "", false, err
+		}
+		canonical, encodeErr := encodeLongComponent(name)
+		if encodeErr != nil || len(canonical) != total {
+			return "", false, errors.New("non-canonical long-name encoding")
+		}
+		for j := range chain {
+			if canonical[j] != chain[j] {
+				return "", false, errors.New("non-canonical long-name encoding")
+			}
 		}
 		out = append(out, name)
 		i += total

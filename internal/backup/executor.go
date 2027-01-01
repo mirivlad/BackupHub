@@ -274,11 +274,17 @@ func (s *Service) capture(ctx context.Context, runID, sourceID, kind string, set
 	nameEncoding := nameEncodingNone
 	switch kind {
 	case "smb", smb1Kind:
-		nameEncoding = nameEncodingLongV1
-		err = captureSMB(ctx, settings, password, root)
+		var used bool
+		used, err = captureSMBEncoding(ctx, settings, password, root)
+		if used {
+			nameEncoding = nameEncodingLongV1
+		}
 	case "sftp":
-		nameEncoding = nameEncodingLongV1
-		err = s.captureSFTP(ctx, sourceID, settings, password, root)
+		var used bool
+		used, err = s.captureSFTPEncoding(ctx, sourceID, settings, password, root)
+		if used {
+			nameEncoding = nameEncodingLongV1
+		}
 	case "postgres":
 		err = capturePostgres(ctx, settings, password, root)
 	case postgres1CKind:

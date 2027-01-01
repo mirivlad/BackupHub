@@ -6,7 +6,9 @@ test -f /.dockerenv
 test -x /lab/backup.test
 useradd -m bhfixture
 printf 'bhfixture:lab-only-test-password\n' | chpasswd
-install -d -o bhfixture -g bhfixture -m 0755 /home/bhfixture/capture /tmp/samba-fixture/subfolder
+install -d -o bhfixture -g bhfixture -m 0755 /home/bhfixture/capture /home/bhfixture/ordinary /tmp/samba-fixture/subfolder
+printf 'ordinary sftp fixture\n' > /home/bhfixture/ordinary/ordinary.txt
+chown bhfixture:bhfixture /home/bhfixture/ordinary/ordinary.txt
 printf 'fixture in subfolder\n' | tee /home/bhfixture/capture/nested.txt /tmp/samba-fixture/subfolder/nested.txt > /dev/null
 dd if=/dev/urandom of=/home/bhfixture/capture/payload bs=1M count=3 status=none
 cp /home/bhfixture/capture/payload /tmp/samba-fixture/subfolder/payload
@@ -85,6 +87,7 @@ export BACKUPHUB_TEST_SMB_LONG_HOST=127.0.0.1:1446 BACKUPHUB_TEST_SMB_LONG_SMB1_
 export BACKUPHUB_TEST_SMB_LONG_FS=/tmp/samba-long/data
 export BACKUPHUB_TEST_SFTP_HOST=127.0.0.1:2222 BACKUPHUB_TEST_SFTP_USER=bhfixture BACKUPHUB_TEST_SFTP_PASSWORD=lab-only-test-password
 export BACKUPHUB_TEST_SFTP_LONG_PATH=/tmp/samba-long/data
+export BACKUPHUB_TEST_SFTP_ORDINARY_PATH=/home/bhfixture/ordinary
 export BACKUPHUB_TEST_PG1C_HOST=127.0.0.1:5432 BACKUPHUB_TEST_PG1C_USER=bhfixture BACKUPHUB_TEST_PG1C_PASSWORD=lab-only-test-password
 export BACKUPHUB_TEST_SMALL_VOLUME=/bh-small-volume
-exec /lab/backup.test -test.v -test.run 'TestRealSMBDomainLogin|TestRealSourceConnectionChecks|TestRealTransportLossAndNoProgress|TestSIGTERMDuringSFTPTransferThenRepeatedFault|TestDiskFullResticRetry|TestSMB1CaptureAndRestore|TestSMBPrefersModernDialect|TestRealSMBLongNamesStaging|TestRealSFTPLongNamesStaging|TestPostgres1CBackupAndRestore|TestResticProcessFaultsAndPublicationReconciliation|TestAutomaticRetryAfterDestinationReturns|TestOwnedStagingRecoveryLeavesUnknownPaths|TestPublicationReconcilesAfterSQLiteTransactionFailureWithRetriesDisabled'
+exec /lab/backup.test -test.v -test.run 'TestRealSMBDomainLogin|TestRealSourceConnectionChecks|TestRealTransportLossAndNoProgress|TestSIGTERMDuringSFTPTransferThenRepeatedFault|TestDiskFullResticRetry|TestSMB1CaptureAndRestore|TestSMBPrefersModernDialect|TestRealSMBLongNamesStaging|TestRealSFTPLongNamesStaging|TestRealSFTPOrdinaryNamesUseRawEncoding|TestPostgres1CBackupAndRestore|TestResticProcessFaultsAndPublicationReconciliation|TestAutomaticRetryAfterDestinationReturns|TestOwnedStagingRecoveryLeavesUnknownPaths|TestPublicationReconcilesAfterSQLiteTransactionFailureWithRetriesDisabled'

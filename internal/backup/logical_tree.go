@@ -30,10 +30,9 @@ func decodeSnapshotRel(snap Snapshot, physicalRel string) (string, bool, error) 
 	return decodePhysicalRel(snap.NameEncoding, physicalRel)
 }
 
-// listSnapshotDirectory reads only the direct children of one Restic directory.
-// It is used by the encoded-name browser, where every match must be inspected
-// before logical sorting/pagination.
-func listSnapshotDirectory(ctx context.Context, repo *repository, snapshotID string, snap Snapshot, physicalDir string) (bool, []physicalTreeEntry, error) {
+// walkSnapshotDirectory streams only the direct children of one Restic
+// directory; it never accumulates the directory listing in memory.
+func walkSnapshotDirectory(ctx context.Context, repo *repository, snapshotID string, snap Snapshot, physicalDir string, visit func(physicalTreeEntry) error) (bool, error) {
 	if physicalDir == "" {
 		physicalDir = "."
 	}
@@ -42,18 +41,17 @@ func listSnapshotDirectory(ctx context.Context, repo *repository, snapshotID str
 	cmd := repo.command(ctx, nil, "ls", "--json", "--sort", "name", snapshotID, absolute)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return false, nil, err
+		return false, err
 	}
 	var stderr boundedOutput
 	stderr.max = 2048
 	cmd.Stderr = &stderr
 	if err = cmd.Start(); err != nil {
-		return false, nil, err
+		return false, err
 	}
 	decoded := json.NewDecoder(pipe)
 	found := physicalDir == "."
-	var entries []physicalTreeEntry
-	var parseErr error
+	var parseErr, visitErr error
 	for {
 		if ctx.Err() != nil {
 			parseErr = ctx.Err()
@@ -96,177 +94,179 @@ func listSnapshotDirectory(ctx context.Context, repo *repository, snapshotID str
 		} else if path.Dir(rel) != physicalDir {
 			continue
 		}
-		entries = append(entries, physicalTreeEntry{Path: raw.Path, Rel: rel, Name: raw.Name, Type: raw.Type, Size: raw.Size, MTime: raw.MTime})
+		if visitErr = visit(physicalTreeEntry{Path: raw.Path, Rel: rel, Name: raw.Name, Type: raw.Type, Size: raw.Size, MTime: raw.MTime}); visitErr != nil {
+			break
+		}
 	}
-	if parseErr != nil {
+	if parseErr != nil || visitErr != nil {
 		_ = cmd.Process.Kill()
 	}
 	waitErr := cmd.Wait()
+	if visitErr != nil {
+		return false, visitErr
+	}
 	if parseErr != nil {
-		return false, nil, parseErr
+		return false, parseErr
 	}
 	if waitErr != nil {
-		return false, nil, resticLockError(fmt.Errorf("restic ls failed: %w: %s", waitErr, stderr.String()))
+		return false, resticLockError(fmt.Errorf("restic ls failed: %w: %s", waitErr, stderr.String()))
 	}
-	return found, entries, nil
+	return found, nil
 }
 
-// resolveLongPhysicalEntries follows synthetic chunk chains until their final
-// file/directory nodes. Different long names may share a base64 prefix and
-// therefore share an intermediate synthetic directory; all branches must
-// contain only the next expected chunk, and any deviation fails closed.
-func resolveLongPhysicalEntries(ctx context.Context, repo *repository, snapshotID string, snap Snapshot, first physicalTreeEntry) ([]physicalTreeEntry, error) {
+// walkResolvedLongPhysicalEntries streams every final file/directory reached
+// through a synthetic chunk chain. Different long names may share a base64
+// prefix and intermediate directories; branches are processed one at a time
+// and never buffered as a whole.
+func walkResolvedLongPhysicalEntries(ctx context.Context, repo *repository, snapshotID string, snap Snapshot, first physicalTreeEntry, visit func(physicalTreeEntry) error) error {
 	component := path.Base(first.Rel)
 	seq, total, _, synthetic, err := parseLongComponent(component)
 	if err != nil || !synthetic || seq != 1 {
-		return nil, errors.New("invalid long-name chain start")
+		return errors.New("invalid long-name chain start")
 	}
-	var resolve func(current physicalTreeEntry, currentSeq, total int) ([]physicalTreeEntry, error)
-	resolve = func(current physicalTreeEntry, currentSeq, total int) ([]physicalTreeEntry, error) {
+	var walk func(current physicalTreeEntry, currentSeq, total int) error
+	walk = func(current physicalTreeEntry, currentSeq, total int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if currentSeq == total {
-			return []physicalTreeEntry{current}, nil
+			return visit(current)
 		}
 		if current.Type != "dir" {
-			return nil, errors.New("long-name intermediate component is not a directory")
+			return errors.New("long-name intermediate component is not a directory")
 		}
-		_, children, err := listSnapshotDirectory(ctx, repo, snapshotID, snap, current.Rel)
-		if err != nil {
-			return nil, err
-		}
-		if len(children) == 0 {
-			return nil, errors.New("incomplete long-name chain without next chunk")
-		}
-		out := make([]physicalTreeEntry, 0, len(children))
-		for _, child := range children {
+		count := 0
+		_, err := walkSnapshotDirectory(ctx, repo, snapshotID, snap, current.Rel, func(child physicalTreeEntry) error {
+			count++
 			s, t, _, synthetic, err := parseLongComponent(path.Base(child.Rel))
 			if err != nil || !synthetic || s != currentSeq+1 || t != total {
-				return nil, errors.New("broken long-name chunk chain")
+				return errors.New("broken long-name chunk chain")
 			}
-			resolved, err := resolve(child, s, total)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, resolved...)
+			return walk(child, s, total)
+		})
+		if err != nil {
+			return err
 		}
-		return out, nil
+		if count == 0 {
+			return errors.New("incomplete long-name chain without next chunk")
+		}
+		return nil
 	}
-	return resolve(first, seq, total)
+	return walk(first, seq, total)
 }
 
-func (s *Service) browseEncodedSnapshot(ctx context.Context, snap Snapshot, repo *repository, dir, search string, offset, limit int, foldersOnly bool) (BrowsePage, error) {
-	page := BrowsePage{Files: []File{}, Offset: offset, Limit: limit, Search: search, Directory: dir}
-	needle := strings.ToLower(search)
+func collectEncodedSearchWalk(ctx context.Context, walk func(func(treeEntry) error) error, snap Snapshot, needle string, foldersOnly bool, collector *browsePageCollector) error {
+	return walk(func(entry treeEntry) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := relativeTo(snap.Root, entry.Path)
+		if err != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "." {
+			return nil
+		}
+		logical, complete, err := decodeSnapshotRel(snap, rel)
+		if err != nil {
+			return err
+		}
+		if !complete || logical == "." {
+			return nil
+		}
+		if !strings.Contains(strings.ToLower(logical), needle) {
+			return nil
+		}
+		kind := entry.Type
+		if kind != "file" && kind != "dir" {
+			kind = "other"
+		}
+		if foldersOnly && kind != "dir" {
+			return nil
+		}
+		return collector.Add(ctx, File{Path: logical, Name: path.Base(logical), Type: kind, Size: entry.Size, Modified: entry.MTime})
+	})
+}
+
+func collectEncodedSearch(ctx context.Context, repo *repository, snap Snapshot, needle string, foldersOnly bool, collector *browsePageCollector) error {
+	return collectEncodedSearchWalk(ctx, func(visit func(treeEntry) error) error {
+		return repo.walkTree(ctx, snap.ResticID, visit)
+	}, snap, needle, foldersOnly, collector)
+}
+
+func (s *Service) browseEncodedSnapshot(ctx context.Context, snap Snapshot, repo *repository, dir, search string, offset, limit int, foldersOnly bool) (page BrowsePage, resultErr error) {
+	page = BrowsePage{Files: []File{}, Offset: offset, Limit: limit, Search: search, Directory: dir}
+	collector, err := newBrowsePageCollector(s.catalog.DataDir, offset, limit)
+	if err != nil {
+		return page, err
+	}
+	defer func() {
+		if closeErr := collector.Close(); resultErr == nil && closeErr != nil {
+			resultErr = closeErr
+		}
+	}()
 	if search != "" {
-		matches := []File{}
-		seen := map[string]bool{}
-		err := repo.walkTree(ctx, snap.ResticID, func(entry treeEntry) error {
-			rel, err := relativeTo(snap.Root, entry.Path)
-			if err != nil {
-				return nil
-			}
-			rel = filepath.ToSlash(rel)
-			if rel == "." {
-				return nil
-			}
-			if strings.ContainsRune(rel, '\uFFFD') {
-				return errors.New("Restic вернул неоднозначное имя файла")
-			}
-			logical, complete, err := decodeSnapshotRel(snap, rel)
-			if err != nil {
+		if err = collectEncodedSearch(ctx, repo, snap, strings.ToLower(search), foldersOnly, collector); err != nil {
+			return page, err
+		}
+		files, hasMore, err := collector.Page(ctx)
+		if err != nil {
+			return page, err
+		}
+		page.Files, page.HasMore = files, hasMore
+		return page, nil
+	}
+	physicalDir, err := encodeSnapshotRel(snap, dir)
+	if err != nil {
+		return page, ErrBrowseInvalidRequest
+	}
+	found, err := walkSnapshotDirectory(ctx, repo, snap.ResticID, snap, physicalDir, func(child physicalTreeEntry) error {
+		process := func(final physicalTreeEntry) error {
+			logical, complete, err := decodeSnapshotRel(snap, final.Rel)
+			if err != nil || !complete {
+				if err == nil {
+					err = errors.New("incomplete long-name chain after resolution")
+				}
 				return err
 			}
-			if !complete || logical == "." {
-				return nil
+			if path.Dir(logical) != dir || logical == "." || logical == dir {
+				return errors.New("decoded entry is outside the requested directory")
 			}
-			if !strings.Contains(strings.ToLower(logical), needle) {
-				return nil
-			}
-			kind := entry.Type
+			kind := final.Type
 			if kind != "file" && kind != "dir" {
 				kind = "other"
 			}
 			if foldersOnly && kind != "dir" {
 				return nil
 			}
-			if seen[logical] {
-				return fmt.Errorf("duplicate logical path %q", logical)
-			}
-			seen[logical] = true
-			matches = append(matches, File{Path: logical, Name: path.Base(logical), Type: kind, Size: entry.Size, Modified: entry.MTime})
-			return nil
-		})
+			return collector.Add(ctx, File{Path: logical, Name: path.Base(logical), Type: kind, Size: final.Size, Modified: final.MTime})
+		}
+		_, complete, err := decodeSnapshotRel(snap, child.Rel)
 		if err != nil {
-			return page, err
+			return err
 		}
-		slices.SortFunc(matches, func(a, b File) int { return strings.Compare(a.Path, b.Path) })
-		if offset < len(matches) {
-			end := min(len(matches), offset+limit)
-			page.Files = append(page.Files, matches[offset:end]...)
-			page.HasMore = end < len(matches)
+		if complete {
+			return process(child)
 		}
-		return page, nil
-	}
-
-	physicalDir, err := encodeSnapshotRel(snap, dir)
-	if err != nil {
-		return page, ErrBrowseInvalidRequest
-	}
-	found, children, err := listSnapshotDirectory(ctx, repo, snap.ResticID, snap, physicalDir)
+		return walkResolvedLongPhysicalEntries(ctx, repo, snap.ResticID, snap, child, process)
+	})
 	if err != nil {
 		return page, err
 	}
 	if !found {
 		return page, ErrBrowseDirectoryNotFound
 	}
-	entries := make([]File, 0, len(children))
-	seen := map[string]bool{}
-	for _, child := range children {
-		finals := []physicalTreeEntry{child}
-		if _, complete, err := decodeSnapshotRel(snap, child.Rel); err != nil {
-			return page, err
-		} else if !complete {
-			finals, err = resolveLongPhysicalEntries(ctx, repo, snap.ResticID, snap, child)
-			if err != nil {
-				return page, err
-			}
-		}
-		for _, final := range finals {
-			logical, complete, err := decodeSnapshotRel(snap, final.Rel)
-			if err != nil || !complete {
-				if err == nil {
-					err = errors.New("incomplete long-name chain after resolution")
-				}
-				return page, err
-			}
-			if path.Dir(logical) != dir || logical == "." || logical == dir {
-				return page, errors.New("decoded entry is outside the requested directory")
-			}
-			if seen[logical] {
-				return page, fmt.Errorf("duplicate logical path %q", logical)
-			}
-			seen[logical] = true
-			kind := final.Type
-			if kind != "file" && kind != "dir" {
-				kind = "other"
-			}
-			if foldersOnly && kind != "dir" {
-				continue
-			}
-			entries = append(entries, File{Path: logical, Name: path.Base(logical), Type: kind, Size: final.Size, Modified: final.MTime})
-		}
+	files, hasMore, err := collector.Page(ctx)
+	if err != nil {
+		return page, err
 	}
-	slices.SortFunc(entries, func(a, b File) int { return strings.Compare(a.Path, b.Path) })
-	if offset < len(entries) {
-		end := min(len(entries), offset+limit)
-		page.Files = append(page.Files, entries[offset:end]...)
-		page.HasMore = end < len(entries)
-	}
+	page.Files, page.HasMore = files, hasMore
 	return page, nil
 }
 
 func (s *Service) logicalFiles(snap Snapshot, entries []treeEntry) ([]File, error) {
 	out := make([]File, 0, len(entries))
-	seen := map[string]bool{}
 	for _, e := range entries {
 		physical, err := relativeTo(snap.Root, e.Path)
 		if err != nil || physical == "." {
@@ -280,10 +280,6 @@ func (s *Service) logicalFiles(snap Snapshot, entries []treeEntry) ([]File, erro
 		if !complete || logical == "." {
 			continue
 		}
-		if seen[logical] {
-			return nil, fmt.Errorf("duplicate logical snapshot path %q", logical)
-		}
-		seen[logical] = true
 		kind := e.Type
 		if kind != "file" && kind != "dir" {
 			kind = "other"

@@ -338,6 +338,42 @@ func TestRealSFTPLongNamesStaging(t *testing.T) {
 	assertLongFixtureSnapshot(t, ctx, svc, snapshots[0], fixture)
 }
 
+func TestRealSFTPOrdinaryNamesUseRawEncoding(t *testing.T) {
+	requireIntegrationRestic(t)
+	host := os.Getenv("BACKUPHUB_TEST_SFTP_HOST")
+	path := os.Getenv("BACKUPHUB_TEST_SFTP_ORDINARY_PATH")
+	user := os.Getenv("BACKUPHUB_TEST_SFTP_USER")
+	password := os.Getenv("BACKUPHUB_TEST_SFTP_PASSWORD")
+	if host == "" || path == "" || user == "" || password == "" {
+		t.Skip("no ordinary SFTP fixture configured")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	svc := serviceFixture(t)
+	source, err := svc.Create(ctx, CreateSource{Name: "Ordinary SFTP staging", Kind: "sftp", Host: host, Path: path, Username: user, Password: password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := createTestBackupJob(t, svc, ctx, source, PrimaryStorageID)
+	if err = svc.Manual(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ran, err := svc.scheduler.RunDue(ctx); err != nil || !ran {
+		t.Fatalf("ordinary SFTP backup ran=%v err=%v", ran, err)
+	}
+	snapshots, err := svc.ListSnapshots(ctx, source.ID)
+	if err != nil || len(snapshots) != 1 {
+		t.Fatalf("snapshots=%+v err=%v", snapshots, err)
+	}
+	if snapshots[0].NameEncoding != nameEncodingNone {
+		t.Fatalf("ordinary SFTP snapshot unexpectedly used encoding %q", snapshots[0].NameEncoding)
+	}
+	page, err := svc.BrowseSnapshot(ctx, snapshots[0].ID, ".", "", 0, 20)
+	if err != nil || len(page.Files) != 1 || page.Files[0].Path != "ordinary.txt" {
+		t.Fatalf("ordinary SFTP browse failed: %+v %v", page, err)
+	}
+}
+
 func TestRealSMBLongNamesDirectMount(t *testing.T) {
 	if os.Getenv("BACKUPHUB_TEST_MOUNT_HELPER") != "1" {
 		t.Skip("requires isolated mount-helper fixture")

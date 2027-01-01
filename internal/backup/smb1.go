@@ -67,9 +67,14 @@ func smb1Command(ctx context.Context, settings Settings, password string, operat
 }
 
 func captureSMB1(ctx context.Context, settings Settings, password, target string) error {
+	_, err := captureSMB1Encoding(ctx, settings, password, target)
+	return err
+}
+
+func captureSMB1Encoding(ctx context.Context, settings Settings, password, target string) (bool, error) {
 	cmd, secret, remote, err := smb1Command(ctx, settings, password, "-Tc", "-")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer secret.Close()
 	var stderr boundedOutput
@@ -77,12 +82,12 @@ func captureSMB1(ctx context.Context, settings Settings, password, target string
 	cmd.Stderr = &stderr
 	stream, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err = cmd.Start(); err != nil {
-		return err
+		return false, err
 	}
-	count, size, unpackErr := unpackSMB1Tar(ctx, progressReader{ctx, stream}, remote, target)
+	count, size, used, unpackErr := unpackSMB1TarEncoding(ctx, progressReader{ctx, stream}, remote, target)
 	if unpackErr == nil {
 		_, unpackErr = io.Copy(io.Discard, stream)
 	}
@@ -90,31 +95,40 @@ func captureSMB1(ctx context.Context, settings Settings, password, target string
 		_ = cmd.Process.Kill()
 	}
 	if err = cmd.Wait(); err != nil {
-		return fmt.Errorf("SMB1 capture failed: %w (%s)", errors.Join(unpackErr, err), stderr.String())
+		return false, fmt.Errorf("SMB1 capture failed: %w (%s)", errors.Join(unpackErr, err), stderr.String())
 	}
 	if unpackErr != nil {
-		return unpackErr
+		return false, unpackErr
 	}
-	return validateSMB1Summary(stderr.String(), count, size)
+	if err = validateSMB1Summary(stderr.String(), count, size); err != nil {
+		return false, err
+	}
+	return used, nil
 }
 
 func unpackSMB1Tar(ctx context.Context, stream io.Reader, remote, target string) (int64, int64, error) {
+	count, size, _, err := unpackSMB1TarEncoding(ctx, stream, remote, target)
+	return count, size, err
+}
+
+func unpackSMB1TarEncoding(ctx context.Context, stream io.Reader, remote, target string) (int64, int64, bool, error) {
 	var count, size int64
+	used := false
 	reader := tar.NewReader(stream)
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
-			return count, size, nil
+			return count, size, used, nil
 		}
 		if err != nil {
-			return count, size, err
+			return count, size, used, err
 		}
 		name := strings.TrimPrefix(strings.TrimSuffix(header.Name, "/"), "./")
 		if name == "." && header.Typeflag == tar.TypeDir {
 			continue
 		}
 		if !fs.ValidPath(name) || strings.Contains(name, "\\") {
-			return count, size, errors.New("SMB1 archive contains an invalid path")
+			return count, size, used, errors.New("SMB1 archive contains an invalid path")
 		}
 		if remote != "" {
 			if name == remote && header.Typeflag == tar.TypeDir {
@@ -123,16 +137,19 @@ func unpackSMB1Tar(ctx context.Context, stream io.Reader, remote, target string)
 			var underSource bool
 			name, underSource = strings.CutPrefix(name, remote+"/")
 			if !underSource {
-				return count, size, errors.New("SMB1 archive contains an entry outside the selected directory")
+				return count, size, used, errors.New("SMB1 archive contains an entry outside the selected directory")
 			}
 		}
 		physicalName, err := encodeLogicalRel(nameEncodingLongV1, name)
 		if err != nil {
-			return count, size, &scheduler.FileFailure{Path: name, Err: stagingFailure(ctx, err)}
+			return count, size, used, &scheduler.FileFailure{Path: name, Err: stagingFailure(ctx, err)}
+		}
+		if physicalName != name {
+			used = true
 		}
 		dest, err := safeLocal(target, physicalName)
 		if err != nil {
-			return count, size, err
+			return count, size, used, err
 		}
 		switch header.Typeflag {
 		case tar.TypeDir:
@@ -156,7 +173,7 @@ func unpackSMB1Tar(ctx context.Context, stream io.Reader, remote, target string)
 			err = errors.New("SMB1 archive contains a link or an unsupported special object")
 		}
 		if err != nil {
-			return count, size, &scheduler.FileFailure{Path: name, Err: err}
+			return count, size, used, &scheduler.FileFailure{Path: name, Err: err}
 		}
 	}
 }

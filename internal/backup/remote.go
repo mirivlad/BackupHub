@@ -148,7 +148,19 @@ func withSMBDirectory(ctx context.Context, c Settings, password string, legacy f
 }
 
 func captureSMB(ctx context.Context, c Settings, password, target string) error {
-	return withSMBDirectory(ctx, c, password, func() error { return captureSMB1(ctx, c, password, target) }, func(fsys fs.FS, remote string) error {
+	_, err := captureSMBEncoding(ctx, c, password, target)
+	return err
+}
+
+func captureSMBEncoding(ctx context.Context, c Settings, password, target string) (bool, error) {
+	used := false
+	err := withSMBDirectory(ctx, c, password, func() error {
+		var legacyUsed bool
+		var legacyErr error
+		legacyUsed, legacyErr = captureSMB1Encoding(ctx, c, password, target)
+		used = used || legacyUsed
+		return legacyErr
+	}, func(fsys fs.FS, remote string) error {
 		files := 0
 		err := fs.WalkDir(fsys, remote, func(full string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -165,6 +177,9 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 			physicalRel, err := encodeLogicalRel(nameEncodingLongV1, rel)
 			if err != nil {
 				return &scheduler.FileFailure{Path: rel, Err: stagingFailure(ctx, err)}
+			}
+			if physicalRel != rel {
+				used = true
 			}
 			local, err := safeLocal(target, physicalRel)
 			if err != nil {
@@ -215,6 +230,7 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 		}
 		return nil
 	})
+	return used, err
 }
 
 func (s *Service) withSFTPDirectory(ctx context.Context, sourceID string, c Settings, password string, visit func(*sftp.Client, string) error) error {
@@ -263,7 +279,13 @@ func (s *Service) withSFTPDirectory(ctx context.Context, sourceID string, c Sett
 }
 
 func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, password, target string) error {
-	return s.withSFTPDirectory(ctx, sourceID, c, password, func(remote *sftp.Client, base string) error {
+	_, err := s.captureSFTPEncoding(ctx, sourceID, c, password, target)
+	return err
+}
+
+func (s *Service) captureSFTPEncoding(ctx context.Context, sourceID string, c Settings, password, target string) (bool, error) {
+	used := false
+	err := s.withSFTPDirectory(ctx, sourceID, c, password, func(remote *sftp.Client, base string) error {
 		files := 0
 		var visit func(string, string) error
 		visit = func(src, rel string) error {
@@ -285,6 +307,9 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 				physicalRel, err := encodeLogicalRel(nameEncodingLongV1, nextRel)
 				if err != nil {
 					return &scheduler.FileFailure{Path: nextRel, Err: stagingFailure(ctx, err)}
+				}
+				if physicalRel != nextRel {
+					used = true
 				}
 				localPath, err := safeLocal(target, physicalRel)
 				if err != nil {
@@ -339,6 +364,7 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 		}
 		return nil
 	})
+	return used, err
 }
 
 func capturePostgres(ctx context.Context, c Settings, password, target string) error {

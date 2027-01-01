@@ -108,6 +108,7 @@ func TestLongNameEncodingIncompleteSyntheticDirectories(t *testing.T) {
 
 func TestLongNameEncodingRejectsMalformedAndUnsafe(t *testing.T) {
 	badPhysical := []string{
+		"~bh1.1.1.YWJj", // canonical-looking chain for a short normal name ("abc")
 		"~bh1.0.1.abc",
 		"~bh1.2.2.abc",
 		"~bh1.1.2.abc",
