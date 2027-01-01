@@ -46,6 +46,9 @@ func TestSMB1CaptureAndRestore(t *testing.T) {
 	if err != nil || len(history) != 1 {
 		t.Fatalf("SMB1 history = %v: %v", history, err)
 	}
+	if history[0].NameEncoding != nameEncodingNone {
+		t.Fatalf("ordinary SMB source unexpectedly used encoded names: %q", history[0].NameEncoding)
+	}
 	dir, err := service.RestoreToNewDirectory(ctx, history[0].ID, nil)
 	if err != nil {
 		t.Fatal(err)

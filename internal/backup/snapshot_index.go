@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -27,6 +28,24 @@ type snapshotIndex struct {
 	tx                        *sql.Tx
 	insert, get, seen, enrich *sql.Stmt
 	remaining                 int64
+	ctx                       context.Context
+	nameRoot                  string
+	nameEncoding              string
+
+	// Legacy fields are intentionally never populated. They remain declared so
+	// older memory regression fixtures that inspect them still compile; all
+	// logical-name and chain state is stored in the disk SQLite index instead.
+	logicalNames         map[string]string
+	resolvedNamePrefixes map[string]bool
+
+	nameLogicalInsert    *sql.Stmt
+	nameLogicalGet       *sql.Stmt
+	namePrefixIncomplete *sql.Stmt
+	namePrefixResolved   *sql.Stmt
+	namePrefixUnresolved *sql.Stmt
+	nameStandaloneDB     *sql.DB
+	nameStandaloneTx     *sql.Tx
+	nameStandaloneDir    string
 }
 
 func snapshotIndexRoot(stateDir string) string {
@@ -43,6 +62,12 @@ func (s *Service) cleanSnapshotIndexes() error {
 		return err
 	}
 	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "browse-") {
+			if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+				return err
+			}
+			continue
+		}
 		suffix, ok := strings.CutPrefix(entry.Name(), "index-")
 		if _, err := strconv.ParseUint(suffix, 10, 32); !ok || err != nil || !entry.IsDir() {
 			continue
@@ -82,6 +107,8 @@ func (r *repository) withSnapshotIndex(ctx context.Context, work func(*snapshotI
 		 exact INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`,
 		`CREATE TABLE directories(path BLOB PRIMARY KEY, tree TEXT NOT NULL) WITHOUT ROWID`,
 		`CREATE TABLE tree_ids(path BLOB PRIMARY KEY, tree TEXT NOT NULL) WITHOUT ROWID`,
+		`CREATE TABLE name_logical(logical BLOB PRIMARY KEY, physical BLOB NOT NULL) WITHOUT ROWID`,
+		`CREATE TABLE name_prefixes(path BLOB PRIMARY KEY, incomplete INTEGER NOT NULL, resolved INTEGER NOT NULL) WITHOUT ROWID`,
 	} {
 		if _, err := db.ExecContext(ctx, statement); err != nil {
 			return err
@@ -92,7 +119,7 @@ func (r *repository) withSnapshotIndex(ctx context.Context, work func(*snapshotI
 		return err
 	}
 	defer tx.Rollback()
-	index := &snapshotIndex{tx: tx}
+	index := &snapshotIndex{tx: tx, ctx: ctx}
 	for _, item := range []struct {
 		statement **sql.Stmt
 		query     string
@@ -101,6 +128,11 @@ func (r *repository) withSnapshotIndex(ctx context.Context, work func(*snapshotI
 		{&index.get, `SELECT kind,size,inode,device,target,exact,seen FROM entries WHERE path=?`},
 		{&index.seen, `UPDATE entries SET seen=1 WHERE path=?`},
 		{&index.enrich, `UPDATE entries SET inode=?,device=?,target=?,exact=1 WHERE path=? AND kind=? AND size=?`},
+		{&index.nameLogicalInsert, `INSERT OR IGNORE INTO name_logical(logical,physical) VALUES(?,?)`},
+		{&index.nameLogicalGet, `SELECT physical FROM name_logical WHERE logical=?`},
+		{&index.namePrefixIncomplete, `INSERT INTO name_prefixes(path,incomplete,resolved) VALUES(?,1,0) ON CONFLICT(path) DO UPDATE SET incomplete=1`},
+		{&index.namePrefixResolved, `INSERT INTO name_prefixes(path,incomplete,resolved) VALUES(?,0,1) ON CONFLICT(path) DO UPDATE SET resolved=1`},
+		{&index.namePrefixUnresolved, `SELECT path FROM name_prefixes WHERE incomplete=1 AND resolved=0 LIMIT 1`},
 	} {
 		*item.statement, err = tx.PrepareContext(ctx, item.query)
 		if err != nil {
@@ -131,8 +163,238 @@ var errLossyTreeNames = errors.New("Restic ls paths can be lossy")
 
 func archiveNode(kind string) bool { return kind == "file" || kind == "dir" || kind == "symlink" }
 
+func (i *snapshotIndex) ensureNameStore() error {
+	if i.nameLogicalInsert != nil {
+		return nil
+	}
+	if i.tx != nil {
+		return errors.New("snapshot name state is not initialized")
+	}
+	dir, err := os.MkdirTemp("", "backuphub-name-index-")
+	if err != nil {
+		return err
+	}
+	u := url.URL{Scheme: "file", Path: filepath.Join(dir, "names.db")}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	for _, statement := range []string{
+		"PRAGMA cache_size=-512",
+		"PRAGMA journal_mode=OFF", "PRAGMA synchronous=OFF", "PRAGMA temp_store=FILE",
+		`CREATE TABLE name_logical(logical BLOB PRIMARY KEY, physical BLOB NOT NULL) WITHOUT ROWID`,
+		`CREATE TABLE name_prefixes(path BLOB PRIMARY KEY, incomplete INTEGER NOT NULL, resolved INTEGER NOT NULL) WITHOUT ROWID`,
+	} {
+		if _, err = db.ExecContext(context.Background(), statement); err != nil {
+			_ = db.Close()
+			_ = os.RemoveAll(dir)
+			return err
+		}
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		_ = db.Close()
+		_ = os.RemoveAll(dir)
+		return err
+	}
+	for _, item := range []struct {
+		statement **sql.Stmt
+		query     string
+	}{
+		{&i.nameLogicalInsert, `INSERT OR IGNORE INTO name_logical(logical,physical) VALUES(?,?)`},
+		{&i.nameLogicalGet, `SELECT physical FROM name_logical WHERE logical=?`},
+		{&i.namePrefixIncomplete, `INSERT INTO name_prefixes(path,incomplete,resolved) VALUES(?,1,0) ON CONFLICT(path) DO UPDATE SET incomplete=1`},
+		{&i.namePrefixResolved, `INSERT INTO name_prefixes(path,incomplete,resolved) VALUES(?,0,1) ON CONFLICT(path) DO UPDATE SET resolved=1`},
+		{&i.namePrefixUnresolved, `SELECT path FROM name_prefixes WHERE incomplete=1 AND resolved=0 LIMIT 1`},
+	} {
+		*item.statement, err = tx.PrepareContext(context.Background(), item.query)
+		if err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			_ = os.RemoveAll(dir)
+			return err
+		}
+	}
+	i.nameStandaloneDB, i.nameStandaloneTx, i.nameStandaloneDir = db, tx, dir
+	runtime.SetFinalizer(i, func(index *snapshotIndex) { index.closeStandaloneNameStore() })
+	return nil
+}
+
+func (i *snapshotIndex) closeStandaloneNameStore() {
+	if i == nil {
+		return
+	}
+	for _, statement := range []*sql.Stmt{i.nameLogicalInsert, i.nameLogicalGet, i.namePrefixIncomplete, i.namePrefixResolved, i.namePrefixUnresolved} {
+		if statement != nil {
+			_ = statement.Close()
+		}
+	}
+	if i.nameStandaloneTx != nil {
+		_ = i.nameStandaloneTx.Rollback()
+	}
+	if i.nameStandaloneDB != nil {
+		_ = i.nameStandaloneDB.Close()
+	}
+	if i.nameStandaloneDir != "" {
+		_ = os.RemoveAll(i.nameStandaloneDir)
+	}
+	i.nameStandaloneDB, i.nameStandaloneTx, i.nameStandaloneDir = nil, nil, ""
+	i.nameLogicalInsert, i.nameLogicalGet = nil, nil
+	i.namePrefixIncomplete, i.namePrefixResolved, i.namePrefixUnresolved = nil, nil, nil
+}
+
+func (i *snapshotIndex) validateEncodedEntry(entry treeEntry) error {
+	if !validNameEncoding(i.nameEncoding) {
+		return errors.New("unsupported snapshot name encoding")
+	}
+	if i.nameEncoding == nameEncodingNone {
+		return nil
+	}
+	ctx := i.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rel, err := relativeTo(i.nameRoot, entry.Path)
+	if err != nil {
+		rel = strings.TrimPrefix(entry.Path, "/")
+	}
+	if rel == "" || rel == "." {
+		return nil
+	}
+	if strings.HasPrefix(rel, "/") {
+		return fmt.Errorf("invalid snapshot name path %q", entry.Path)
+	}
+	parts := strings.Split(rel, "/")
+	encodedPath := false
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("invalid snapshot name path %q", entry.Path)
+		}
+		if strings.HasPrefix(part, longComponentPrefix) || len(part) > longComponentMaxBytes {
+			encodedPath = true
+		}
+	}
+	if !encodedPath {
+		for _, part := range parts {
+			if err := validateLogicalComponent(part); err != nil {
+				return fmt.Errorf("invalid snapshot name %q: %w", entry.Path, err)
+			}
+		}
+		if err := i.ensureNameStore(); err != nil {
+			return err
+		}
+		return i.rememberLogicalName(ctx, rel, rel)
+	}
+	logical, complete, err := decodePhysicalRel(i.nameEncoding, rel)
+	if err != nil {
+		return fmt.Errorf("invalid long-name encoding for %q: %w", entry.Path, err)
+	}
+	if err := i.ensureNameStore(); err != nil {
+		return err
+	}
+	if !complete {
+		if entry.Type != "dir" {
+			return fmt.Errorf("incomplete long-name chain for non-directory %q", entry.Path)
+		}
+		if _, err = i.namePrefixIncomplete.ExecContext(ctx, []byte(rel)); err != nil {
+			return fmt.Errorf("record incomplete long-name prefix: %w", err)
+		}
+		return nil
+	}
+	if logical != "." {
+		if err := i.rememberLogicalName(ctx, logical, rel); err != nil {
+			return err
+		}
+	}
+	for parent := path.Dir(rel); parent != "." && parent != "/" && parent != ""; parent = path.Dir(parent) {
+		_, parentComplete, err := decodePhysicalRel(i.nameEncoding, parent)
+		if err != nil {
+			return fmt.Errorf("invalid long-name prefix for %q: %w", entry.Path, err)
+		}
+		if !parentComplete {
+			if _, err = i.namePrefixResolved.ExecContext(ctx, []byte(parent)); err != nil {
+				return fmt.Errorf("resolve long-name prefix: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func (i *snapshotIndex) rememberLogicalName(ctx context.Context, logical, physical string) error {
+	result, err := i.nameLogicalInsert.ExecContext(ctx, []byte(logical), []byte(physical))
+	if err != nil {
+		return fmt.Errorf("index logical snapshot name: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 0 {
+		return nil
+	}
+	var existing []byte
+	if err = i.nameLogicalGet.QueryRowContext(ctx, []byte(logical)).Scan(&existing); err != nil {
+		return fmt.Errorf("read indexed logical snapshot name: %w", err)
+	}
+	if string(existing) != physical {
+		return fmt.Errorf("duplicate logical snapshot path %q", logical)
+	}
+	return nil
+}
+
+func (i *snapshotIndex) finalizeNameValidation(ctx context.Context) error {
+	if i.namePrefixUnresolved == nil {
+		return nil
+	}
+	var unresolved []byte
+	err := i.namePrefixUnresolved.QueryRowContext(ctx).Scan(&unresolved)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check incomplete long-name prefixes: %w", err)
+	}
+	return fmt.Errorf("incomplete long-name chain without final entry %q", string(unresolved))
+}
+
+func (i *snapshotIndex) resetForRawFallback(ctx context.Context) error {
+	if i.tx == nil {
+		return errors.New("snapshot index transaction unavailable")
+	}
+	for _, statement := range []string{
+		"DELETE FROM entries", "DELETE FROM directories", "DELETE FROM tree_ids",
+		"DELETE FROM name_logical", "DELETE FROM name_prefixes",
+	} {
+		if _, err := i.tx.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	i.remaining = 0
+	return nil
+}
+
 func (i *snapshotIndex) load(ctx context.Context, r *repository, id string) error {
-	err := r.walkTree(ctx, id, func(entry treeEntry) error {
+	i.ctx = ctx
+	err := i.loadWalk(ctx, r, id)
+	if errors.Is(err, errLossyTreeNames) {
+		if err = i.resetForRawFallback(ctx); err != nil {
+			return err
+		}
+		if err = i.loadRaw(ctx, r, id); err != nil {
+			return err
+		}
+		return i.finalizeNameValidation(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	return i.finalizeNameValidation(ctx)
+}
+
+func (i *snapshotIndex) loadWalk(ctx context.Context, r *repository, id string) error {
+	return r.walkTree(ctx, id, func(entry treeEntry) error {
 		// ls encodes names as JSON strings, replacing invalid UTF-8 bytes.
 		// A genuine U+FFFD is indistinguishable, so use raw tree objects.
 		if strings.ContainsRune(entry.Path, '\uFFFD') {
@@ -141,16 +403,11 @@ func (i *snapshotIndex) load(ctx context.Context, r *repository, id string) erro
 		if !archiveNode(entry.Type) {
 			return nil
 		}
+		if err := i.validateEncodedEntry(entry); err != nil {
+			return err
+		}
 		return i.add(ctx, entry.Path, snapshotArchiveEntry{kind: entry.Type, size: int64(entry.Size), inode: int64(entry.Inode)})
 	})
-	if !errors.Is(err, errLossyTreeNames) {
-		return err
-	}
-	if _, err := i.tx.ExecContext(ctx, "DELETE FROM entries"); err != nil {
-		return err
-	}
-	i.remaining = 0
-	return i.loadRaw(ctx, r, id)
 }
 
 func (i *snapshotIndex) loadRaw(ctx context.Context, r *repository, id string) error {
@@ -164,6 +421,9 @@ func (i *snapshotIndex) loadRaw(ctx context.Context, r *repository, id string) e
 			full := path.Join(string(parent), name)
 			if !archiveNode(entry.kind) {
 				return nil
+			}
+			if err := i.validateEncodedEntry(treeEntry{Path: full, Type: entry.kind}); err != nil {
+				return err
 			}
 			if err := i.add(ctx, full, entry); err != nil {
 				return err

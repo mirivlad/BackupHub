@@ -126,7 +126,7 @@ func (r *repository) committedRecoveryTrees(ctx context.Context) (map[string]rec
 
 func validRecoveryTree(id string, rec portableRecord, native resticRecoverySnapshot) bool {
 	if rec.Format != portableTreeFormat || rec.ID != id || !safeID(rec.SourceID) || !validResticID(rec.ResticID) ||
-		!rec.DataVerified || native.ID != rec.ResticID || !slices.Contains(native.Tags, "bh-source-"+rec.SourceID) ||
+		!validNameEncoding(rec.NameEncoding) || !rec.DataVerified || native.ID != rec.ResticID || !slices.Contains(native.Tags, "bh-source-"+rec.SourceID) ||
 		len(native.Paths) != 1 || native.Paths[0] != rec.Root || !filepath.IsAbs(rec.Root) || filepath.Clean(rec.Root) != rec.Root {
 		return false
 	}
@@ -177,7 +177,7 @@ func indexedRecoveryTrees(ctx context.Context, tx *sql.Tx, repoID string, trees 
 	if err = errors.Join(pendingRows.Err(), pendingRows.Close()); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT s.id,s.manifest_ref,f.source_id,f.restic_id,f.root_path,f.committed_at,f.fidelity,f.consistency
+	rows, err := tx.QueryContext(ctx, `SELECT s.id,s.manifest_ref,f.source_id,f.restic_id,f.root_path,f.committed_at,f.fidelity,f.consistency,f.name_encoding
 		FROM snapshots s JOIN file_snapshots f ON s.id=f.snapshot_id WHERE s.repository_id=? AND s.state='committed'`, repoID)
 	if err != nil {
 		return nil, err
@@ -187,7 +187,7 @@ func indexedRecoveryTrees(ctx context.Context, tx *sql.Tx, repoID string, trees 
 	for rows.Next() {
 		var rec portableRecord
 		var markerID string
-		if err = rows.Scan(&rec.ID, &markerID, &rec.SourceID, &rec.ResticID, &rec.Root, &rec.At, &rec.Fidelity, &rec.Consistency); err != nil {
+		if err = rows.Scan(&rec.ID, &markerID, &rec.SourceID, &rec.ResticID, &rec.Root, &rec.At, &rec.Fidelity, &rec.Consistency, &rec.NameEncoding); err != nil {
 			return nil, err
 		}
 		current := trees[rec.ID]
@@ -196,7 +196,7 @@ func indexedRecoveryTrees(ctx context.Context, tx *sql.Tx, repoID string, trees 
 			continue
 		}
 		if markerID != current.markerID || rec.SourceID != got.SourceID || rec.ResticID != got.ResticID || rec.Root != got.Root ||
-			rec.At != got.At || rec.Fidelity != got.Fidelity || rec.Consistency != got.Consistency {
+			rec.At != got.At || rec.Fidelity != got.Fidelity || rec.Consistency != got.Consistency || rec.NameEncoding != got.NameEncoding {
 			return nil, fmt.Errorf("catalog snapshot %s does not match this repository", rec.ID)
 		}
 		found[rec.ID] = true

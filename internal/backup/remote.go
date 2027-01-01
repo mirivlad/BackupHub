@@ -148,7 +148,19 @@ func withSMBDirectory(ctx context.Context, c Settings, password string, legacy f
 }
 
 func captureSMB(ctx context.Context, c Settings, password, target string) error {
-	return withSMBDirectory(ctx, c, password, func() error { return captureSMB1(ctx, c, password, target) }, func(fsys fs.FS, remote string) error {
+	_, err := captureSMBEncoding(ctx, c, password, target)
+	return err
+}
+
+func captureSMBEncoding(ctx context.Context, c Settings, password, target string) (bool, error) {
+	used := false
+	err := withSMBDirectory(ctx, c, password, func() error {
+		var legacyUsed bool
+		var legacyErr error
+		legacyUsed, legacyErr = captureSMB1Encoding(ctx, c, password, target)
+		used = used || legacyUsed
+		return legacyErr
+	}, func(fsys fs.FS, remote string) error {
 		files := 0
 		err := fs.WalkDir(fsys, remote, func(full string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -162,7 +174,14 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 			if full == remote {
 				rel = "."
 			}
-			local, err := safeLocal(target, rel)
+			physicalRel, err := encodeLogicalRel(nameEncodingLongV1, rel)
+			if err != nil {
+				return &scheduler.FileFailure{Path: rel, Err: stagingFailure(ctx, err)}
+			}
+			if physicalRel != rel {
+				used = true
+			}
+			local, err := safeLocal(target, physicalRel)
 			if err != nil {
 				return err
 			}
@@ -176,6 +195,9 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 				return errors.New("SMB contains a symbolic link/reparse point: use a capable connector; refusing incomplete snapshot")
 			case entry.Type().IsRegular():
 				noteCapturePath(ctx, rel)
+				if err := os.MkdirAll(filepath.Dir(local), 0700); err != nil {
+					return &scheduler.FileFailure{Path: rel, Err: stagingFailure(ctx, err)}
+				}
 				source, err := fsys.Open(full)
 				if err != nil {
 					return err
@@ -208,6 +230,7 @@ func captureSMB(ctx context.Context, c Settings, password, target string) error 
 		}
 		return nil
 	})
+	return used, err
 }
 
 func (s *Service) withSFTPDirectory(ctx context.Context, sourceID string, c Settings, password string, visit func(*sftp.Client, string) error) error {
@@ -256,7 +279,13 @@ func (s *Service) withSFTPDirectory(ctx context.Context, sourceID string, c Sett
 }
 
 func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, password, target string) error {
-	return s.withSFTPDirectory(ctx, sourceID, c, password, func(remote *sftp.Client, base string) error {
+	_, err := s.captureSFTPEncoding(ctx, sourceID, c, password, target)
+	return err
+}
+
+func (s *Service) captureSFTPEncoding(ctx context.Context, sourceID string, c Settings, password, target string) (bool, error) {
+	used := false
+	err := s.withSFTPDirectory(ctx, sourceID, c, password, func(remote *sftp.Client, base string) error {
 		files := 0
 		var visit func(string, string) error
 		visit = func(src, rel string) error {
@@ -275,7 +304,14 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 				}
 				remotePath := path.Join(src, name)
 				nextRel := path.Join(rel, name)
-				localPath, err := safeLocal(target, nextRel)
+				physicalRel, err := encodeLogicalRel(nameEncodingLongV1, nextRel)
+				if err != nil {
+					return &scheduler.FileFailure{Path: nextRel, Err: stagingFailure(ctx, err)}
+				}
+				if physicalRel != nextRel {
+					used = true
+				}
+				localPath, err := safeLocal(target, physicalRel)
 				if err != nil {
 					return err
 				}
@@ -297,6 +333,9 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 					}
 				case info.Mode().IsRegular():
 					noteCapturePath(ctx, nextRel)
+					if err = os.MkdirAll(filepath.Dir(localPath), 0700); err != nil {
+						return &scheduler.FileFailure{Path: nextRel, Err: stagingFailure(ctx, err)}
+					}
 					f, openErr := remote.Open(remotePath)
 					if openErr != nil {
 						return openErr
@@ -325,6 +364,7 @@ func (s *Service) captureSFTP(ctx context.Context, sourceID string, c Settings, 
 		}
 		return nil
 	})
+	return used, err
 }
 
 func capturePostgres(ctx context.Context, c Settings, password, target string) error {

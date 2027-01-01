@@ -8,8 +8,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
+
+var ErrRestoreNameTooLong = errors.New("имя файла или путь в снимке не помещается в локальную файловую систему сервера (NAME_MAX); восстановление отменено без переименования. Безопасная альтернатива: скачайте ZIP из снимка с исходными именами UTF-8 и распакуйте его на совместимую ФС или SMB-ресурс.")
 
 // RestoreToNewDirectory never overwrites an existing file or follows paths
 // outside the dedicated server-side restore root. It is deliberately not an
@@ -126,8 +129,19 @@ func (s *Service) RestoreToNewDirectory(ctx context.Context, id string, selectio
 		if err = ctx.Err(); err != nil {
 			return "", err
 		}
-		rel, err := relativeTo(snap.Root, entry.Path)
-		if err != nil || rel == "." {
+		physical, err := relativeTo(snap.Root, entry.Path)
+		if err != nil {
+			continue
+		}
+		physical = filepath.ToSlash(physical)
+		if physical == "." {
+			continue
+		}
+		rel, complete, err := decodeSnapshotRel(snap, physical)
+		if err != nil {
+			return "", errors.New("некорректный путь восстановления")
+		}
+		if !complete || rel == "." {
 			continue
 		}
 		include := requested["."]
@@ -148,10 +162,16 @@ func (s *Service) RestoreToNewDirectory(ctx context.Context, id string, selectio
 			return "", errors.New("некорректный путь восстановления")
 		}
 		if err = os.MkdirAll(filepath.Dir(out), 0700); err != nil {
+			if errors.Is(err, syscall.ENAMETOOLONG) {
+				return "", ErrRestoreNameTooLong
+			}
 			return "", errors.New("не удалось подготовить каталог файла")
 		}
 		f, err := os.OpenFile(out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
+			if errors.Is(err, syscall.ENAMETOOLONG) {
+				return "", ErrRestoreNameTooLong
+			}
 			return "", errors.New("не удалось создать файл восстановления")
 		}
 		dumpErr := repo.dumpFile(ctx, snap.ResticID, entry.Path, f)
@@ -207,6 +227,8 @@ func safeRestoreResticError(err error) error {
 
 func restoreFailureDetail(err error) string {
 	switch {
+	case errors.Is(err, ErrRestoreNameTooLong):
+		return ErrRestoreNameTooLong.Error()
 	case errors.Is(err, errResticRepositoryLocked):
 		return "Репозиторий заблокирован другим процессом Restic."
 	default:

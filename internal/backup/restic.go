@@ -529,6 +529,7 @@ type portableRecord struct {
 	Kind              string `json:"kind"`
 	Root              string `json:"root"`
 	ResticID          string `json:"restic_id"`
+	NameEncoding      string `json:"name_encoding,omitempty"`
 	At                string `json:"at"`
 	DataVerified      bool   `json:"data_verified"`
 	Consistency       string `json:"consistency"`
@@ -563,13 +564,14 @@ func (r *repository) commit(ctx context.Context, rec portableRecord) (string, er
 }
 
 type treeEntry struct {
-	Path  string    `json:"path"`
-	Name  string    `json:"name"`
-	Type  string    `json:"type"`
-	Size  uint64    `json:"size"`
-	Mode  uint32    `json:"mode"`
-	Inode uint64    `json:"inode"`
-	MTime time.Time `json:"mtime"`
+	Path        string    `json:"path"`
+	LogicalPath string    `json:"-"`
+	Name        string    `json:"name"`
+	Type        string    `json:"type"`
+	Size        uint64    `json:"size"`
+	Mode        uint32    `json:"mode"`
+	Inode       uint64    `json:"inode"`
+	MTime       time.Time `json:"mtime"`
 }
 
 func (r *repository) listTree(ctx context.Context, id string) ([]treeEntry, error) {
@@ -672,7 +674,7 @@ func (r *repository) dumpFile(ctx context.Context, id, fullPath string, writer i
 
 // zipSelection composes a ZIP64-compatible archive directly on the HTTP stream
 // from the selected immutable snapshot. It never needs a second local copy.
-func (r *repository) zipSelection(ctx context.Context, snapshotID, root string, selections []string, w io.Writer) error {
+func (r *repository) zipSelection(ctx context.Context, snapshotID, root, encoding string, selections []string, w io.Writer) error {
 	if len(selections) > 64 {
 		return errors.New("too many selected paths")
 	}
@@ -687,7 +689,7 @@ func (r *repository) zipSelection(ctx context.Context, snapshotID, root string, 
 	if len(requested) == 0 {
 		requested["."] = true
 	}
-	handled, err := r.optimizedZipSelection(ctx, snapshotID, root, requested, w)
+	handled, err := r.optimizedZipSelection(ctx, snapshotID, root, encoding, requested, w)
 	if handled {
 		return err
 	}
@@ -703,11 +705,19 @@ func (r *repository) zipSelection(ctx context.Context, snapshotID, root string, 
 	picked := []item{}
 	var total uint64
 	for _, e := range entries {
-		rel, err := relativeTo(root, e.Path)
+		physical, err := relativeTo(root, e.Path)
 		if err != nil {
 			continue
 		}
-		if rel == "." {
+		physical = filepath.ToSlash(physical)
+		if physical == "." {
+			continue
+		}
+		rel, complete, err := decodePhysicalRel(encoding, physical)
+		if err != nil {
+			return errors.New("unsafe or invalid snapshot path from repository")
+		}
+		if !complete || rel == "." {
 			continue
 		}
 		include := requested["."]
@@ -761,17 +771,17 @@ func (r *repository) zipSelection(ctx context.Context, snapshotID, root string, 
 	}
 	return finishZIP(zw, snapshotID, requested, hashes)
 }
-func (r *repository) downloadSingle(ctx context.Context, id, root, requested string, w http.ResponseWriter) error {
+func (r *repository) downloadSingle(ctx context.Context, id, root, encoding, requested string, w http.ResponseWriter) error {
 	rel, err := cleanRel(requested)
 	if err != nil || rel == "." {
 		return errors.New("a single file is required")
 	}
-	full, err := r.resolveSnapshotFile(ctx, id, root, rel)
+	full, err := r.resolveSnapshotFile(ctx, id, root, encoding, rel)
 	if err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	// FormatMediaType handles quoted names and non-ASCII filenames (RFC 5987).
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(rel)}))
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(rel)}))
 	return r.dumpFile(ctx, id, full, w)
 }

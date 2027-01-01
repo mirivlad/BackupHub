@@ -14,7 +14,16 @@ import (
 // Restic authenticates data blobs as it reads them. Its TAR can omit a
 // subtree after a read error, so verify the stream against the snapshot tree.
 func (r *repository) verifySnapshot(ctx context.Context, id string) error {
+	return r.verifySnapshotEncoding(ctx, id, "", nameEncodingNone)
+}
+
+func (r *repository) verifySnapshotEncoding(ctx context.Context, id, root, encoding string) error {
+	if !validNameEncoding(encoding) {
+		return errors.New("unsupported snapshot name encoding")
+	}
 	return r.withSnapshotIndex(ctx, func(index *snapshotIndex) error {
+		index.nameRoot = root
+		index.nameEncoding = encoding
 		if err := index.load(ctx, r, id); err != nil {
 			return err
 		}

@@ -61,6 +61,10 @@ func (s *Server) backupAPI(w http.ResponseWriter, r *http.Request) {
 			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if errors.Is(err, backup.ErrRestoreNameTooLong) {
+			jsonResponse(w, http.StatusBadRequest, map[string]string{"error": backup.ErrRestoreNameTooLong.Error()})
+			return
+		}
 		if backup.IsRepositoryLocked(err) {
 			jsonResponse(w, http.StatusConflict, map[string]string{"error": "Репозиторий занят другим процессом Restic. Повторите операцию позже."})
 			return

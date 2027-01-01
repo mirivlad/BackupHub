@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SchemaVersion = 18
+const SchemaVersion = 19
 
 // Catalog stores operational state; the portable repository manifest must
 // remain sufficient for rebuilding the snapshot index after database loss.
@@ -436,6 +436,11 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	}
 	if version < 18 {
 		if err = migrateMaintenanceV18(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if version < 19 {
+		if err = migrateSnapshotNameEncodingV19(ctx, tx); err != nil {
 			return err
 		}
 	}

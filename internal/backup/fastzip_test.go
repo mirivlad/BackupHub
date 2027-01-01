@@ -76,7 +76,7 @@ func TestFastZIPOneResticProcessForFolderAndSelectedFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		var buffer bytes.Buffer
-		if err = repo.zipSelection(ctx, snaps[0].ResticID, snaps[0].Root, paths, &buffer); err != nil {
+		if err = repo.zipSelection(ctx, snaps[0].ResticID, snaps[0].Root, snaps[0].NameEncoding, paths, &buffer); err != nil {
 			t.Fatalf("%s zip: %v", label, err)
 		}
 		calls, e := os.ReadFile(marker)

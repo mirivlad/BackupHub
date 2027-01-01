@@ -11,13 +11,12 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
 	"time"
 )
 
 const snapshotQuery = `SELECT f.snapshot_id,f.source_id,s.display_name,s.kind,f.restic_id,f.root_path,f.committed_at,f.verification,
  f.fidelity,f.consistency,sp.repository_id,f.capture_duration_ms,r.started_at,r.finished_at,COALESCE(vc.state,''),vc.finished_at,f.pinned,
- EXISTS(SELECT 1 FROM retention_items ri WHERE ri.snapshot_id=f.snapshot_id AND ri.state IN ('marker_removed','restic_removed'))
+ f.name_encoding,EXISTS(SELECT 1 FROM retention_items ri WHERE ri.snapshot_id=f.snapshot_id AND ri.state IN ('marker_removed','restic_removed'))
  FROM file_snapshots f JOIN sources s ON f.source_id=s.id JOIN snapshots sp ON sp.id=f.snapshot_id
  LEFT JOIN schedule_runs r ON r.id=f.run_id
  LEFT JOIN verification_runs vc ON vc.id=(
@@ -165,8 +164,11 @@ func scanSnapshot(row interface{ Scan(...any) error }) (Snapshot, error) {
 	var started, finished sql.NullString
 	var partial int
 	if err := row.Scan(&s.ID, &s.SourceID, &s.SourceName, &s.Kind, &s.ResticID, &s.Root, &s.At, &s.Verification,
-		&s.Fidelity, &s.Consistency, &s.RepositoryID, &duration, &started, &finished, &checkState, &checkFinished, &s.Pinned, &partial); err != nil {
+		&s.Fidelity, &s.Consistency, &s.RepositoryID, &duration, &started, &finished, &checkState, &checkFinished, &s.Pinned, &s.NameEncoding, &partial); err != nil {
 		return s, err
+	}
+	if !validNameEncoding(s.NameEncoding) {
+		return s, errors.New("unsupported snapshot name encoding")
 	}
 	s.PartialDeletion = partial != 0
 	start, startErr := time.Parse(time.RFC3339Nano, started.String)
@@ -196,20 +198,7 @@ func (s *Service) Files(ctx context.Context, id string) ([]File, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]File, 0, len(entries))
-	for _, e := range entries {
-		rel, err := relativeTo(snap.Root, e.Path)
-		if err != nil || rel == "." {
-			continue
-		}
-		// Do not present special nodes as selectable regular files.
-		kind := e.Type
-		if kind != "file" && kind != "dir" {
-			kind = "other"
-		}
-		out = append(out, File{Path: rel, Name: filepath.Base(rel), Type: kind, Size: e.Size, Modified: e.MTime})
-	}
-	return out, nil
+	return s.logicalFiles(snap, entries)
 }
 func (s *Service) Download(ctx context.Context, id string, selections []string, single bool, w http.ResponseWriter) error {
 	snap, err := s.Snapshot(ctx, id)
@@ -224,7 +213,7 @@ func (s *Service) Download(ctx context.Context, id string, selections []string, 
 		if len(selections) != 1 {
 			return errors.New("single download requires exactly one path")
 		}
-		return repo.downloadSingle(ctx, snap.ResticID, snap.Root, selections[0], w)
+		return repo.downloadSingle(ctx, snap.ResticID, snap.Root, snap.NameEncoding, selections[0], w)
 	}
 	if len(selections) > 64 {
 		return errors.New("too many selections")
@@ -233,7 +222,7 @@ func (s *Service) Download(ctx context.Context, id string, selections []string, 
 	// archive members come from one immutable Restic snapshot.
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", snap.ID+".zip"))
-	return repo.zipSelection(ctx, snap.ResticID, snap.Root, selections, w)
+	return repo.zipSelection(ctx, snap.ResticID, snap.Root, snap.NameEncoding, selections, w)
 }
 func (s *Service) Audit(ctx context.Context, actor, action, resource string) {
 	s.AuditWithStatus(ctx, actor, action, resource, "")

@@ -116,6 +116,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 	}
 	var root string
 	var cleanup func()
+	nameEncoding := nameEncodingNone
 	read := mountedRead{}
 	checkMount := func() error { return nil }
 	if useMount {
@@ -140,7 +141,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 			return err
 		}
 	} else {
-		root, cleanup, err = s.capture(ctx, t.RunID, source.ID, source.Kind, settings, password, staging)
+		root, cleanup, nameEncoding, err = s.capture(ctx, t.RunID, source.ID, source.Kind, settings, password, staging)
 	}
 	password = ""
 	if err != nil {
@@ -190,7 +191,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 	if err = report(domain.JobVerifying); err != nil {
 		return err
 	}
-	if err = destination.verifySnapshot(ctx, native); err != nil {
+	if err = destination.verifySnapshotEncoding(ctx, native, root, nameEncoding); err != nil {
 		if ctx.Err() == nil {
 			slog.WarnContext(ctx, "restic snapshot verification failed", "run_id", t.RunID,
 				"job_id", t.ID, "repository_id", repoID, "detail", scheduler.AttemptFailureDetail("restic_verification_failed", err))
@@ -219,7 +220,7 @@ func (s *Service) Execute(parent context.Context, t scheduler.Task, report func(
 	if source.Kind == "smb" || source.Kind == smb1Kind {
 		fidelity = "content_and_timestamps"
 	}
-	marker := portableRecord{Format: portableTreeFormat, ID: t.OperationID, AttemptID: t.RunID, SourceID: source.ID, SourceName: source.Name, Kind: source.Kind, Root: root, ResticID: native, At: at, DataVerified: true, Consistency: consistency, Fidelity: fidelity, CaptureDurationMS: &duration}
+	marker := portableRecord{Format: portableTreeFormat, ID: t.OperationID, AttemptID: t.RunID, SourceID: source.ID, SourceName: source.Name, Kind: source.Kind, Root: root, ResticID: native, NameEncoding: nameEncoding, At: at, DataVerified: true, Consistency: consistency, Fidelity: fidelity, CaptureDurationMS: &duration}
 	if err = s.savePublication(ctx, t, marker); err != nil {
 		return err
 	}
@@ -246,18 +247,21 @@ func checkLocalMount(ctx context.Context, settings Settings) error {
 }
 
 func insertCommittedTree(ctx context.Context, tx *sql.Tx, repoID, markerID, runID string, rec portableRecord) error {
+	if !validNameEncoding(rec.NameEncoding) {
+		return errors.New("invalid snapshot name encoding")
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO snapshots(id,dataset_id,repository_id,state,manifest_ref,created_at) VALUES(?,?,?,?,?,?)`,
 		rec.ID, rec.SourceID, repoID, "committed", markerID, rec.At); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO file_snapshots(snapshot_id,source_id,restic_id,root_path,committed_at,verification,fidelity,consistency,run_id,capture_duration_ms)
-	 VALUES(?,?,?,?,?,?,?,?,NULLIF(?,''),?)`,
-		rec.ID, rec.SourceID, rec.ResticID, rec.Root, rec.At, "data_sha256_verified", rec.Fidelity, rec.Consistency, runID, rec.CaptureDurationMS)
+	_, err := tx.ExecContext(ctx, `INSERT INTO file_snapshots(snapshot_id,source_id,restic_id,root_path,committed_at,verification,fidelity,consistency,run_id,capture_duration_ms,name_encoding)
+	 VALUES(?,?,?,?,?,?,?,?,NULLIF(?,''),?,?)`,
+		rec.ID, rec.SourceID, rec.ResticID, rec.Root, rec.At, "data_sha256_verified", rec.Fidelity, rec.Consistency, runID, rec.CaptureDurationMS, rec.NameEncoding)
 	return err
 }
-func (s *Service) capture(ctx context.Context, runID, sourceID, kind string, settings Settings, password, staging string) (string, func(), error) {
+func (s *Service) capture(ctx context.Context, runID, sourceID, kind string, settings Settings, password, staging string) (string, func(), string, error) {
 	if kind == "local" {
-		return filepath.Clean(settings.Path), func() {}, nil
+		return filepath.Clean(settings.Path), func() {}, nameEncodingNone, nil
 	}
 	root, cleanup, err := s.newStaging(ctx, staging, runID)
 	if err != nil {
@@ -265,13 +269,22 @@ func (s *Service) capture(ctx context.Context, runID, sourceID, kind string, set
 		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
 			failure.Code = "storage_full"
 		}
-		return "", nil, failure
+		return "", nil, nameEncodingNone, failure
 	}
+	nameEncoding := nameEncodingNone
 	switch kind {
 	case "smb", smb1Kind:
-		err = captureSMB(ctx, settings, password, root)
+		var used bool
+		used, err = captureSMBEncoding(ctx, settings, password, root)
+		if used {
+			nameEncoding = nameEncodingLongV1
+		}
 	case "sftp":
-		err = s.captureSFTP(ctx, sourceID, settings, password, root)
+		var used bool
+		used, err = s.captureSFTPEncoding(ctx, sourceID, settings, password, root)
+		if used {
+			nameEncoding = nameEncodingLongV1
+		}
 	case "postgres":
 		err = capturePostgres(ctx, settings, password, root)
 	case postgres1CKind:
@@ -281,7 +294,7 @@ func (s *Service) capture(ctx context.Context, runID, sourceID, kind string, set
 	}
 	if err != nil {
 		cleanup()
-		return "", func() {}, err
+		return "", func() {}, nameEncodingNone, err
 	}
-	return root, cleanup, nil
+	return root, cleanup, nameEncoding, nil
 }
