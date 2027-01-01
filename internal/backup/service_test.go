@@ -40,6 +40,11 @@ func serviceFixture(t *testing.T) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
+	installTestPrimaryRepository(t, state)
+	repoPath := filepath.Join(state, "repository")
+	if err = ensurePrimaryStorage(context.Background(), c, repoPath); err != nil {
+		t.Fatal(err)
+	}
 	svc, err := New(context.Background(), c, v, "", "")
 	if err != nil {
 		t.Fatal(err)
