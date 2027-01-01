@@ -27,6 +27,11 @@ type snapshotIndex struct {
 	tx                        *sql.Tx
 	insert, get, seen, enrich *sql.Stmt
 	remaining                 int64
+	nameRoot                  string
+	nameEncoding              string
+	logicalNames              map[string]string
+	incompleteNamePrefixes    map[string]bool
+	resolvedNamePrefixes      map[string]bool
 }
 
 func snapshotIndexRoot(stateDir string) string {
@@ -131,6 +136,48 @@ var errLossyTreeNames = errors.New("Restic ls paths can be lossy")
 
 func archiveNode(kind string) bool { return kind == "file" || kind == "dir" || kind == "symlink" }
 
+func (i *snapshotIndex) validateEncodedEntry(entry treeEntry) error {
+	if i.nameEncoding == nameEncodingNone {
+		return nil
+	}
+	rel, err := relativeTo(i.nameRoot, entry.Path)
+	if err != nil {
+		rel = strings.TrimPrefix(entry.Path, "/")
+	}
+	logical, complete, err := decodePhysicalRel(i.nameEncoding, rel)
+	if err != nil {
+		return fmt.Errorf("invalid long-name encoding for %q: %w", entry.Path, err)
+	}
+	if !complete {
+		if entry.Type != "dir" {
+			return fmt.Errorf("incomplete long-name chain for non-directory %q", entry.Path)
+		}
+		if i.incompleteNamePrefixes == nil {
+			i.incompleteNamePrefixes = map[string]bool{}
+		}
+		i.incompleteNamePrefixes[rel] = true
+		return nil
+	}
+	// Mark any ancestor synthetic prefix that leads to this complete entry.
+	for parent := path.Dir(rel); parent != "." && parent != "/" && parent != ""; parent = path.Dir(parent) {
+		if i.resolvedNamePrefixes == nil {
+			i.resolvedNamePrefixes = map[string]bool{}
+		}
+		i.resolvedNamePrefixes[parent] = true
+	}
+	if logical == "." {
+		return nil
+	}
+	if previous, exists := i.logicalNames[logical]; exists && previous != entry.Path {
+		return fmt.Errorf("duplicate logical snapshot path %q", logical)
+	}
+	if i.logicalNames == nil {
+		i.logicalNames = map[string]string{}
+	}
+	i.logicalNames[logical] = entry.Path
+	return nil
+}
+
 func (i *snapshotIndex) load(ctx context.Context, r *repository, id string) error {
 	err := r.walkTree(ctx, id, func(entry treeEntry) error {
 		// ls encodes names as JSON strings, replacing invalid UTF-8 bytes.
@@ -141,8 +188,18 @@ func (i *snapshotIndex) load(ctx context.Context, r *repository, id string) erro
 		if !archiveNode(entry.Type) {
 			return nil
 		}
+		if err := i.validateEncodedEntry(entry); err != nil {
+			return err
+		}
 		return i.add(ctx, entry.Path, snapshotArchiveEntry{kind: entry.Type, size: int64(entry.Size), inode: int64(entry.Inode)})
 	})
+	if err == nil && i.nameEncoding != nameEncodingNone {
+		for prefix := range i.incompleteNamePrefixes {
+			if !i.resolvedNamePrefixes[prefix] {
+				return fmt.Errorf("incomplete long-name chain without final entry %q", prefix)
+			}
+		}
+	}
 	if !errors.Is(err, errLossyTreeNames) {
 		return err
 	}

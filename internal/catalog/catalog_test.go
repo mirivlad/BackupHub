@@ -144,3 +144,41 @@ func removeBackupQueueSchema(t *testing.T, db *sql.DB) {
 		}
 	}
 }
+
+func TestV18ToV19PreservesOldSnapshotsAsRawNames(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		"INSERT INTO sources(id,kind,display_name,endpoint,settings_json,created_at) VALUES('old-source','local','Old source','','{}','2026-11-01T00:00:00Z')",
+		"INSERT INTO datasets(id,source_id,display_name,locator) VALUES('old-source','old-source','Old source','/old')",
+		"INSERT INTO snapshots(id,dataset_id,repository_id,state,manifest_ref,created_at) VALUES('old-snapshot','old-source','primary','committed','marker','2026-11-01T00:00:00Z')",
+		"INSERT INTO file_snapshots(snapshot_id,source_id,restic_id,root_path,committed_at,verification,fidelity,consistency) VALUES('old-snapshot','old-source','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','/old','2026-11-01T00:00:00Z','data_sha256_verified','basic_metadata','best_effort')",
+		"ALTER TABLE file_snapshots DROP COLUMN name_encoding",
+		"PRAGMA user_version=18",
+	} {
+		if _, err = c.DB.Exec(statement); err != nil {
+			t.Fatalf("prepare v18 fixture: %v", err)
+		}
+	}
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	var encoding, resticID string
+	if err = migrated.DB.QueryRow("SELECT name_encoding,restic_id FROM file_snapshots WHERE snapshot_id='old-snapshot'").Scan(&encoding, &resticID); err != nil {
+		t.Fatal(err)
+	}
+	if encoding != "" || len(resticID) != 64 {
+		t.Fatalf("old snapshot migrated incorrectly: encoding=%q restic=%q", encoding, resticID)
+	}
+}

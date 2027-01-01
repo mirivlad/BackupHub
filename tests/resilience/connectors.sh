@@ -10,6 +10,27 @@ install -d -o bhfixture -g bhfixture -m 0755 /home/bhfixture/capture /tmp/samba-
 printf 'fixture in subfolder\n' | tee /home/bhfixture/capture/nested.txt /tmp/samba-fixture/subfolder/nested.txt > /dev/null
 dd if=/dev/urandom of=/home/bhfixture/capture/payload bs=1M count=3 status=none
 cp /home/bhfixture/capture/payload /tmp/samba-fixture/subfolder/payload
+# NTFS-backed SMB share with valid UTF-8 names longer than the Linux
+# staging filesystem's 255-byte NAME_MAX (1,852,912-byte PDF fixture).
+repeat_text(){
+ local char="$1" count="$2" value=''
+ for ((i=0; i<count; i++)); do value+="$char"; done
+ printf '%s' "$value"
+}
+long_dir="$(repeat_text я 127).dir"
+long_file="$(repeat_text ж 127).pdf"
+long_root="$(repeat_text а 127).bin"
+long_marker='~bh1.1.1.abc'
+truncate -s 64M /tmp/samba-long.img
+mkntfs -F -Q /tmp/samba-long.img >/dev/null 2>&1
+mkdir -p /tmp/samba-long
+/sbin/mount.ntfs-3g /tmp/samba-long.img /tmp/samba-long -o loop
+mkdir -p /tmp/samba-long/data/nested "/tmp/samba-long/data/$long_dir"
+printf 'nested long fixture\n' > "/tmp/samba-long/data/nested/файл.txt"
+head -c 1852912 /dev/zero | tr '\0' 'L' > "/tmp/samba-long/data/$long_dir/$long_file"
+head -c 1852912 /dev/zero | tr '\0' 'R' > "/tmp/samba-long/data/$long_root"
+printf 'literal reserved prefix\n' > "/tmp/samba-long/data/$long_marker"
+chmod -R a+rX /tmp/samba-long
 mkdir -p /run/samba
 for spec in '1445 NT1 NT1' '1446 NT1 SMB3' '1447 SMB2_02 SMB2_10'; do
  read -r port min max <<< "$spec"
@@ -37,6 +58,10 @@ for spec in '1445 NT1 NT1' '1446 NT1 SMB3' '1447 SMB2_02 SMB2_10'; do
  path = /tmp/samba-fixture
  valid users = bhfixture
  read only = yes
+[long]
+ path = /tmp/samba-long
+ valid users = bhfixture
+ read only = yes
 CONF
  printf 'lab-only-test-password\nlab-only-test-password\n' | smbpasswd -s -a -c "$dir/smb.conf" bhfixture
  smbd -D -s "$dir/smb.conf"
@@ -56,7 +81,10 @@ SQL
 export BACKUPHUB_RESTIC_REQUIRED=1
 export BACKUPHUB_TEST_SMB1_HOST=127.0.0.1:1445 BACKUPHUB_TEST_SMB_DUAL_HOST=127.0.0.1:1446 BACKUPHUB_TEST_SMB2_HOST=127.0.0.1:1447
 export BACKUPHUB_TEST_SMB1_USER=bhfixture BACKUPHUB_TEST_SMB1_PASSWORD=lab-only-test-password
+export BACKUPHUB_TEST_SMB_LONG_HOST=127.0.0.1:1446 BACKUPHUB_TEST_SMB_LONG_SMB1_HOST=127.0.0.1:1445
+export BACKUPHUB_TEST_SMB_LONG_FS=/tmp/samba-long/data
 export BACKUPHUB_TEST_SFTP_HOST=127.0.0.1:2222 BACKUPHUB_TEST_SFTP_USER=bhfixture BACKUPHUB_TEST_SFTP_PASSWORD=lab-only-test-password
+export BACKUPHUB_TEST_SFTP_LONG_PATH=/tmp/samba-long/data
 export BACKUPHUB_TEST_PG1C_HOST=127.0.0.1:5432 BACKUPHUB_TEST_PG1C_USER=bhfixture BACKUPHUB_TEST_PG1C_PASSWORD=lab-only-test-password
 export BACKUPHUB_TEST_SMALL_VOLUME=/bh-small-volume
-exec /lab/backup.test -test.v -test.run 'TestRealSMBDomainLogin|TestRealSourceConnectionChecks|TestRealTransportLossAndNoProgress|TestSIGTERMDuringSFTPTransferThenRepeatedFault|TestDiskFullResticRetry|TestSMB1CaptureAndRestore|TestSMBPrefersModernDialect|TestPostgres1CBackupAndRestore|TestResticProcessFaultsAndPublicationReconciliation|TestAutomaticRetryAfterDestinationReturns|TestOwnedStagingRecoveryLeavesUnknownPaths|TestPublicationReconcilesAfterSQLiteTransactionFailureWithRetriesDisabled'
+exec /lab/backup.test -test.v -test.run 'TestRealSMBDomainLogin|TestRealSourceConnectionChecks|TestRealTransportLossAndNoProgress|TestSIGTERMDuringSFTPTransferThenRepeatedFault|TestDiskFullResticRetry|TestSMB1CaptureAndRestore|TestSMBPrefersModernDialect|TestRealSMBLongNamesStaging|TestRealSFTPLongNamesStaging|TestPostgres1CBackupAndRestore|TestResticProcessFaultsAndPublicationReconciliation|TestAutomaticRetryAfterDestinationReturns|TestOwnedStagingRecoveryLeavesUnknownPaths|TestPublicationReconcilesAfterSQLiteTransactionFailureWithRetriesDisabled'

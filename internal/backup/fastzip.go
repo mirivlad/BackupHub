@@ -21,16 +21,16 @@ import (
 // ZIP (ZIP Store) for a whole snapshot, one directory, or multiple files that
 // share a non-root parent. This avoids reloading Restic's repository index for
 // each file, the largest source of latency when exporting browser caches.
-func (r *repository) optimizedZipSelection(ctx context.Context, snapshotID, root string, requested map[string]bool, output io.Writer) (bool, error) {
+func (r *repository) optimizedZipSelection(ctx context.Context, snapshotID, root, encoding string, requested map[string]bool, output io.Writer) (bool, error) {
 	if !validResticID(snapshotID) || !filepath.IsAbs(root) {
 		return true, errors.New("invalid snapshot")
 	}
 	if requested["."] {
-		return true, r.zipFromResticTar(ctx, snapshotID, root, ".", requested, output)
+		return true, r.zipFromResticTar(ctx, snapshotID, root, encoding, ".", requested, output)
 	}
 	if len(requested) == 1 {
 		for name := range requested {
-			full, err := r.resolveSnapshotFile(ctx, snapshotID, root, name)
+			full, err := r.resolveSnapshotFile(ctx, snapshotID, root, encoding, name)
 			if err == nil {
 				return true, r.zipSingleFile(ctx, snapshotID, name, full, output)
 			}
@@ -38,7 +38,7 @@ func (r *repository) optimizedZipSelection(ctx context.Context, snapshotID, root
 				return true, err
 			}
 			// An exact single directory is the common case for folder download.
-			return true, r.zipFromResticTar(ctx, snapshotID, root, name, requested, output)
+			return true, r.zipFromResticTar(ctx, snapshotID, root, encoding, name, requested, output)
 		}
 	}
 	// Exporting a selection from one folder via one process is much faster than
@@ -59,7 +59,7 @@ func (r *repository) optimizedZipSelection(ctx context.Context, snapshotID, root
 	if common == "." || common == "" {
 		return false, nil
 	}
-	return true, r.zipFromResticTar(ctx, snapshotID, root, common, requested, output)
+	return true, r.zipFromResticTar(ctx, snapshotID, root, encoding, common, requested, output)
 }
 
 func archiveIncludes(requested map[string]bool, rel string) bool {
@@ -74,12 +74,16 @@ func archiveIncludes(requested map[string]bool, rel string) bool {
 	return false
 }
 
-func (r *repository) zipFromResticTar(ctx context.Context, snapshotID, root, directory string, requested map[string]bool, output io.Writer) error {
+func (r *repository) zipFromResticTar(ctx context.Context, snapshotID, root, encoding, directory string, requested map[string]bool, output io.Writer) error {
 	directory, err := cleanRel(directory)
 	if err != nil {
 		return err
 	}
-	absolute := filepath.ToSlash(filepath.Join(root, filepath.FromSlash(directory)))
+	physicalDirectory, err := encodeLogicalRel(encoding, directory)
+	if err != nil {
+		return errors.New("invalid archive directory")
+	}
+	absolute := filepath.ToSlash(filepath.Join(root, filepath.FromSlash(physicalDirectory)))
 	if !filepath.IsAbs(absolute) {
 		return errors.New("invalid archive directory")
 	}
@@ -119,8 +123,20 @@ func (r *repository) zipFromResticTar(ctx context.Context, snapshotID, root, dir
 		// Resolve against the snapshot root, not the local filesystem.
 		archiveName := strings.TrimPrefix(header.Name, "/")
 		absoluteName := path.Clean("/" + archiveName)
-		relative, e := relativeTo(root, filepath.FromSlash(absoluteName))
-		if e != nil || relative == "." {
+		physicalRelative, e := relativeTo(root, filepath.FromSlash(absoluteName))
+		if e != nil || physicalRelative == "." {
+			continue
+		}
+		relative, complete, e := decodePhysicalRel(encoding, filepath.ToSlash(physicalRelative))
+		if e != nil {
+			readErr = errors.New("invalid long-name archive entry")
+			break
+		}
+		if !complete {
+			if header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeRegA {
+				readErr = errors.New("incomplete long-name archive entry")
+				break
+			}
 			continue
 		}
 		if _, e = cleanRel(relative); e != nil {

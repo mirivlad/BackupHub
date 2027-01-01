@@ -69,6 +69,7 @@ type Snapshot struct {
 	Kind            string      `json:"kind"`
 	ResticID        string      `json:"-"`
 	Root            string      `json:"-"`
+	NameEncoding    string      `json:"-"`
 	At              string      `json:"created_at"`
 	Verification    string      `json:"verification"`
 	Fidelity        string      `json:"fidelity"`

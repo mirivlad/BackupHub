@@ -56,6 +56,9 @@ func (s *Service) browseSnapshot(ctx context.Context, snapshotID, directory, sea
 	if err != nil {
 		return page, err
 	}
+	if snap.NameEncoding != nameEncodingNone {
+		return s.browseEncodedSnapshot(ctx, snap, repo, dir, search, offset, limit, foldersOnly)
+	}
 	// Only the server-generated absolute path can be passed to Restic.
 	// Searching always starts at snapshot root.
 	resticDir := dir
@@ -162,7 +165,7 @@ func (s *Service) browseSnapshot(ctx context.Context, snapshotID, directory, sea
 
 // resolveSnapshotFile checks a SINGLE immutable Restic tree entry, instead of
 // scanning every path in the snapshot for a one-file download.
-func (r *repository) resolveSnapshotFile(ctx context.Context, snapshotID, root, requested string) (string, error) {
+func (r *repository) resolveSnapshotFile(ctx context.Context, snapshotID, root, encoding, requested string) (string, error) {
 	rel, err := cleanRel(requested)
 	if err != nil || rel == "." {
 		return "", errors.New("a single file is required")
@@ -170,7 +173,11 @@ func (r *repository) resolveSnapshotFile(ctx context.Context, snapshotID, root, 
 	if !validResticID(snapshotID) {
 		return "", errors.New("invalid snapshot ID")
 	}
-	absolute := filepath.ToSlash(filepath.Join(root, filepath.FromSlash(rel)))
+	physicalRel, err := encodeLogicalRel(encoding, rel)
+	if err != nil {
+		return "", errors.New("invalid snapshot name encoding")
+	}
+	absolute := filepath.ToSlash(filepath.Join(root, filepath.FromSlash(physicalRel)))
 	r.prepareResticLock(ctx)
 	cmd := r.command(ctx, nil, "ls", "--json", snapshotID, absolute)
 	pipe, err := cmd.StdoutPipe()
@@ -203,7 +210,7 @@ func (r *repository) resolveSnapshotFile(ctx context.Context, snapshotID, root, 
 			continue
 		}
 		candidate, relErr := relativeTo(root, raw.Path)
-		if relErr == nil && candidate == rel {
+		if relErr == nil && filepath.ToSlash(candidate) == physicalRel {
 			found = raw.Path
 		}
 	}

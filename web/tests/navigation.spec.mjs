@@ -3,7 +3,7 @@ const source={id:'fixture-source',name:'Тестовый источник',kind:
 const job={id:'fixture-job',name:'Тестовое задание',source_id:source.id,source_name:source.name,repository_id:'primary',schedule:{mode:'daily',hour:2,minute:0,timezone:'UTC',first_run:'2099-01-01T02:00',days_of_week:'',interval_value:0,interval_unit:''},enabled:true,next_run:'2099-01-01T02:00:00Z',running:false,manual_queued:false,retry_count:3,retry_interval_minutes:30};
 const snapshot={id:'fixture-snapshot',source_id:source.id,source_name:source.name,repository_id:'primary',kind:'sftp',created_at:'2026-12-11T12:00:00Z',verification:'data_sha256_verified',fidelity:'basic_metadata',consistency:'metadata_incremental',can_test_restore:false,restore_check:{state:'not_run'}};
 const storage={id:'primary',name:'Тестовое хранилище',path:'/backup/test',status:'available',free_bytes:1000000000,password_mode:'password',metadata_check:{state:'not_run'},data_check:{state:'not_run'}};
-async function fixture(page,{role='administrator',offline=false,failCheck=false,failedRuns=[],journalItems=null,auditEvents=[]}={}){
+async function fixture(page,{role='administrator',offline=false,failCheck=false,failedRuns=[],journalItems=null,auditEvents=[],snapshotFiles=null}={}){
  let sources=[{...source}],jobs=[{...job}],created=0,restored=[],pinned=false,retentionConflict=false;
  const oldSnapshotId='fixture-old-snapshot';
  const oldSnapshot={...snapshot,id:oldSnapshotId,created_at:'2026-11-01T12:00:00Z'};
@@ -49,7 +49,7 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
  '/backup/storages':{storages:[{...storage,status:offline?'unavailable':'available'}]},
  '/backup/snapshot-summary':{sources:[{source_id:source.id,count:1,latest:snapshot}]},
  '/backup/runs':{runs:failedRuns},'/backup/snapshots':{snapshots:[snapshot],total:1},'/backup/snapshots/fixture-snapshot':snapshot,
- '/backup/snapshots/fixture-snapshot/files':{files:[{path:'report.txt',name:'report.txt',type:'file',size:10,modified:'2026-12-11T12:00:00Z'}],directory:'.',has_more:false,offset:0,limit:120},
+ '/backup/snapshots/fixture-snapshot/files':{files:snapshotFiles??[{path:'report.txt',name:'report.txt',type:'file',size:10,modified:'2026-12-11T12:00:00Z'}],directory:'.',has_more:false,offset:0,limit:120},
  '/backup/workload':{timezone:'UTC',days:Array.from({length:7},(_,i)=>({date:'2099-01-0'+(i+1),weekday:i,hours:Array.from({length:24},(_,h)=>({planned:i===0&&h===0?1:0,overlap:false,unknown:false,past:false,observed_seconds:0,busy_seconds:0,items:i===0&&h===0?[{job_id:job.id,job_name:job.name,start:'2099-01-01T00:00:00Z'}]:[]}))})),planned_runs:1,overlap_hours:0,unmeasured_jobs:1,active_job:false,truncated:false,busy_seconds:0,observed_seconds:0,history_days:7},
  '/backup/storages/mounts':{mounts:[{path:'/mnt/test',filesystem:'ext4',free_bytes:1000000000}]},
  '/backup/storages/browse':{entries:[]},'/system/settings':{default_repository_password_mode:'password'}
@@ -201,6 +201,27 @@ test('snapshot selection and explicit restore confirmation retain API contract',
  await expect(page.getByRole('status').filter({hasText:'Восстановлено на сервере'})).toBeVisible();
  expect(state.restored()).toEqual(['report.txt']);
 });
+test('long Unicode folder and filename remain accessible and restore exact path',async({page})=>{
+ const longDir='я'.repeat(127)+'.dir';
+ const longFile='ж'.repeat(127)+'.pdf';
+ const state=await fixture(page,{role:'restore_operator',snapshotFiles:[
+  {path:longDir,name:longDir,type:'dir',size:0,modified:'2026-12-11T12:00:00Z'},
+  {path:longFile,name:longFile,type:'file',size:1852912,modified:'2026-12-11T12:00:00Z'}
+ ]});
+ await page.goto('/#/snapshots/fixture-snapshot');
+ await expect(page.locator('.file-item').getByRole('button',{name:longDir,exact:true})).toBeVisible();
+ await expect(page.getByText(longFile,{exact:true})).toBeVisible();
+ await expect(page.locator('.file-item .entry-name').filter({hasText:longFile})).toHaveAttribute('title',longFile);
+ const checkbox=page.getByRole('checkbox',{name:'Выбрать '+longFile});
+ await checkbox.check();
+ await expect(checkbox).toBeChecked();
+ await expect(page.getByRole('button',{name:'Восстановить выбранное'})).toBeEnabled();
+ page.once('dialog',d=>d.accept());
+ await page.getByRole('button',{name:'Восстановить выбранное'}).click();
+ await expect(page.getByRole('status').filter({hasText:'Восстановлено на сервере'})).toBeVisible();
+ expect(state.restored()).toEqual([longFile]);
+});
+
 test('secondary actions remain accessible in the top-layer menu',async({page})=>{
  await fixture(page);
  await page.goto('/#/jobs');

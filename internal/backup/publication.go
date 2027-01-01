@@ -95,7 +95,7 @@ func (s *Service) RecoverPublication(parent context.Context, task scheduler.Task
 	if marker == "" {
 		return false, nil
 	}
-	if err = r.verifySnapshot(ctx, p.record.ResticID); err != nil {
+	if err = r.verifySnapshotEncoding(ctx, p.record.ResticID, p.record.Root, p.record.NameEncoding); err != nil {
 		return false, s.resticFailure(ctx, task.RepositoryID, "restic_verification_failed", err)
 	}
 	return true, s.indexPublication(ctx, task, marker, p.record)
@@ -105,7 +105,7 @@ func (s *Service) resumePublication(ctx context.Context, t scheduler.Task, r *re
 	if err := report(domain.JobVerifying); err != nil {
 		return err
 	}
-	if err := r.verifySnapshot(ctx, p.record.ResticID); err != nil {
+	if err := r.verifySnapshotEncoding(ctx, p.record.ResticID, p.record.Root, p.record.NameEncoding); err != nil {
 		return s.resticFailure(ctx, t.RepositoryID, "restic_verification_failed", err)
 	}
 	return s.publish(ctx, t, r, p.record, report, true)
@@ -138,13 +138,13 @@ func (s *Service) indexPublication(ctx context.Context, t scheduler.Task, marker
 		return backupFailure(ctx, "snapshot_catalog_failed", err)
 	}
 	defer tx.Rollback()
-	var repoID, markerID, nativeID string
-	err = tx.QueryRowContext(ctx, `SELECT s.repository_id,s.manifest_ref,f.restic_id FROM snapshots s
-		LEFT JOIN file_snapshots f ON f.snapshot_id=s.id WHERE s.id=?`, rec.ID).Scan(&repoID, &markerID, &nativeID)
+	var repoID, markerID, nativeID, nameEncoding string
+	err = tx.QueryRowContext(ctx, `SELECT s.repository_id,s.manifest_ref,f.restic_id,f.name_encoding FROM snapshots s
+		LEFT JOIN file_snapshots f ON f.snapshot_id=s.id WHERE s.id=?`, rec.ID).Scan(&repoID, &markerID, &nativeID, &nameEncoding)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		err = insertCommittedTree(ctx, tx, t.RepositoryID, marker, t.RunID, rec)
-	case err == nil && (repoID != t.RepositoryID || markerID != marker || nativeID != rec.ResticID):
+	case err == nil && (repoID != t.RepositoryID || markerID != marker || nativeID != rec.ResticID || nameEncoding != rec.NameEncoding):
 		return backupFailure(ctx, "repository_integrity", errRepositoryIntegrity)
 	case err == nil:
 		// A crash after SQLite commit or a rebuild may have indexed this marker.

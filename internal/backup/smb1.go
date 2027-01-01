@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -61,7 +62,7 @@ func smb1Command(ctx context.Context, settings Settings, password string, operat
 		args = append(args, "-D", remote)
 	}
 	cmd := operationCommand(ctx, []*os.File{secret}, setpriv, append(args, operation...)...)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LANG=C", "PASSWD_FILE=/proc/self/fd/3"}
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "PASSWD_FILE=/proc/self/fd/3"}
 	return cmd, secret, remote, nil
 }
 
@@ -125,7 +126,11 @@ func unpackSMB1Tar(ctx context.Context, stream io.Reader, remote, target string)
 				return count, size, errors.New("SMB1 archive contains an entry outside the selected directory")
 			}
 		}
-		dest, err := safeLocal(target, name)
+		physicalName, err := encodeLogicalRel(nameEncodingLongV1, name)
+		if err != nil {
+			return count, size, &scheduler.FileFailure{Path: name, Err: stagingFailure(ctx, err)}
+		}
+		dest, err := safeLocal(target, physicalName)
 		if err != nil {
 			return count, size, err
 		}
@@ -137,6 +142,10 @@ func unpackSMB1Tar(ctx context.Context, stream io.Reader, remote, target string)
 			}
 		case tar.TypeReg:
 			noteCapturePath(ctx, name)
+			if mkErr := os.MkdirAll(filepath.Dir(dest), 0700); mkErr != nil {
+				err = stagingFailure(ctx, mkErr)
+				break
+			}
 			err = copyFile(ctx, dest, reader, os.FileMode(header.Mode)|0600, header.ModTime)
 			if err == nil {
 				noteCaptureFile(ctx)

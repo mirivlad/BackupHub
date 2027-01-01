@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -19,6 +20,13 @@ func validRestoreCheckPath(rel string) bool {
 }
 
 func planRestoreCheck(walk func(func(treeEntry) error) error, root, selection string) ([]treeEntry, int64, error) {
+	return planRestoreCheckEncoded(walk, root, nameEncodingNone, selection)
+}
+
+func planRestoreCheckEncoded(walk func(func(treeEntry) error) error, root, encoding, selection string) ([]treeEntry, int64, error) {
+	if !validNameEncoding(encoding) {
+		return nil, 0, errors.New("unsupported snapshot name encoding")
+	}
 	var selected []treeEntry
 	var size int64
 	// A stable sample from two path-hash buckets in each of four size bands.
@@ -32,17 +40,26 @@ func planRestoreCheck(walk func(func(treeEntry) error) error, root, selection st
 	var lossyName bool
 	found := selection == "."
 	err := walk(func(entry treeEntry) error {
-		rel, err := relativeTo(root, entry.Path)
-		if err != nil || rel == "." || !validRestoreCheckPath(rel) {
+		physical, err := relativeTo(root, entry.Path)
+		if err != nil || physical == "." {
 			return nil
 		}
-		if strings.ContainsRune(rel, '\uFFFD') {
-			if selection != "" && (rel == selection || selection == "." || strings.HasPrefix(rel, selection+"/")) {
+		physical = filepath.ToSlash(physical)
+		if strings.ContainsRune(physical, '\uFFFD') {
+			if selection != "" && (physical == selection || selection == "." || strings.HasPrefix(physical, selection+"/")) {
 				return errors.New("Restic вернул неоднозначное имя по выбранному пути")
 			}
 			lossyName = lossyName || entry.Type == "file"
 			return nil
 		}
+		rel, complete, err := decodePhysicalRel(encoding, physical)
+		if err != nil {
+			return errors.New("не удалось разобрать логическое имя файла в снимке")
+		}
+		if !complete || rel == "." || !validRestoreCheckPath(rel) {
+			return nil
+		}
+		entry.LogicalPath = rel
 		if selection != "" {
 			match := rel == selection
 			found = found || match && (entry.Type == "file" || entry.Type == "dir")

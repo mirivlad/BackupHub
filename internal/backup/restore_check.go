@@ -87,7 +87,8 @@ func (s *Service) runRestoreCheck(ctx context.Context, repo *repository, run Ver
 		}
 		var rec portableRecord
 		if json.Unmarshal(raw, &rec) != nil || rec.Format != portableTreeFormat || !rec.DataVerified ||
-			rec.ID != snap.ID || rec.SourceID != snap.SourceID || rec.ResticID != snap.ResticID || rec.Root != snap.Root {
+			rec.ID != snap.ID || rec.SourceID != snap.SourceID || rec.ResticID != snap.ResticID || rec.Root != snap.Root ||
+			rec.NameEncoding != snap.NameEncoding {
 			return 0, 0, errors.New("snapshot commit marker does not match the catalog")
 		}
 		snap.Kind = rec.Kind
@@ -96,9 +97,9 @@ func (s *Service) runRestoreCheck(ctx context.Context, repo *repository, run Ver
 		return 0, 0, ErrRestoreCheckUnsupported
 	}
 
-	entries, size, err := planRestoreCheck(func(visit func(treeEntry) error) error {
+	entries, size, err := planRestoreCheckEncoded(func(visit func(treeEntry) error) error {
 		return repo.walkTree(ctx, snap.ResticID, visit)
-	}, snap.Root, run.Selection)
+	}, snap.Root, snap.NameEncoding, run.Selection)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -122,8 +123,14 @@ func (s *Service) runRestoreCheck(ctx context.Context, repo *repository, run Ver
 		if err = ctx.Err(); err != nil {
 			return 0, 0, err
 		}
-		relative, _ := relativeTo(snap.Root, entry.Path)
-		out, err := safeLocal(dir, relative)
+		// Verification uses a private scratch directory on the local server.
+		// Store the file under the reversible safe staging representation so
+		// long original names can be verified without a user-visible rename.
+		scratchRel, err := encodeLogicalRel(nameEncodingLongV1, entry.LogicalPath)
+		if err != nil {
+			return 0, 0, err
+		}
+		out, err := safeLocal(dir, scratchRel)
 		if err != nil {
 			return 0, 0, err
 		}
