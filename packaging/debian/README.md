@@ -1,6 +1,6 @@
-# BackupHub Debian package (v0.9.3, schema v20)
+# BackupHub Debian package (v0.9.4, schema v20)
 
-`sudo apt install ./backuphub_0.9.3_amd64.deb` creates the
+`sudo apt install ./backuphub_0.9.4_amd64.deb` creates the
 dedicated unprivileged system user `backuphub`, initializes state under
 `/var/lib/backuphub`, installs the Go daemon, Svelte UI, an HTTPS service and
 a **separate** root-owned socket-activated `backuphub-storage` helper. Neither
@@ -20,25 +20,30 @@ in the browser. Then browse `https://backup-host:8443/`. The initial
 certificate is self-signed; replace it with trusted TLS or a well-configured
 Nginx reverse proxy.
 
-## Upgrade from v0.9.2 (and older 0.9.1 / 0.9.0 / 0.8.x / 0.7.x)
+## Upgrade from v0.9.3 (and older 0.9.2 / 0.9.1 / 0.9.0 / 0.8.x / 0.7.x)
 
 Export an [offline recovery kit](../../docs/recovery.md), finish active jobs and
 install the new package with apt. Existing sources retain their capture mode,
 paths and credentials; see the [direct-mount guide](../../docs/remote-mount.md).
 CIFS and SSHFS are mandatory package dependencies.
 
-For v0.9.2 the catalog stays at schema v18: snapshots, jobs, schedules, keys,
-check and restore history, retention history, policies and schedule settings
-are preserved without recalculation. The 0.9.2 patch changed only the execution
-journal layout. In 0.9.3 the catalog migrates to **v20** in one transaction:
-v19 adds `file_snapshots.name_encoding` for reversible long-name staging
-encoding (old snapshots receive an empty value and keep their original raw
-names), and v20 adds `schedule_runs.progress_json` for live attempt progress
-(existing runs receive an empty value until the next attempt). Staging
-SMB/SFTP snapshots with `bh-long-v1` encoding are decoded transparently to
-logical names in the browser, ZIP, download and restore. All existing snapshots,
-snapshots' files, jobs, schedules, keys, check and restore history, retention
-history and policies are preserved.
+For v0.9.3 the catalog stays at schema v20: snapshots, live progress, jobs,
+schedules, keys, check and restore history, retention history, policies and
+schedule settings are preserved without recalculation. The 0.9.4 patch fixes
+the concurrently opened catalog migration/DEB postinst lifecycle and does not
+change the schema. When upgrading from v0.9.2 (schema v18) or older, the catalog
+migrates to **v20** in one serialized transaction: v19 adds
+`file_snapshots.name_encoding` for reversible long-name staging encoding (old
+snapshots receive an empty value and keep their original raw names), and v20
+adds `schedule_runs.progress_json` for live attempt progress (existing runs
+receive an empty value until the next attempt). Staging SMB/SFTP snapshots with
+`bh-long-v1` encoding are decoded transparently to logical names in the
+browser, ZIP, download and restore. All existing snapshots, snapshots' files,
+jobs, schedules, keys, check and restore history, retention history and
+policies are preserved. The postinst checks the administrator and runs the
+pending catalog migration before starting the service; real errors fail the
+package configuration instead of being hidden, and first-install setup prompts
+are shown only when no administrator exists.
 Completed deletions without a later successful prune receive one queued
 automatic prune per repository, which the service runs after startup; policies
 remain unchanged. The migration validates foreign keys before commit and rolls
@@ -48,9 +53,10 @@ their retention policies stay disabled (retain-all) until explicitly enabled.
 Release CI exercises real upgrades from published 0.7.2, 0.7.3, 0.7.4, 0.8.0,
 0.9.0, 0.9.1, 0.9.2 and 0.9.3 packages; the 0.8.0 upgrade additionally verifies
 v17 → v18 → v19 → v20 migration, preserved history and automatic cleanup of
-previously deleted snapshots. Pull-request CI runs the real 0.9.1 → fixed and
-0.9.3 → fixed upgrade matrix on the exact commit, including postinst output,
-long-name and progress preservation, socket helpers and configure retry.
+previously deleted snapshots. Release-branch CI runs the full supported upgrade
+matrix on the exact commit, including the real 0.9.1 and 0.9.3 upgrades with
+postinst output, long-name and progress preservation, socket helpers, real
+postinst failure propagation and configure retry.
 
 Existing file-tree snapshots remain eligible for restore checks after migration. After the service restarts, sign
 in, confirm that the expected volumes are available, check the execution
@@ -160,6 +166,6 @@ sh packaging/debian/build.sh
 
 The incoming package's preinst stops the daemon gracefully before replacing its executable, then stops the socket units and helpers. Configuration reloads systemd, clears failed units, enables the units, and runs `backuphub admin-status` as the `backuphub` account while no service process is accessing the catalog. That pre-start check opens and migrates the SQLite catalog before both sockets and the daemon are started, so the service and CLI can no longer race on schema migration. A real command error is printed and fails the postinst instead of being treated as "no administrator"; first-install setup instructions are printed only when the administrator is actually absent. SQLite migrations serialize concurrent processes with `BEGIN IMMEDIATE`, reread `user_version` under the write lock, retry `SQLITE_BUSY` within a bounded timeout, and roll back or commit atomically. Then configuration starts both sockets and only then starts the daemon. A helper is launched through its socket, never as an ordinary restarted service. Installation errors are not suppressed. Plan upgrades after active jobs finish; shutdown interrupts in-flight jobs using the existing recovery ledger.
 
-Release and pull-request CI exercises real isolated upgrades from published 0.9.1 and 0.9.3 packages (and all supported older releases on tags), checks the actual postinst stdout/stderr for `SQLITE_BUSY` even when dpkg exits 0, verifies configured administrator, socket helpers, catalog/repositories, long-name staging snapshots and live progress data, and checks real postinst failure propagation followed by a successful configure retry.
+Release CI exercises real isolated upgrades from published 0.7.2, 0.7.3, 0.7.4, 0.8.0, 0.9.0, 0.9.1, 0.9.2 and 0.9.3 packages; release-branch pull requests and tags run the full matrix, ordinary pull requests exercise 0.9.1 and 0.9.3. CI checks the actual postinst stdout/stderr for `SQLITE_BUSY` even when dpkg exits 0, verifies configured administrator, socket helpers, catalog/repositories, long-name staging snapshots and live progress data, and checks real postinst failure propagation followed by a successful configure retry.
 
 For a broken listener on an older package, stop the daemon first, stop both socket units, stop both helper services, reload systemd, clear failed units, start both sockets and then start the daemon. Do not remove repository data or master keys. The new package performs this sequence automatically; test it on a disposable systemd runner before deployment.

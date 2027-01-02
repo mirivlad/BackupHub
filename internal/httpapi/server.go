@@ -21,7 +21,7 @@ import (
 	"github.com/mirivlad/BackupHub/internal/vault"
 )
 
-const Version = "0.9.3"
+const Version = "0.9.4"
 
 // BuildCommitOverride is set at build time for reproducible container builds
 // without a .git directory; normal builds resolve the actual VCS revision.
