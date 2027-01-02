@@ -1,6 +1,6 @@
-# BackupHub Debian package (v0.9.2, schema v20)
+# BackupHub Debian package (v0.9.3, schema v20)
 
-`sudo apt install ./backuphub_0.9.2_amd64.deb` creates the
+`sudo apt install ./backuphub_0.9.3_amd64.deb` creates the
 dedicated unprivileged system user `backuphub`, initializes state under
 `/var/lib/backuphub`, installs the Go daemon, Svelte UI, an HTTPS service and
 a **separate** root-owned socket-activated `backuphub-storage` helper. Neither
@@ -20,19 +20,25 @@ in the browser. Then browse `https://backup-host:8443/`. The initial
 certificate is self-signed; replace it with trusted TLS or a well-configured
 Nginx reverse proxy.
 
-## Upgrade from v0.9.1 (and older 0.9.0 / 0.8.x / 0.7.x)
+## Upgrade from v0.9.2 (and older 0.9.1 / 0.9.0 / 0.8.x / 0.7.x)
 
 Export an [offline recovery kit](../../docs/recovery.md), finish active jobs and
 install the new package with apt. Existing sources retain their capture mode,
 paths and credentials; see the [direct-mount guide](../../docs/remote-mount.md).
 CIFS and SSHFS are mandatory package dependencies.
 
-For v0.9.1 the catalog stays at schema v18: snapshots, jobs, schedules, keys,
+For v0.9.2 the catalog stays at schema v18: snapshots, jobs, schedules, keys,
 check and restore history, retention history, policies and schedule settings
-are preserved without recalculation. The clarified retention semantics apply
-on the next preview or routine rotation; no unscheduled rotation starts on
-upgrade. The 0.9.2 patch kept schema v18 and changed only the execution journal
-layout. The merged long-name and progress branch adds schema **v19** (`file_snapshots.name_encoding`) and schema **v20** (`schedule_runs.progress_json`): old snapshots receive empty values and keep their original names, staging SMB/SFTP snapshots with reversible long-name encoding are decoded transparently, and existing runs keep an empty progress snapshot until the next attempt. For older catalogs, the database migrates through v18 to **v20** in one transaction. All existing snapshots, snapshots' files, jobs, schedules, keys, check and restore history, retention history and policies are preserved.
+are preserved without recalculation. The 0.9.2 patch changed only the execution
+journal layout. In 0.9.3 the catalog migrates to **v20** in one transaction:
+v19 adds `file_snapshots.name_encoding` for reversible long-name staging
+encoding (old snapshots receive an empty value and keep their original raw
+names), and v20 adds `schedule_runs.progress_json` for live attempt progress
+(existing runs receive an empty value until the next attempt). Staging
+SMB/SFTP snapshots with `bh-long-v1` encoding are decoded transparently to
+logical names in the browser, ZIP, download and restore. All existing snapshots,
+snapshots' files, jobs, schedules, keys, check and restore history, retention
+history and policies are preserved.
 Completed deletions without a later successful prune receive one queued
 automatic prune per repository, which the service runs after startup; policies
 remain unchanged. The migration validates foreign keys before commit and rolls
@@ -40,9 +46,9 @@ back if integrity is violated. Older v0.7.x catalogs first receive the previous
 migrations (including v17 with retention disabled by default), then v18/v19/v20;
 their retention policies stay disabled (retain-all) until explicitly enabled.
 Release CI exercises real upgrades from published 0.7.2, 0.7.3, 0.7.4, 0.8.0,
-0.9.0 and 0.9.1 packages; the 0.8.0 upgrade additionally verifies v17 → v18 → v19 → v20
-migration, preserved history and automatic cleanup of previously deleted
-snapshots.
+0.9.0, 0.9.1 and 0.9.2 packages; the 0.8.0 upgrade additionally verifies
+v17 → v18 → v19 → v20 migration, preserved history and automatic cleanup of
+previously deleted snapshots.
 
 Existing file-tree snapshots remain eligible for restore checks after migration. After the service restarts, sign
 in, confirm that the expected volumes are available, check the execution

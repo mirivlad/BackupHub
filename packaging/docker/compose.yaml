@@ -2,7 +2,7 @@ name: backuphub
 
 services:
   backuphub:
-    image: ghcr.io/mirivlad/backuphub:0.9.2
+    image: ghcr.io/mirivlad/backuphub:0.9.3
     restart: unless-stopped
     ports:
       - "8443:8443"
