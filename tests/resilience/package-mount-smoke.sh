@@ -269,7 +269,7 @@ if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
  done
  test -s /tmp/backuphub-upgrade-health.json
  expected_version="$(basename "$BACKUPHUB_UPGRADE_DEB" | sed -E 's/^backuphub_(.+)_amd64\.deb$/\1/')"
- python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["status"]=="running" and h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
+ python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["service"]=="running" and h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
  sudo systemctl is-active --quiet backuphub.service
  sudo systemctl is-active --quiet backuphub-storage.socket
  sudo systemctl is-active --quiet backuphub-remote.socket
@@ -400,7 +400,7 @@ assert r.get("prune_reported_blobs",0)>0 and r.get("prune_reported_size"),r
    sleep 2
   done
   test -s /tmp/backuphub-upgrade-health.json
-  python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["status"]=="running" and h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
+  python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["service"]=="running" and h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
   call "$api/backup/snapshots/${old_first[smb]}/download?mode=single&path=payload" | grep -Fx 'first version'
   echo "Postinst real error propagation and configure retry PASS"
  fi

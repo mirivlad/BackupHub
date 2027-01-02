@@ -414,7 +414,7 @@ jobs:
             sudo systemctl is-active --quiet backuphub-storage.socket
             sudo systemctl is-active --quiet backuphub-remote.socket
             curl -fksS --retry 10 --retry-delay 2 --retry-connrefused https://127.0.0.1:8443/api/v1/health |
-              python3 -c 'import json,os,sys;h=json.load(sys.stdin);assert h["status"]=="running" and h["version"]=="0.9.3" and h["build_commit"]==os.environ["GITHUB_SHA"],h'
+              python3 -c 'import json,os,sys;h=json.load(sys.stdin);assert h["service"]=="running" and h["version"]=="0.9.3" and h["build_commit"]==os.environ["GITHUB_SHA"],h'
           done
           # The existing authenticated session and backup data survive repeated package configuration.
           cookies=/tmp/backuphub-ci-cookies.txt
