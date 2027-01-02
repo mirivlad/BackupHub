@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func execAll(ctx context.Context, tx *sql.Tx, statements ...string) error {
+func execAll(ctx context.Context, tx sqlRunner, statements ...string) error {
 	for _, statement := range statements {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return err
@@ -22,7 +22,7 @@ func execAll(ctx context.Context, tx *sql.Tx, statements ...string) error {
 // Foreign keys are temporarily disabled by migrate() around this transaction
 // so operation tables can be rebuilt without losing history when a job or
 // snapshot is removed later.
-func migrateMaintenanceV18(ctx context.Context, tx *sql.Tx) error {
+func migrateMaintenanceV18(ctx context.Context, tx sqlRunner) error {
 	if err := execAll(ctx, tx,
 		// schedule_runs keeps historical attempt metadata and no longer
 		// references the mutable job row. Old rows keep empty labels.

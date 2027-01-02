@@ -2,11 +2,10 @@ package catalog
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 )
 
-func migrateVerificationV13(ctx context.Context, tx *sql.Tx) error {
+func migrateVerificationV13(ctx context.Context, tx sqlRunner) error {
 	for _, statement := range []string{
 		`CREATE TABLE IF NOT EXISTS repository_check_schedules (
 			repository_id TEXT PRIMARY KEY REFERENCES storage_repositories(id),

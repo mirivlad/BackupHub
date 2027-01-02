@@ -1,5 +1,26 @@
 #!/bin/sh
 set -eu
+check_admin_status() {
+  if ! admin_status="$(runuser -u backuphub -- /usr/bin/backuphub admin-status -data-dir /var/lib/backuphub 2>&1)"; then
+    printf '%s\n' "$admin_status" >&2
+    echo "BackupHub administrator check failed; the catalog could not be opened or migrated." >&2
+    echo "The backuphub service was not started. Fix the error above and retry package configuration." >&2
+    exit 1
+  fi
+  case "$admin_status" in
+    "Administrator configured for "*)
+      admin_configured=true
+      ;;
+    "No administrator configured for "*)
+      admin_configured=false
+      ;;
+    *)
+      printf '%s\n' "$admin_status" >&2
+      echo "BackupHub administrator check returned an unexpected result." >&2
+      exit 1
+      ;;
+  esac
+}
 case "${1:-}" in
  configure)
   if ! getent group backuphub >/dev/null; then addgroup --system backuphub; fi
@@ -20,12 +41,11 @@ case "${1:-}" in
     chown root:backuphub /etc/backuphub/server.crt
     chmod 0644 /etc/backuphub/server.crt
   fi
-  if [ ! -e /var/lib/backuphub/master.key ]; then
-    runuser -u backuphub -- /usr/bin/backuphub init -data-dir /var/lib/backuphub
-  fi
+
   if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
     # Also recover a configure retry or an earlier package with broken activation.
+    # Stop the daemon before any command that may open or migrate the catalog.
     # Do NOT start/restart a socket helper as an ordinary service.
     systemctl stop backuphub.service
     systemctl stop backuphub-storage.socket backuphub-remote.socket
@@ -34,6 +54,17 @@ case "${1:-}" in
       if systemctl is-failed --quiet "$unit"; then systemctl reset-failed "$unit"; fi
     done
     systemctl enable backuphub-storage.socket backuphub-remote.socket backuphub.service >/dev/null
+  fi
+
+  if [ ! -e /var/lib/backuphub/master.key ]; then
+    runuser -u backuphub -- /usr/bin/backuphub init -data-dir /var/lib/backuphub
+  fi
+  # admin-status opens the catalog and performs any pending schema migration
+  # while no service process is running. A failure is a real error, not the
+  # normal "no administrator yet" state.
+  check_admin_status
+
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl start backuphub-storage.socket backuphub-remote.socket
     systemctl is-active --quiet backuphub-storage.socket
     systemctl is-active --quiet backuphub-remote.socket
@@ -46,22 +77,26 @@ case "${1:-}" in
   echo ""
   echo "BackupHub installed. Open https://<backup-host>:8443/"
   echo "The initial certificate is self-signed; replace it with a trusted certificate."
-  if [ -z "${2:-}" ] && [ -t 0 ]; then
+  if [ "$admin_configured" = false ] && [ -z "${2:-}" ] && [ -t 0 ]; then
     printf 'Create the first BackupHub administrator interactively now? [y/N]: '
     IFS= read -r choice || choice=""
     case "$choice" in
       [Yy]|[Yy][Ee][Ss]|[Дд]|[Дд][Аа])
-        if ! runuser -u backuphub -- /usr/bin/backuphub setup-admin -data-dir /var/lib/backuphub; then
+        if runuser -u backuphub -- /usr/bin/backuphub setup-admin -data-dir /var/lib/backuphub; then
+          check_admin_status
+        else
           echo "Administrator setup was not completed; use the command below when ready."
         fi
       ;;
     esac
   fi
   echo "Administrator configuration status:"
-  runuser -u backuphub -- /usr/bin/backuphub admin-status -data-dir /var/lib/backuphub || true
-  echo "If you skipped initial setup, run:"
-  echo "  sudo runuser -u backuphub -- backuphub setup-admin -data-dir /var/lib/backuphub"
-  echo "Alternatively obtain a one-time token with 'backuphub bootstrap' and create the administrator in the browser."
+  printf '%s\n' "$admin_status"
+  if [ "$admin_configured" = false ]; then
+    echo "Initial administrator setup is still required:"
+    echo "  sudo runuser -u backuphub -- /usr/bin/backuphub setup-admin -data-dir /var/lib/backuphub"
+    echo "Alternatively obtain a one-time token with 'backuphub bootstrap' and create the administrator in the browser."
+  fi
   echo "State and encrypted key: /var/lib/backuphub (keep an independent recovery copy)."
   echo "For troubleshooting: sudo journalctl -u backuphub -f"
  ;;

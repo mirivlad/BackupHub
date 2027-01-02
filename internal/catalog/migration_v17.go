@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-func migrateRetentionV17(ctx context.Context, tx *sql.Tx) error {
+func migrateRetentionV17(ctx context.Context, tx sqlRunner) error {
 	hasPinned := false
 	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(file_snapshots)`)
 	if err != nil {

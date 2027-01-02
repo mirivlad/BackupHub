@@ -27,7 +27,7 @@ BackupHub: REST API / RBAC / audit / export / restore
 ## Код
 
 - `internal/domain` — переносимые типы снимка, проверка комплектности, состояния и чистый dry-run ротации.
-- `internal/catalog` — SQLite/WAL, транзакционные миграции, схема v20 (кодирование длинных имён в `file_snapshots.name_encoding` и снимок живого прогресса попытки в `schedule_runs.progress_json`) и постоянный instance UUID.
+- `internal/catalog` — SQLite/WAL, транзакционные миграции, схема v20 (кодирование длинных имён в `file_snapshots.name_encoding` и снимок живого прогресса попытки в `schedule_runs.progress_json`) и постоянный instance UUID. Миграция сериализуется между процессами через `BEGIN IMMEDIATE`, повторно читает `PRAGMA user_version` под write-lock, ограниченно повторяет `SQLITE_BUSY` и атомарно фиксируется или откатывается с восстановлением `PRAGMA foreign_keys`.
 - `internal/auth` — Argon2id, локальный bootstrap администратора, сессии, базовый аудит.
 - `internal/vault` — AES-256-GCM, ключ вне БД, отказ при утере ключа или повреждении данных.
 - `internal/backup` — рабочий контур источников, Restic, копирования, ротации, автоматического prune, проверок, восстановления, безопасной обработки блокировок, единого журнала выполнения и живого прогресса попыток (этапы, счётчики, скорость, ETA). Файловые снимки используют переносимый манифест дерева.

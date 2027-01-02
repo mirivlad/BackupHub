@@ -46,9 +46,11 @@ back if integrity is violated. Older v0.7.x catalogs first receive the previous
 migrations (including v17 with retention disabled by default), then v18/v19/v20;
 their retention policies stay disabled (retain-all) until explicitly enabled.
 Release CI exercises real upgrades from published 0.7.2, 0.7.3, 0.7.4, 0.8.0,
-0.9.0, 0.9.1 and 0.9.2 packages; the 0.8.0 upgrade additionally verifies
+0.9.0, 0.9.1, 0.9.2 and 0.9.3 packages; the 0.8.0 upgrade additionally verifies
 v17 → v18 → v19 → v20 migration, preserved history and automatic cleanup of
-previously deleted snapshots.
+previously deleted snapshots. Pull-request CI runs the real 0.9.1 → fixed and
+0.9.3 → fixed upgrade matrix on the exact commit, including postinst output,
+long-name and progress preservation, socket helpers and configure retry.
 
 Existing file-tree snapshots remain eligible for restore checks after migration. After the service restarts, sign
 in, confirm that the expected volumes are available, check the execution
@@ -156,6 +158,8 @@ sh packaging/debian/build.sh
 
 ### Socket activation during upgrade
 
-The incoming package's preinst stops the daemon gracefully before replacing its executable, then stops the socket units and helpers. Configuration reloads systemd, clears failed units, starts both sockets, and only then starts the daemon. A helper is launched through its socket, never as an ordinary restarted service. Installation errors are not suppressed. Plan upgrades after active jobs finish; shutdown interrupts in-flight jobs using the existing recovery ledger.
+The incoming package's preinst stops the daemon gracefully before replacing its executable, then stops the socket units and helpers. Configuration reloads systemd, clears failed units, enables the units, and runs `backuphub admin-status` as the `backuphub` account while no service process is accessing the catalog. That pre-start check opens and migrates the SQLite catalog before both sockets and the daemon are started, so the service and CLI can no longer race on schema migration. A real command error is printed and fails the postinst instead of being treated as "no administrator"; first-install setup instructions are printed only when the administrator is actually absent. SQLite migrations serialize concurrent processes with `BEGIN IMMEDIATE`, reread `user_version` under the write lock, retry `SQLITE_BUSY` within a bounded timeout, and roll back or commit atomically. Then configuration starts both sockets and only then starts the daemon. A helper is launched through its socket, never as an ordinary restarted service. Installation errors are not suppressed. Plan upgrades after active jobs finish; shutdown interrupts in-flight jobs using the existing recovery ledger.
+
+Release and pull-request CI exercises real isolated upgrades from published 0.9.1 and 0.9.3 packages (and all supported older releases on tags), checks the actual postinst stdout/stderr for `SQLITE_BUSY` even when dpkg exits 0, verifies configured administrator, socket helpers, catalog/repositories, long-name staging snapshots and live progress data, and checks real postinst failure propagation followed by a successful configure retry.
 
 For a broken listener on an older package, stop the daemon first, stop both socket units, stop both helper services, reload systemd, clear failed units, start both sockets and then start the daemon. Do not remove repository data or master keys. The new package performs this sequence automatically; test it on a disposable systemd runner before deployment.

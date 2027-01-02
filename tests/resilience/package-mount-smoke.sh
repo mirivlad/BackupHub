@@ -12,10 +12,24 @@ id_of(){ python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])'; }
 sudo systemctl is-active --quiet backuphub-remote.socket
 test "$(systemctl show backuphub -p User --value)" = backuphub
 lab=/opt/backuphub-mount-ci
+long_mount=""
+long_file_name=""
+catalog_restore_mode=""
 sudo useradd -m -s /bin/sh bhmountci
 printf 'bhmountci:lab-only-test-password\n' | sudo chpasswd
 sudo install -d -m 0755 "$lab/share/target dir" "$lab/smb"/{pid,lock,state,cache,private}
 printf 'outside source\n' | sudo tee "$lab/share/outside" >/dev/null
+if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
+ long_mount="$lab/long"
+ long_file_name="$(python3 -c 'print("ж"*127+".txt")')"
+ truncate -s 64M "$lab/long.img"
+ sudo mkntfs -F -Q "$lab/long.img" >/dev/null
+ sudo install -d -m 0755 "$long_mount"
+ sudo /sbin/mount.ntfs-3g "$lab/long.img" "$long_mount" -o loop
+ sudo install -d -m 0755 "$long_mount/data"
+ printf 'long-name-payload\n' | sudo tee "$long_mount/data/$long_file_name" >/dev/null
+ sudo chmod -R a+rX "$long_mount"
+fi
 sudo tee "$lab/smb.conf" >/dev/null <<CONF
 [global]
  workgroup = WORKGROUP
@@ -38,6 +52,15 @@ sudo tee "$lab/smb.conf" >/dev/null <<CONF
  valid users = bhmountci
  read only = yes
 CONF
+if [ -n "$long_file_name" ]; then
+ sudo tee -a "$lab/smb.conf" >/dev/null <<CONF
+
+[long]
+ path = $long_mount
+ valid users = bhmountci
+ read only = yes
+CONF
+fi
 printf 'lab-only-test-password\nlab-only-test-password\n' | sudo smbpasswd -s -a -c "$lab/smb.conf" bhmountci
 sudo smbd -D -s "$lab/smb.conf"
 sudo ssh-keygen -A
@@ -59,6 +82,13 @@ cleanup(){
  for file in "$lab/smb/pid/smbd.pid" "$lab/sshd.pid"; do
   if sudo test -f "$file"; then sudo kill "$(sudo cat "$file")" 2>/dev/null || true; fi
  done
+ if [ -n "$long_mount" ]; then
+  if mountpoint -q "$long_mount" 2>/dev/null; then sudo umount "$long_mount" 2>/dev/null || true; fi
+  sudo rm -f "$lab/long.img" 2>/dev/null || true
+ fi
+ if [ -n "$catalog_restore_mode" ] && sudo test -e /var/lib/backuphub/catalog.db; then
+  sudo chmod "$catalog_restore_mode" /var/lib/backuphub/catalog.db 2>/dev/null || true
+ fi
 }
 trap cleanup EXIT
 sleep 1
@@ -75,6 +105,51 @@ await_snapshot(){
  done
  sudo journalctl -u backuphub -u backuphub-remote.service -n 100 --no-pager >&2
  return 1
+}
+verify_long_snapshot(){
+ local snapshot="$1" encoded
+ call "$api/backup/snapshots/$snapshot/files?dir=.&limit=20" |
+  python3 -c 'import json,sys;files=json.load(sys.stdin)["files"];assert [f["path"] for f in files]==[sys.argv[1]],files' "$long_file_name"
+ encoded="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$long_file_name")"
+ call "$api/backup/snapshots/$snapshot/download?mode=single&path=$encoded" | grep -Fx 'long-name-payload'
+}
+verify_progress(){
+ local source_id="$1" snapshot="$2"
+ call "$api/backup/runs?source_id=$source_id" | python3 -c '
+import json,sys
+runs=json.load(sys.stdin)["runs"]
+run=next(r for r in runs if r.get("snapshot_id")==sys.argv[1])
+progress=run.get("progress")
+assert progress and progress.get("version")==1 and progress.get("final") is True and progress.get("outcome")=="completed",run
+assert progress.get("source_kind")=="smb" and progress.get("transport")=="staging",progress
+phases={phase["key"]:phase for phase in progress["phases"]}
+for key in ("prepare","read","restic","verify","publish"):
+ assert phases[key]["state"]=="done",phases
+assert phases["read"].get("bytes",0)>0 and phases["read"].get("files",0)>=1,phases["read"]
+assert phases["restic"].get("bytes",0)>0 and phases["restic"].get("files",0)>=1,phases["restic"]
+assert phases["verify"].get("files",0)>=1,phases["verify"]
+for phase in progress["phases"]:
+ assert phase.get("speed_bps",0)==0 and phase.get("eta_seconds") is None,phase
+' "$snapshot"
+ call "$api/backup/journal?type=backup&limit=100" | python3 -c '
+import json,sys
+items=json.load(sys.stdin)["items"]
+item=next(x for x in items if x.get("snapshot_id")==sys.argv[1])
+progress=item.get("backup_progress")
+assert progress and progress.get("final") is True and progress.get("outcome")=="completed",item
+' "$snapshot"
+}
+create_long_staging_backup(){
+ local data job
+ data="$(python3 -c 'import json;print(json.dumps(dict(name="CI long staging",kind="smb",host="127.0.0.1:14466",share="long",path="data",username="bhmountci",password="lab-only-test-password")))')"
+ long_source_id="$(call -d "$data" "$api/backup/sources" | id_of)"
+ call -X POST "$api/backup/sources/$long_source_id/check" | python3 -c 'import json,sys;s=json.load(sys.stdin);assert s["access_status"]=="ok",s'
+ job="$(python3 -c 'import json,sys;print(json.dumps(dict(name="CI long staging",source_id=sys.argv[1],repository_id="primary",schedule=dict(mode="interval",interval_unit="days",interval_value=7,timezone="UTC",first_run="2099-01-01T02:00"))))' "$long_source_id")"
+ long_job_id="$(call -d "$job" "$api/backup/jobs" | id_of)"
+ long_snapshot="$(await_snapshot "$long_source_id" "$long_job_id" 1 best_effort)"
+ verify_long_snapshot "$long_snapshot"
+ verify_progress "$long_source_id" "$long_snapshot"
+ echo "Long-name staging snapshot and progress PASS"
 }
 declare -A old_source old_job old_first old_second
 for kind in smb sftp; do
@@ -119,6 +194,11 @@ if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
  previous_version="$(call "$api/health" | python3 -c 'import json,sys;print(json.load(sys.stdin)["version"])')"
  upgrade_retention_source=""; upgrade_retention_job=""; upgrade_retention_run=""
  upgrade_retention_deleted=""; upgrade_retention_kept=""; upgrade_backup_run=""; upgrade_restore_check=""
+ long_source_id=""; long_job_id=""; long_snapshot=""
+ if [ "$previous_version" = "0.9.3" ]; then
+  create_long_staging_backup
+  echo "Pre-upgrade 0.9.3 long-name staging snapshot and progress preserved fixture created"
+ fi
  if [ "$previous_version" = "0.8.0" ]; then
   # Prepare a real v17 fixture with history and a completed deletion that had
   # no subsequent prune, so the v17 -> v18 upgrade and automatic cleanup are
@@ -163,16 +243,47 @@ if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
   test "$check_state" = passed
  fi
  key_before="$(sudo sha256sum /var/lib/backuphub/master.key)"
- sudo dpkg -i "$BACKUPHUB_UPGRADE_DEB"
+ upgrade_log=/tmp/backuphub-upgrade-postinst.log
+ if ! sudo dpkg -i "$BACKUPHUB_UPGRADE_DEB" >"$upgrade_log" 2>&1; then
+  cat "$upgrade_log" >&2
+  echo "Package upgrade failed" >&2
+  exit 1
+ fi
+ cat "$upgrade_log"
+ if grep -Eiq 'SQLITE_BUSY|database is locked|administrator check failed|backuphub command failed' "$upgrade_log"; then
+  echo "postinst reported an error despite dpkg exit status" >&2
+  exit 1
+ fi
+ if ! grep -Fq 'Administrator configured for /var/lib/backuphub' "$upgrade_log"; then
+  echo "postinst did not confirm the configured administrator" >&2
+  exit 1
+ fi
+ if grep -Fq 'Initial administrator setup is still required' "$upgrade_log"; then
+  echo "postinst printed first-install setup instructions for an existing administrator" >&2
+  exit 1
+ fi
+ rm -f /tmp/backuphub-upgrade-health.json
  for i in $(seq 1 60); do
   if curl -fksS --max-time 3 "$api/health" >/tmp/backuphub-upgrade-health.json; then break; fi
   sleep 2
  done
+ test -s /tmp/backuphub-upgrade-health.json
  expected_version="$(basename "$BACKUPHUB_UPGRADE_DEB" | sed -E 's/^backuphub_(.+)_amd64\.deb$/\1/')"
- python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
+ python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["status"]=="running" and h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
+ sudo systemctl is-active --quiet backuphub.service
+ sudo systemctl is-active --quiet backuphub-storage.socket
+ sudo systemctl is-active --quiet backuphub-remote.socket
  test "$key_before" = "$(sudo sha256sum /var/lib/backuphub/master.key)"
  call "$api/system/identity" | python3 -c 'import json,sys;assert json.load(sys.stdin)["schema_version"]==20'
  call "$api/backup/storages/mounts" | python3 -c 'import json,sys;assert isinstance(json.load(sys.stdin)["mounts"],list)'
+ if [ -n "$long_snapshot" ]; then
+  verify_long_snapshot "$long_snapshot"
+  verify_progress "$long_source_id" "$long_snapshot"
+  echo "Upgrade $previous_version -> $expected_version: long-name snapshot and progress preserved"
+ else
+  create_long_staging_backup
+  echo "Upgrade $previous_version -> $expected_version: long-name staging and progress PASS"
+ fi
  if [ -n "$upgrade_retention_job" ]; then
   # The migration must keep the old journal/history, leave the deleted
   # snapshot gone, seed one upgrade prune, and let the service run it.
@@ -245,4 +356,52 @@ assert r.get("prune_reported_blobs",0)>0 and r.get("prune_reported_size"),r
   test "$(systemctl show "$service.service" -p NRestarts --value)" = 0
  done
  echo "Upgrade preserved keys, saved connections, jobs, snapshots and both activated helpers"
+ if [ -n "${BACKUPHUB_TEST_POSTINST_RECOVERY:-}" ]; then
+  database=/var/lib/backuphub/catalog.db
+  catalog_restore_mode="$(sudo stat -c '%a' "$database")"
+  sudo chmod 000 "$database"
+  fail_log=/tmp/backuphub-postinst-error.log
+  if sudo dpkg -i "$BACKUPHUB_UPGRADE_DEB" >"$fail_log" 2>&1; then
+   echo "postinst hid a catalog open error" >&2
+   exit 1
+  fi
+  sudo chmod "$catalog_restore_mode" "$database"
+  catalog_restore_mode=""
+  cat "$fail_log"
+  if ! grep -Eiq 'administrator check failed' "$fail_log" || grep -Fq 'No administrator configured' "$fail_log"; then
+   echo "postinst did not report the real catalog error distinctly" >&2
+   exit 1
+  fi
+  if sudo systemctl is-active --quiet backuphub.service; then
+   echo "service was started despite postinst failure" >&2
+   exit 1
+  fi
+  retry_log=/tmp/backuphub-postinst-retry.log
+  if ! sudo dpkg --configure backuphub >"$retry_log" 2>&1; then
+   cat "$retry_log" >&2
+   exit 1
+  fi
+  cat "$retry_log"
+  if grep -Eiq 'SQLITE_BUSY|database is locked|administrator check failed|backuphub command failed' "$retry_log"; then
+   echo "postinst retry reported an error" >&2
+   exit 1
+  fi
+  if ! grep -Fq 'Administrator configured for /var/lib/backuphub' "$retry_log"; then
+   echo "postinst retry did not confirm the configured administrator" >&2
+   exit 1
+  fi
+  sudo systemctl is-active --quiet backuphub.service
+  sudo systemctl is-active --quiet backuphub-storage.socket
+  sudo systemctl is-active --quiet backuphub-remote.socket
+  sudo runuser -u backuphub -- /usr/bin/backuphub admin-status -data-dir /var/lib/backuphub | grep -F 'Administrator configured'
+  rm -f /tmp/backuphub-upgrade-health.json
+  for i in $(seq 1 60); do
+   if curl -fksS --max-time 3 "$api/health" >/tmp/backuphub-upgrade-health.json; then break; fi
+   sleep 2
+  done
+  test -s /tmp/backuphub-upgrade-health.json
+  python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["status"]=="running" and h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
+  call "$api/backup/snapshots/${old_first[smb]}/download?mode=single&path=payload" | grep -Fx 'first version'
+  echo "Postinst real error propagation and configure retry PASS"
+ fi
 fi
