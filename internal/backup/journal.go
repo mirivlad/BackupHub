@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/mirivlad/BackupHub/internal/domain"
 )
 
 type ExecutionJournalFilter struct {
@@ -65,6 +67,7 @@ type ExecutionJournalItem struct {
 	OperationID        string                 `json:"operation_id,omitempty"`
 	Kind               string                 `json:"kind,omitempty"`
 	SnapshotAvailable  bool                   `json:"snapshot_available,omitempty"`
+	BackupProgress     *domain.BackupProgress `json:"backup_progress,omitempty"`
 }
 
 type ExecutionJournalPage struct {
@@ -79,7 +82,7 @@ const journalCTE = `WITH journal(
  created_ms,started_ms,finished_ms,next_attempt_ms,attempts,retry_pending,
  detail,failure_code,failure_reason,planned_delete,deleted_count,not_deleted,skipped_count,failed_count,
  reported_blobs,reported_size,origin,retention_run_id,retention_job_id,prune_run_id,prune_state,prune_reported_blobs,prune_reported_size,prune_attempts,
- snapshot_id,selection,files,bytes,progress,notes,operation_id,kind
+ snapshot_id,selection,files,bytes,progress,notes,operation_id,kind,progress_json
 ) AS (
  SELECT 'backup',r.id,
   CASE
@@ -106,7 +109,7 @@ const journalCTE = `WITH journal(
   COALESCE(r.failure_code,''),
   COALESCE(r.failure_detail,''),
   0,0,0,0,0,NULL,NULL,'','','','','',NULL,NULL,0,
-  COALESCE(r.snapshot_id,''),'',NULL,NULL,NULL,COALESCE(r.notes,''),COALESCE(r.operation_id,''),'backup'
+  COALESCE(r.snapshot_id,''),'',NULL,NULL,NULL,COALESCE(r.notes,''),COALESCE(r.operation_id,''),'backup',COALESCE(r.progress_json,'')
  FROM schedule_runs r
  LEFT JOIN backup_operations o ON o.id=r.operation_id
  UNION ALL
@@ -127,7 +130,7 @@ const journalCTE = `WITH journal(
   '',
   '',
   0,0,0,0,0,NULL,NULL,'','','','','',NULL,NULL,0,
-  '','',NULL,NULL,NULL,'',o.id,'backup'
+  '','',NULL,NULL,NULL,'',o.id,'backup',''
  FROM backup_operations o
  LEFT JOIN schedule_runs last ON last.id=o.last_run_id
  WHERE o.state='waiting'
@@ -156,7 +159,7 @@ const journalCTE = `WITH journal(
   (SELECT COUNT(*) FROM retention_items i WHERE i.run_id=r.id AND i.state='failed'),
   NULL,NULL,COALESCE(p.origin,''),'','',
   COALESCE(r.prune_run_id,''),COALESCE(p.state,''),p.reported_blobs,p.reported_size,COALESCE(p.attempts,0),
-  '', '',NULL,NULL,NULL,COALESCE(r.notes,''),'','retention'
+  '', '',NULL,NULL,NULL,COALESCE(r.notes,''),'','retention',''
  FROM retention_runs r
  LEFT JOIN prune_runs p ON p.id=r.prune_run_id
  UNION ALL
@@ -180,7 +183,7 @@ const journalCTE = `WITH journal(
   p.reported_blobs,p.reported_size,p.origin,COALESCE(p.retention_run_id,''),
   COALESCE(rr.job_id,''),
   '','',NULL,NULL,0,
-  '','',NULL,NULL,NULL,COALESCE(p.notes,''),'','prune'
+  '','',NULL,NULL,NULL,COALESCE(p.notes,''),'','prune',''
  FROM prune_runs p
  LEFT JOIN retention_runs rr ON rr.id=p.retention_run_id
  UNION ALL
@@ -202,7 +205,7 @@ const journalCTE = `WITH journal(
   COALESCE(v.detail,''),'',
   CASE WHEN v.state IN ('failed','interrupted') THEN v.detail ELSE '' END,
   0,0,0,0,0,NULL,NULL,'','','','','',NULL,NULL,0,
-  COALESCE(v.snapshot_id,''),v.selection,v.files,v.bytes,v.progress,COALESCE(v.notes,''),'',v.kind
+  COALESCE(v.snapshot_id,''),v.selection,v.files,v.bytes,v.progress,COALESCE(v.notes,''),'',v.kind,''
  FROM verification_runs v
  UNION ALL
  SELECT 'restore',rr.id,
@@ -225,7 +228,7 @@ const journalCTE = `WITH journal(
   rr.snapshot_id,rr.selection,
   CASE WHEN rr.files>0 THEN rr.files END,
   CASE WHEN rr.bytes>0 THEN rr.bytes END,
-  NULL,COALESCE(rr.notes,''),'','restore_directory'
+  NULL,COALESCE(rr.notes,''),'','restore_directory',''
  FROM restore_runs rr
 )`
 
@@ -335,7 +338,7 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 		created_ms,started_ms,finished_ms,next_attempt_ms,attempts,retry_pending,
 		detail,failure_code,failure_reason,planned_delete,deleted_count,not_deleted,skipped_count,failed_count,
 		reported_blobs,reported_size,origin,retention_run_id,retention_job_id,prune_run_id,prune_state,prune_reported_blobs,prune_reported_size,prune_attempts,
-		snapshot_id,selection,files,bytes,progress,notes,operation_id,kind,
+		snapshot_id,selection,files,bytes,progress,notes,operation_id,kind,progress_json,
 		CASE WHEN journal.snapshot_id<>'' AND EXISTS(
 			SELECT 1 FROM snapshots WHERE snapshots.id=journal.snapshot_id AND snapshots.state='committed'
 		) THEN 1 ELSE 0 END
@@ -351,6 +354,7 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 		var created, started, finished, nextAttempt, reportedBlobs, pruneReportedBlobs, files, bytes sql.NullInt64
 		var reportedSize, pruneReportedSize sql.NullString
 		var progress sql.NullFloat64
+		var progressJSON string
 		var retry, snapshotAvailable int
 		if err = rows.Scan(&item.Type, &item.ID, &item.State, &item.Trigger, &item.JobID, &item.JobName,
 			&item.SourceID, &item.SourceName, &item.RepositoryID, &item.RepositoryName,
@@ -358,7 +362,7 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 			&item.Detail, &item.FailureCode, &item.FailureReason,
 			&item.PlannedDelete, &item.DeletedCount, &item.NotDeleted, &item.SkippedCount, &item.FailedCount,
 			&reportedBlobs, &reportedSize, &item.Origin, &item.RetentionRunID, &item.RetentionJobID, &item.PruneRunID, &item.PruneState, &pruneReportedBlobs, &pruneReportedSize, &item.PruneAttempts,
-			&item.SnapshotID, &item.Selection, &files, &bytes, &progress, &item.Notes, &item.OperationID, &item.Kind, &snapshotAvailable); err != nil {
+			&item.SnapshotID, &item.Selection, &files, &bytes, &progress, &item.Notes, &item.OperationID, &item.Kind, &progressJSON, &snapshotAvailable); err != nil {
 			rows.Close()
 			return page, err
 		}
@@ -409,6 +413,7 @@ func (s *Service) ExecutionJournal(ctx context.Context, filter ExecutionJournalF
 			value := progress.Float64
 			item.Progress = &value
 		}
+		item.BackupProgress = domain.ParseProgress(progressJSON)
 		item.Detail = safeJournalText(item.Detail)
 		item.FailureReason = safeJournalText(item.FailureReason)
 		item.Notes = safeJournalText(item.Notes)

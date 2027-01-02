@@ -2,6 +2,8 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/mirivlad/BackupHub/internal/domain"
@@ -60,6 +62,9 @@ func (s *Scheduler) RecoverInterrupted(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err = reconcileTerminalProgressTx(ctx, tx, now); err != nil {
+		return 0, err
+	}
 	count, err := legacy.RowsAffected()
 	if err != nil {
 		return 0, err
@@ -69,4 +74,49 @@ func (s *Scheduler) RecoverInterrupted(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return count + int64(len(runs)), tx.Commit()
+}
+
+// reconcileTerminalProgressTx repairs terminal rows left by a crash between
+// an executor write and the scheduler transaction, or by an older version
+// that stored a contradictory final outcome. It is idempotent and runs inside
+// the recovery transaction.
+func reconcileTerminalProgressTx(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id,state,progress_json FROM schedule_runs
+		WHERE progress_json<>'' AND json_valid(progress_json)=1
+		AND (finished_at IS NOT NULL OR state IN ('completed','completed_with_warnings','failed','interrupted','cancelled','stale','waiting_for_source'))
+		AND (COALESCE(json_extract(progress_json,'$.final'),0)<>1
+		 OR COALESCE(json_extract(progress_json,'$.outcome'),'')<>CASE state
+			WHEN 'completed' THEN 'completed'
+			WHEN 'completed_with_warnings' THEN 'completed'
+			WHEN 'interrupted' THEN 'interrupted'
+			WHEN 'cancelled' THEN 'cancelled'
+			ELSE 'failed' END)`)
+	if err != nil {
+		return err
+	}
+	type repair struct {
+		id, state, raw string
+	}
+	var repairs []repair
+	for rows.Next() {
+		var item repair
+		if err = rows.Scan(&item.id, &item.state, &item.raw); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		repairs = append(repairs, item)
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, item := range repairs {
+		finalized := domain.FinalizeProgressJSON(item.raw, domain.ProgressOutcomeForState(domain.JobState(item.state)), now)
+		if finalized == item.raw {
+			continue
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE schedule_runs SET progress_json=? WHERE id=?`, finalized, item.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }

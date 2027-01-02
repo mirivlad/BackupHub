@@ -83,6 +83,7 @@ func mountedKey(sourceID string, c Settings, ref string) string {
 	return hex.EncodeToString(sum[:])
 }
 func (s *Service) mountRemote(ctx context.Context, source Source, c Settings, secret, ref string) (*remotemount.Lease, error) {
+	noteProgressPrepare(ctx, "Монтирование источника")
 	req := remotemount.Request{Key: mountedKey(source.ID, c, ref), Kind: source.Kind, Host: c.Host, Share: c.Share, Path: c.Path, Username: c.Username, Password: secret}
 	if source.Kind == "smb" {
 		req.SMBDialect = c.SMBDialect

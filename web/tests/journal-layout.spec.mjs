@@ -109,7 +109,7 @@ async function installFixture(page,{items=journalItems}={}){
  const routes={
   '/setup/status':{setup_required:false},'/auth/me':{id:'fixture',username:'fixture',role:'administrator'},
   '/health':{service:'running',version:'0.9.2',build_commit:'fixture-build',backups_available:true,timestamp:'2026-12-30T12:00:00Z'},
-  '/system/identity':{instance_uuid:'fixture',schema_version:19,production_ready:false},
+  '/system/identity':{instance_uuid:'fixture',schema_version:20,production_ready:false},
   '/backup/sources':{sources:[source]},'/backup/storages':{storages:[storage]},'/backup/jobs':{jobs:[job]},
   '/backup/snapshot-summary':{sources:[]},'/backup/runs':{runs:[]},
   '/backup/storages/primary/checks':{schedule:{mode:'metadata',interval_hours:0},runs:[],prunes:[]}

@@ -105,9 +105,11 @@ func (s *Service) resumePublication(ctx context.Context, t scheduler.Task, r *re
 	if err := report(domain.JobVerifying); err != nil {
 		return err
 	}
+	notePhaseStart(ctx, "verify", "Проверка данных снимка")
 	if err := r.verifySnapshotEncoding(ctx, p.record.ResticID, p.record.Root, p.record.NameEncoding); err != nil {
 		return s.resticFailure(ctx, t.RepositoryID, "restic_verification_failed", err)
 	}
+	notePhaseDone(ctx, "verify", "")
 	return s.publish(ctx, t, r, p.record, report, true)
 }
 
@@ -118,9 +120,11 @@ func (s *Service) publish(ctx context.Context, t scheduler.Task, r *repository, 
 	var marker string
 	var err error
 	if resume {
+		notePublishDetail(ctx, "Поиск манифеста Restic")
 		marker, err = r.findPublication(ctx, rec)
 	}
 	if err == nil && marker == "" {
+		notePublishDetail(ctx, "Запись манифеста Restic")
 		marker, err = r.commit(ctx, rec)
 	}
 	if err != nil {
@@ -129,6 +133,7 @@ func (s *Service) publish(ctx context.Context, t scheduler.Task, r *repository, 
 	if err = report(domain.JobFinalizing); err != nil {
 		return err
 	}
+	notePublishDetail(ctx, "Сохранение снимка в каталоге")
 	return s.indexPublication(ctx, t, marker, rec)
 }
 

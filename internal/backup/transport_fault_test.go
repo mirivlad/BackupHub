@@ -8,10 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/mirivlad/BackupHub/internal/domain"
 )
 
 // The fixture is a TCP proxy to real disposable servers. Only the proxy's
@@ -153,6 +156,34 @@ func TestRealTransportLossAndNoProgress(t *testing.T) {
 			}
 			if runs[0].FailureCode != want {
 				t.Fatalf("fault classified as %q, want %q", runs[0].FailureCode, want)
+			}
+			_, progress := requireLatestFinalProgress(t, s, "failed")
+			if progress.Transport != "staging" || progress.SourceKind == "" {
+				t.Fatalf("wrong failed transport metadata: %+v", progress)
+			}
+			read := phaseByKey(*progress, "read")
+			prepare := phaseByKey(*progress, "prepare")
+			switch {
+			case read.State == domain.ProgressFailed:
+				if read.CurrentPath == "" || read.LastProgressAt == nil {
+					t.Fatalf("failed staging read lost last path/time: %+v", read)
+				}
+				if read.Bytes == 0 && !strings.Contains(read.Detail, "PostgreSQL 1С") {
+					t.Fatalf("failed staging read lost byte counter: %+v", read)
+				}
+				for _, detail := range []string{"Чтение источника:", "Последний файл:", "Последний прогресс:"} {
+					if !strings.Contains(runs[0].FailureDetail, detail) {
+						t.Fatalf("failure detail missing %q: %s", detail, runs[0].FailureDetail)
+					}
+				}
+			case prepare.State == domain.ProgressFailed:
+				// A connection failure before the first received/written data
+				// legitimately ends in preparation with no invented read counters.
+				if read.State != domain.ProgressPending || read.Bytes != 0 || read.CurrentPath != "" || read.LastProgressAt != nil {
+					t.Fatalf("connection failure fabricated read progress: %+v", read)
+				}
+			default:
+				t.Fatalf("failed attempt has no failed phase: prepare=%+v read=%+v", prepare, read)
 			}
 			p.unblock()
 			s.timeouts.idle = defaultIdleTimeout

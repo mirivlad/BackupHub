@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/mirivlad/BackupHub/internal/domain"
 	"github.com/mirivlad/BackupHub/internal/scheduler"
 )
 
@@ -27,28 +28,29 @@ type ScheduleProfile struct {
 	Minute         int    `json:"minute"`
 }
 type BackupJob struct {
-	ID                   string          `json:"id"`
-	Name                 string          `json:"name"`
-	SourceID             string          `json:"source_id"`
-	SourceName           string          `json:"source_name"`
-	RepositoryID         string          `json:"repository_id"`
-	Schedule             ScheduleProfile `json:"schedule"`
-	Enabled              bool            `json:"enabled"`
-	Running              bool            `json:"running"`
-	ManualQueued         bool            `json:"manual_queued"`
-	CurrentState         string          `json:"current_state,omitempty"`
-	LastCopy             string          `json:"last_copy,omitempty"`
-	CopyDue              string          `json:"copy_due,omitempty"`
-	CopyStatus           string          `json:"copy_status"`
-	NextRun              string          `json:"next_run"`
-	RetryCount           int             `json:"retry_count"`
-	RetryIntervalMinutes int             `json:"retry_interval_minutes"`
-	OperationID          string          `json:"operation_id,omitempty"`
-	Attempt              int             `json:"attempt,omitempty"`
-	NextRetry            *time.Time      `json:"next_retry,omitempty"`
-	WaitReason           string          `json:"wait_reason,omitempty"`
-	Reconciling          bool            `json:"reconciling,omitempty"`
-	RetentionEnabled     bool            `json:"retention_enabled"`
+	ID                   string                 `json:"id"`
+	Name                 string                 `json:"name"`
+	SourceID             string                 `json:"source_id"`
+	SourceName           string                 `json:"source_name"`
+	RepositoryID         string                 `json:"repository_id"`
+	Schedule             ScheduleProfile        `json:"schedule"`
+	Enabled              bool                   `json:"enabled"`
+	Running              bool                   `json:"running"`
+	ManualQueued         bool                   `json:"manual_queued"`
+	CurrentState         string                 `json:"current_state,omitempty"`
+	LastCopy             string                 `json:"last_copy,omitempty"`
+	CopyDue              string                 `json:"copy_due,omitempty"`
+	CopyStatus           string                 `json:"copy_status"`
+	NextRun              string                 `json:"next_run"`
+	RetryCount           int                    `json:"retry_count"`
+	RetryIntervalMinutes int                    `json:"retry_interval_minutes"`
+	OperationID          string                 `json:"operation_id,omitempty"`
+	Attempt              int                    `json:"attempt,omitempty"`
+	NextRetry            *time.Time             `json:"next_retry,omitempty"`
+	WaitReason           string                 `json:"wait_reason,omitempty"`
+	Reconciling          bool                   `json:"reconciling,omitempty"`
+	RetentionEnabled     bool                   `json:"retention_enabled"`
+	Progress             *domain.BackupProgress `json:"progress,omitempty"`
 }
 type CreateBackupJob struct {
 	Name                 string          `json:"name"`
@@ -257,7 +259,7 @@ func (s *Service) ListJobs(ctx context.Context) ([]BackupJob, error) {
  COALESCE(p.days_of_week,''),COALESCE(p.hour,0),COALESCE(p.minute,0),
  COALESCE(p.timezone,'UTC'),COALESCE(p.start_at_unix,0),
  COALESCE(p.interval_unit,'minutes'),COALESCE(p.interval_value,e.interval_seconds/60),COALESCE(p.cron_expression,''),
- COALESCE(e.active_run_id,''),e.manual_pending,COALESCE(active.state,''),
+ COALESCE(e.active_run_id,''),e.manual_pending,COALESCE(active.state,''),COALESCE(active.progress_json,''),
  e.retry_count,e.retry_interval_minutes,COALESCE(o.id,''),COALESCE(o.attempt,0),o.ready_unix,COALESCE(o.failure_code,''),o.recover_run_id IS NOT NULL,
  COALESCE((SELECT f.committed_at FROM file_snapshots f JOIN snapshots sp ON sp.id=f.snapshot_id
  JOIN schedule_runs r ON r.id=f.run_id WHERE r.schedule_id=e.id AND sp.state='committed'
@@ -279,13 +281,13 @@ func (s *Service) ListJobs(ctx context.Context) ([]BackupJob, error) {
 		var j BackupJob
 		var enabled, minutes int
 		var next, anchor int64
-		var activeID, activeState string
+		var activeID, activeState, progressJSON string
 		var pending int
 		var ready sql.NullInt64
 		var p ScheduleProfile
 		var retentionEnabled int
 		if err = rows.Scan(&j.ID, &j.Name, &j.SourceID, &j.SourceName, &j.RepositoryID, &enabled, &next,
-			&p.Mode, &minutes, &p.DaysOfWeek, &p.Hour, &p.Minute, &p.Timezone, &anchor, &p.IntervalUnit, &p.IntervalValue, &p.CronExpression, &activeID, &pending, &activeState,
+			&p.Mode, &minutes, &p.DaysOfWeek, &p.Hour, &p.Minute, &p.Timezone, &anchor, &p.IntervalUnit, &p.IntervalValue, &p.CronExpression, &activeID, &pending, &activeState, &progressJSON,
 			&j.RetryCount, &j.RetryIntervalMinutes, &j.OperationID, &j.Attempt, &ready, &j.WaitReason, &j.Reconciling, &j.LastCopy, &retentionEnabled); err != nil {
 			return nil, err
 		}
@@ -303,6 +305,9 @@ func (s *Service) ListJobs(ctx context.Context) ([]BackupJob, error) {
 		j.Enabled = enabled != 0
 		j.Running = activeID != ""
 		j.CurrentState = activeState
+		if activeID != "" {
+			j.Progress = domain.ParseProgress(progressJSON)
+		}
 		if j.Reconciling {
 			j.CurrentState = "reconciling"
 		} else if ready.Valid {

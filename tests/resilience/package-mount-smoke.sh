@@ -171,7 +171,7 @@ if [ -n "${BACKUPHUB_UPGRADE_DEB:-}" ]; then
  expected_version="$(basename "$BACKUPHUB_UPGRADE_DEB" | sed -E 's/^backuphub_(.+)_amd64\.deb$/\1/')"
  python3 -c 'import json,os,sys;h=json.load(open("/tmp/backuphub-upgrade-health.json"));assert h["version"]==sys.argv[1] and h["build_commit"]==os.environ["GITHUB_SHA"],h' "$expected_version"
  test "$key_before" = "$(sudo sha256sum /var/lib/backuphub/master.key)"
- call "$api/system/identity" | python3 -c 'import json,sys;assert json.load(sys.stdin)["schema_version"]==19'
+ call "$api/system/identity" | python3 -c 'import json,sys;assert json.load(sys.stdin)["schema_version"]==20'
  call "$api/backup/storages/mounts" | python3 -c 'import json,sys;assert isinstance(json.load(sys.stdin)["mounts"],list)'
  if [ -n "$upgrade_retention_job" ]; then
   # The migration must keep the old journal/history, leave the deleted
@@ -225,7 +225,7 @@ assert r.get("prune_reported_blobs",0)>0 and r.get("prune_reported_size"),r
   call "$api/backup/snapshots/$upgrade_retention_kept/download?mode=single&path=payload" | grep -Fx 'retention second'
   call "$api/backup/snapshots?source_id=$upgrade_retention_source" |
    python3 -c 'import json,sys;s=json.load(sys.stdin)["snapshots"];assert [x["id"] for x in s]==[sys.argv[1]],s' "$upgrade_retention_kept"
-  echo "Upgrade 0.8.0 -> $expected_version: v17->v18->v19 migration, preserved history and automatic upgrade prune PASS"
+  echo "Upgrade 0.8.0 -> $expected_version: v17->v18->v19->v20 migration, preserved history and automatic upgrade prune PASS"
  fi
  for kind in smb sftp; do
   source_id="${old_source[$kind]}"; job_id="${old_job[$kind]}"

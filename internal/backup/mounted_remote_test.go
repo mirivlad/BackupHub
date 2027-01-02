@@ -103,7 +103,33 @@ func TestRealMountedBackupHubSources(t *testing.T) {
 					t.Fatalf("restore %s: %q want=%q err=%v", s.ID, raw, want, e)
 				}
 			}
+			assertProgress := func(transport string) {
+				t.Helper()
+				_, progress := requireLatestFinalProgress(t, svc, "completed")
+				if progress.Transport != transport || progress.SourceKind != spec.kind {
+					t.Fatalf("mount progress metadata transport=%s kind=%s: %+v", transport, spec.kind, progress)
+				}
+				if transport == "staging" {
+					read := requireProgressPhase(t, progress, "read", "done")
+					if read.Bytes == 0 || read.Files == 0 || read.CurrentPath == "" {
+						t.Fatalf("staging read progress incomplete: %+v", read)
+					}
+				} else {
+					read := requireProgressPhase(t, progress, "read", "skipped")
+					if read.Detail == "" {
+						t.Fatalf("direct read skip reason missing: %+v", read)
+					}
+				}
+				restic := requireProgressPhase(t, progress, "restic", "done")
+				if restic.FinishedAt == nil || progress.NewDataBytes == nil {
+					t.Fatalf("mounted restic progress incomplete: %+v", progress)
+				}
+				if transport == "staging" && (restic.Bytes == 0 || restic.Files == 0) {
+					t.Fatalf("staging restic progress counters missing: %+v", restic)
+				}
+			}
 			classic := run(1)
+			assertProgress("staging")
 			restore(classic, "version one")
 			in.Password = ""
 			in.CaptureMode = captureMountIncremental
@@ -130,6 +156,7 @@ func TestRealMountedBackupHubSources(t *testing.T) {
 				t.Fatalf("source catalog: %+v %v", list, e)
 			}
 			full := run(2)
+			assertProgress("direct")
 			if spec.host == "127.0.0.1:1448" {
 				_, learned, _, le := svc.source(ctx, src.ID)
 				if le != nil || learned.LastSMBDialect != "2.0" {
@@ -155,6 +182,7 @@ func TestRealMountedBackupHubSources(t *testing.T) {
 			time.Sleep(1100 * time.Millisecond)
 			write("version two")
 			incremental := run(3)
+			assertProgress("direct")
 			restore(incremental, "version two")
 			restore(full, "version one")
 			restore(classic, "version one")
@@ -176,6 +204,7 @@ func TestRealMountedBackupHubSources(t *testing.T) {
 				t.Fatal(e)
 			}
 			reused := run(4)
+			assertProgress("direct")
 			restore(reused, "version two")
 			in.CaptureMode = captureMountFull
 			if _, e = svc.UpdateSource(ctx, src.ID, in); e != nil {

@@ -4,6 +4,8 @@
  import {formatDuration} from './duration';
  import {failureText} from './failure';
  import NavIcon from './NavIcon.svelte';
+ import BackupProgressView from './BackupProgress.svelte';
+ import type {BackupProgress} from './progress';
 
  type Job={id:string;name:string};
  type Source={id:string;name:string};
@@ -17,6 +19,7 @@
   planned_delete?:number;deleted_count?:number;not_deleted?:number;skipped_count?:number;failed_count?:number;items?:RetentionItem[];
   reported_blobs:number|null;reported_size:string|null;origin?:string;retention_run_id?:string;retention_job_id?:string;prune_run_id?:string;prune_state?:string;prune_reported_blobs:number|null;prune_reported_size:string|null;prune_attempts?:number;
   snapshot_id?:string;snapshot_available?:boolean;selection?:string;files?:number;bytes?:number;progress?:number;notes?:string;
+  backup_progress?:BackupProgress;
  };
  type Page={items:Item[];total:number;limit:number;offset:number};
  type MetaKey='job'|'source'|'repository';
@@ -158,7 +161,7 @@
  function filterChanged(){applyFilters();}
  onMount(()=>{
   void load();
-  const poll=setInterval(()=>{if(!loading&&!document.hidden)void load();},5000);
+  const poll=setInterval(()=>{if(!loading&&!document.hidden)void load();},3000);
   return ()=>{clearInterval(poll);controller.abort();syncState();};
  });
 </script>
@@ -229,6 +232,14 @@
        {#if item.detail}<p class="run-detail-text">{item.detail}</p>{/if}
        {#if item.snapshot_id&&item.snapshot_available&&item.state==='passed'}<button class="text-button" type="button" onclick={()=>navigatePath('/history/'+encodeURIComponent(item.snapshot_id!))}>Открыть снимок</button>{/if}
       {:else}
+       {#if item.backup_progress}
+        {#if item.state==='running'}
+         <BackupProgressView progress={item.backup_progress}/>
+        {:else}
+         <BackupProgressView progress={item.backup_progress} compact={true}/>
+         <details class="run-progress-details"><summary>Этапы и итоги попытки</summary><BackupProgressView progress={item.backup_progress}/></details>
+        {/if}
+       {/if}
        {#if item.failure_code}
         <span class="run-failure">{failureText(item.failure_code)}<button class="outline run-info" type="button" aria-label="Подробности ошибки" title="Подробности ошибки" onclick={()=>showError(item)}><NavIcon name="info" size={17}/></button></span>
        {:else if item.failure_reason}<p class="run-detail-text">{item.failure_reason}</p>{:else if item.detail}<p class="run-detail-text">{item.detail}</p>{/if}
@@ -289,6 +300,8 @@
  .linked-maintenance{display:grid;gap:3px;min-width:0;margin-top:6px;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:#f7f9fc;font-size:12px;overflow-wrap:anywhere}
  .linked-maintenance .text-button{justify-self:start;max-width:100%;padding:5px 6px;text-align:left;white-space:normal;overflow-wrap:anywhere}
  .journal-notes{min-width:0;margin-top:6px;font-size:12px}
+ .run-progress-details{min-width:0;margin:5px 0;font-size:12px}
+ .run-progress-details summary{cursor:pointer;color:var(--primary);font-weight:650;overflow-wrap:anywhere}
  .journal-notes pre{max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8fb;padding:8px;border-radius:6px;margin:5px 0 0}
  .run-detail .text-button{max-width:100%;padding:5px 6px;text-align:left;white-space:normal;overflow-wrap:anywhere}
  .run-failure{display:flex;align-items:center;gap:6px;min-width:0;white-space:normal;flex-wrap:wrap;overflow-wrap:anywhere}

@@ -3,8 +3,8 @@ const source={id:'fixture-source',name:'Тестовый источник',kind:
 const job={id:'fixture-job',name:'Тестовое задание',source_id:source.id,source_name:source.name,repository_id:'primary',schedule:{mode:'daily',hour:2,minute:0,timezone:'UTC',first_run:'2099-01-01T02:00',days_of_week:'',interval_value:0,interval_unit:''},enabled:true,next_run:'2099-01-01T02:00:00Z',running:false,manual_queued:false,retry_count:3,retry_interval_minutes:30};
 const snapshot={id:'fixture-snapshot',source_id:source.id,source_name:source.name,repository_id:'primary',kind:'sftp',created_at:'2026-12-11T12:00:00Z',verification:'data_sha256_verified',fidelity:'basic_metadata',consistency:'metadata_incremental',can_test_restore:false,restore_check:{state:'not_run'}};
 const storage={id:'primary',name:'Тестовое хранилище',path:'/backup/test',status:'available',free_bytes:1000000000,password_mode:'password',metadata_check:{state:'not_run'},data_check:{state:'not_run'}};
-async function fixture(page,{role='administrator',offline=false,failCheck=false,failedRuns=[],journalItems=null,auditEvents=[],snapshotFiles=null}={}){
- let sources=[{...source}],jobs=[{...job}],created=0,restored=[],pinned=false,retentionConflict=false;
+async function fixture(page,{role='administrator',offline=false,failCheck=false,failedRuns=[],journalItems=null,auditEvents=[],snapshotFiles=null,runningJob=false,jobProgress=null}={}){
+ let sources=[{...source}],jobs=[{...job,running:runningJob,current_state:runningJob?'capturing':undefined,progress:jobProgress}],created=0,restored=[],pinned=false,retentionConflict=false;
  const oldSnapshotId='fixture-old-snapshot';
  const oldSnapshot={...snapshot,id:oldSnapshotId,created_at:'2026-11-01T12:00:00Z'};
  let retentionPolicy={enabled:false,keep_last:0,daily_days:0,weekly_weeks:0,monthly_months:0,yearly_years:0,min_age_days:0,timezone:'UTC',schedule_interval_hours:0};
@@ -12,12 +12,12 @@ async function fixture(page,{role='administrator',offline=false,failCheck=false,
  function retentionPreview(policy){const keepReasons=policy.enabled?['Актуальная последняя успешно проверенная копия','Снимок закреплён']:['Режим без удаления: снимок сохраняется','Актуальная последняя успешно проверенная копия'];return {policy:{...policy},keep:[{snapshot_id:snapshot.id,committed_at:snapshot.created_at,verification:snapshot.verification,pinned,action:'keep',reason:keepReasons.join('; '),reasons:keepReasons}],delete:policy.enabled?[{snapshot_id:oldSnapshot.id,committed_at:oldSnapshot.created_at,verification:oldSnapshot.verification,pinned:false,action:'delete',reason:'Удаляется по политике хранения'}]:[],excluded:[{snapshot_id:'fixture-legacy-snapshot',committed_at:'2026-10-01T12:00:00Z',verification:snapshot.verification,pinned:false,action:'exclude',reason:'Принадлежность заданию не подтверждена (старый или восстановленный снимок) — снимок сохранён'}],excluded_other_jobs:0};}
  function retentionStatus(){return {job_id:job.id,policy:{...retentionPolicy},preview:retentionPreview(retentionPolicy),runs:retentionRuns,next_run:retentionPolicy.enabled&&retentionPolicy.schedule_interval_hours>0?'2099-01-01T01:00:00Z':undefined};}
  const journalBase=journalItems??failedRuns.map(run=>({
-  id:run.id,type:'backup',kind:'backup',state:run.state==='completed'?'passed':run.state,trigger:run.trigger??'manual',
+  id:run.id,type:'backup',kind:'backup',state:run.state==='completed'?'passed':(!run.finished_at&&!['failed','interrupted','cancelled'].includes(run.state)?'running':run.state),trigger:run.trigger??'manual',
   job_id:job.id,job_name:job.name,source_id:source.id,source_name:source.name,repository_id:'primary',repository_name:storage.name,
   created_at:run.started_at,started_at:run.started_at,finished_at:run.finished_at,
   duration_ms:run.finished_at?Math.max(0,Date.parse(run.finished_at)-Date.parse(run.started_at)):undefined,
   attempts:run.attempt,failure_code:run.failure_code,failure_reason:run.failure_detail,operation_id:run.operation_id,
-  next_attempt_at:run.next_retry,retry_pending:run.operation_state==='waiting',notes:run.notes,
+  next_attempt_at:run.next_retry,retry_pending:run.operation_state==='waiting',notes:run.notes,backup_progress:run.progress,
   reported_blobs:null,reported_size:null,prune_reported_blobs:null,prune_reported_size:null
  }));
  function journalPage(q){
@@ -517,4 +517,151 @@ test('journal keeps historical metadata, deleted snapshot history and separate r
  await expect(page.locator('tbody').getByText('Ожидает',{exact:true})).toBeVisible();
  await expect(page.locator('tbody').getByText('Повтор',{exact:false}).first()).toBeVisible();
  await expect(page.locator('tbody').getByText('Ошибка',{exact:true})).toHaveCount(0);
+});
+
+
+test('job list and details show live phase progress with reliable total, speed and ETA',async({page})=>{
+ const now=new Date().toISOString();
+ const started=new Date(Date.parse(now)-30000).toISOString();
+ const progress={
+  version:1,phase:'restic',source_kind:'sftp',transport:'staging',updated_at:now,
+  phases:[
+   {key:'prepare',state:'done',started_at:started,finished_at:started,detail:'Подключение к SFTP'},
+   {key:'read',state:'done',started_at:started,finished_at:started,bytes:52428800,files:120,last_progress_at:started,current_path:'images/photo.jpg'},
+   {key:'restic',state:'running',bytes:5000000,files:10,total_bytes:10000000,total_files:20,percent:0.2,speed_bps:1048576,eta_seconds:5,current_path:'very/long/source/path/'+('segment/'.repeat(30))+'file.bin',last_progress_at:now},
+   {key:'verify',state:'pending'},{key:'publish',state:'pending'}
+  ]
+ };
+ const runningRun={id:'run-live',task_id:job.id,state:'capturing',started_at:now,operation_id:'op-live',attempt:1,progress};
+ await fixture(page,{runningJob:true,jobProgress:progress,failedRuns:[runningRun]});
+ await page.goto('/#/jobs');
+ const row=page.locator('tbody tr').filter({hasText:job.name});
+ await expect(row).toContainText('Запись в Restic');
+ await expect(row).toContainText('4,8 МиБ из 9,5 МиБ');
+ await expect(row).toContainText('1 МиБ/с');
+ await expect(row).toContainText('осталось ~5 с');
+ await expect(row).toContainText('50%');
+ await expect(row.locator('progress')).toHaveAttribute('value','5000000');
+ await expect(row.getByText('Прогресс:',{exact:false})).toBeVisible();
+ await row.getByRole('button',{name:'Подробнее о ходе · '+job.name}).click();
+ const dialog=page.getByRole('dialog',{name:/Ход выполнения/});
+ await expect(dialog).toBeVisible();
+ for(const label of ['Подключение и подготовка','Получение данных','Запись в Restic','Проверка данных','Публикация'])await expect(dialog.getByText(label,{exact:true})).toBeVisible();
+ await expect(dialog).toContainText('Получено по SFTP: 50 МиБ · файлов: 120');
+ await expect(dialog).toContainText('very/long/source/path/');
+ await expect(dialog).toContainText('осталось ~5 с');
+ await page.keyboard.press('Escape');
+ await expect(dialog).not.toBeVisible();
+});
+
+test('indeterminate staging progress shows bytes, files, speed, path and last progress without invented ETA',async({page})=>{
+ const now=new Date().toISOString();
+ const longPath='архив/'+('очень-длинный-путь/'.repeat(20))+'файл.pdf';
+ const progress={
+  version:1,phase:'read',source_kind:'sftp',transport:'staging',updated_at:now,
+  phases:[
+   {key:'prepare',state:'done'},{key:'read',state:'running',bytes:1048576,files:2,speed_bps:524288,current_path:longPath,last_progress_at:now},
+   {key:'restic',state:'pending'},{key:'verify',state:'pending'},{key:'publish',state:'pending'}
+  ]
+ };
+ const runningRun={id:'run-read',task_id:job.id,state:'capturing',started_at:now,operation_id:'op-read',attempt:1,progress};
+ await fixture(page,{runningJob:true,jobProgress:progress,failedRuns:[runningRun]});
+ await page.setViewportSize({width:390,height:844});
+ await page.goto('/#/jobs');
+ const row=page.locator('tbody tr').filter({hasText:job.name});
+ await expect(row).toContainText('Получение данных');
+ await expect(row).toContainText('Получено по SFTP: 1 МиБ');
+ await expect(row).toContainText('файлов: 2');
+ await expect(row).toContainText('512 КиБ/с');
+ await expect(row).not.toContainText('осталось');
+ const bar=row.locator('progress').first();
+ await expect(bar).not.toHaveAttribute('value');
+ await row.getByRole('button',{name:'Подробнее о ходе · '+job.name}).click();
+ const dialog=page.getByRole('dialog',{name:/Ход выполнения/});
+ await expect(dialog).toContainText(longPath);
+ await expect(dialog).toContainText('Прогресс:');
+ await expect(dialog).not.toContainText('осталось');
+ expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
+ await page.keyboard.press('Escape');
+});
+
+test('journal shows live run progress and final separate read/restic/new-data counters',async({page})=>{
+ const now=new Date().toISOString();
+ const runningProgress={
+  version:1,phase:'verify',source_kind:'smb',transport:'staging',updated_at:now,
+  phases:[
+   {key:'prepare',state:'done',started_at:now,finished_at:now},
+   {key:'read',state:'done',bytes:8388608,files:4,last_progress_at:now},
+   {key:'restic',state:'done',bytes:8388608,files:4,total_bytes:8388608,total_files:4,percent:1,last_progress_at:now},
+   {key:'verify',state:'running',bytes:100,files:2,total_bytes:1000,total_files:4,percent:0.1,speed_bps:50,current_path:'doc/file.txt',last_progress_at:now},
+   {key:'publish',state:'pending'}
+  ]
+ };
+ const finalProgress={
+  version:1,phase:'',source_kind:'local',transport:'local',updated_at:now,final:true,outcome:'completed',
+  new_data_bytes:2097152,new_data_packed_bytes:524288,files_new:3,files_changed:1,files_unmodified:9,
+  phases:[
+   {key:'prepare',state:'done',started_at:now,finished_at:now},
+   {key:'read',state:'skipped',detail:'Локальный каталог читает Restic',finished_at:now},
+   {key:'restic',state:'done',started_at:now,finished_at:now,bytes:8388608,files:4},
+   {key:'verify',state:'done',started_at:now,finished_at:now,bytes:8388608,files:4,total_bytes:8388608,total_files:4,percent:1},
+   {key:'publish',state:'done',started_at:now,finished_at:now}
+  ]
+ };
+ const runs=[
+  {id:'run-verify',task_id:job.id,state:'verifying',started_at:now,operation_id:'op-verify',attempt:1,progress:runningProgress},
+  {id:'run-done',task_id:job.id,state:'completed',started_at:new Date(Date.parse(now)-60000).toISOString(),finished_at:now,operation_id:'op-done',attempt:1,progress:finalProgress}
+ ];
+ await fixture(page,{failedRuns:runs});
+ await page.goto('/#/runs');
+ await expect(page.getByText('Проверка данных',{exact:true}).first()).toBeVisible();
+ const runningRow=page.locator('tbody tr').filter({hasText:'doc/file.txt'}).first();
+ await expect(runningRow).toContainText('Проверка данных');
+ await expect(runningRow).toContainText('10%');
+ await expect(runningRow).toContainText('100 Б из');
+ const finalRow=page.locator('tbody tr').filter({hasText:'Успешно'}).first();
+ await expect(finalRow).toContainText('Успешно');
+ await expect(finalRow).toContainText('Restic: 8 МиБ · файлов: 4');
+ await expect(finalRow).toContainText('в репозиторий: 2 МиБ');
+ await finalRow.getByText('Этапы и итоги попытки').click();
+ await expect(finalRow).toContainText('Добавлено новых данных в репозиторий: 2 МиБ');
+ await expect(finalRow).toContainText('Объём новых данных в пакетах (со сжатием): 512 КиБ');
+ await expect(finalRow).toContainText('Файлы Restic: новых 3 · изменённых 1 · без изменений 9');
+});
+
+test('stalled progress hides speed and ETA, and final phases do not show remaining time',async({page})=>{
+ const old=new Date(Date.now()-30000).toISOString();
+ const now=new Date().toISOString();
+ const stalled={
+  version:1,phase:'restic',source_kind:'sftp',transport:'direct',updated_at:now,
+  phases:[
+   {key:'prepare',state:'done'},{key:'read',state:'skipped',detail:'Прямое чтение выполняет Restic'},
+   {key:'restic',state:'running',bytes:4000,files:4,total_bytes:10000,total_files:10,percent:0.4,speed_bps:0,current_path:'photos/current.jpg',last_progress_at:old},
+   {key:'verify',state:'pending'},{key:'publish',state:'pending'}
+  ]
+ };
+ const failedFinal={
+  version:1,phase:'',source_kind:'local',transport:'local',updated_at:now,final:true,outcome:'failed',
+  phases:[
+   {key:'prepare',state:'done'},{key:'read',state:'skipped'},
+   {key:'restic',state:'failed',bytes:4000,files:4,total_bytes:10000,total_files:10,percent:0.4,speed_bps:800,eta_seconds:8,current_path:'photos/current.jpg',last_progress_at:old},
+   {key:'verify',state:'pending'},{key:'publish',state:'pending'}
+  ]
+ };
+ const runs=[
+  {id:'run-stalled',task_id:job.id,state:'capturing',started_at:now,operation_id:'op-stalled',attempt:1,progress:stalled},
+  {id:'run-final-failed',task_id:job.id,state:'failed',started_at:old,finished_at:now,failure_code:'network_unavailable',failure_detail:'Соединение прервано.',operation_id:'op-final',attempt:1,progress:failedFinal}
+ ];
+ await fixture(page,{runningJob:true,jobProgress:stalled,failedRuns:runs});
+ await page.goto('/#/jobs');
+ const row=page.locator('tbody tr').filter({hasText:job.name});
+ await expect(row).toContainText('Нет прогресса');
+ await expect(row).not.toContainText('осталось');
+ await expect(row).not.toContainText('Б/с');
+ await page.goto('/#/runs');
+ const finalRow=page.locator('tbody tr').filter({hasText:'op-final'}).first();
+ await expect(finalRow).toContainText('Ошибка');
+ await finalRow.getByText('Этапы и итоги попытки').click();
+ await expect(finalRow).not.toContainText('осталось ~');
+ await expect(finalRow).not.toContainText('Б/с');
 });

@@ -38,23 +38,24 @@ type Task struct {
 	retryMinutes int
 }
 type Run struct {
-	ID               string          `json:"id"`
-	TaskID           string          `json:"task_id"`
-	State            domain.JobState `json:"state"`
-	StartedAt        time.Time       `json:"started_at"`
-	FinishedAt       *time.Time      `json:"finished_at,omitempty"`
-	FailureCode      string          `json:"failure_code,omitempty"`
-	SnapshotID       string          `json:"snapshot_id,omitempty"`
-	OperationID      string          `json:"operation_id,omitempty"`
-	OperationState   string          `json:"operation_state,omitempty"`
-	OperationFailure string          `json:"operation_failure,omitempty"`
-	Attempt          int             `json:"attempt"`
-	FailureStage     string          `json:"failure_stage,omitempty"`
-	FailureDetail    string          `json:"failure_detail,omitempty"`
-	NextRetry        *time.Time      `json:"next_retry,omitempty"`
-	Trigger          string          `json:"trigger,omitempty"`
-	RequestedAt      *time.Time      `json:"requested_at,omitempty"`
-	PlannedAt        *time.Time      `json:"planned_at,omitempty"`
+	ID               string                 `json:"id"`
+	TaskID           string                 `json:"task_id"`
+	State            domain.JobState        `json:"state"`
+	StartedAt        time.Time              `json:"started_at"`
+	FinishedAt       *time.Time             `json:"finished_at,omitempty"`
+	FailureCode      string                 `json:"failure_code,omitempty"`
+	SnapshotID       string                 `json:"snapshot_id,omitempty"`
+	OperationID      string                 `json:"operation_id,omitempty"`
+	OperationState   string                 `json:"operation_state,omitempty"`
+	OperationFailure string                 `json:"operation_failure,omitempty"`
+	Attempt          int                    `json:"attempt"`
+	FailureStage     string                 `json:"failure_stage,omitempty"`
+	FailureDetail    string                 `json:"failure_detail,omitempty"`
+	Progress         *domain.BackupProgress `json:"progress,omitempty"`
+	NextRetry        *time.Time             `json:"next_retry,omitempty"`
+	Trigger          string                 `json:"trigger,omitempty"`
+	RequestedAt      *time.Time             `json:"requested_at,omitempty"`
+	PlannedAt        *time.Time             `json:"planned_at,omitempty"`
 }
 
 // Executor is implemented only by registered native capture/verify/replica
@@ -128,6 +129,7 @@ func (s *Scheduler) RecentSourceRuns(ctx context.Context, sourceID string, limit
 		return nil, errors.New("limit must be 1 to 100")
 	}
 	query := `SELECT r.id,r.schedule_id,r.state,r.started_at,r.finished_at,r.failure_code,COALESCE(f.snapshot_id,''),COALESCE(r.operation_id,''),r.attempt,r.failure_stage,r.failure_detail,
+ COALESCE(r.progress_json,''),
  COALESCE(o.state,''),CASE WHEN o.last_run_id=r.id THEN o.failure_code ELSE '' END,r.next_retry_unix,COALESCE(o.trigger,''),o.requested_unix,o.planned_unix
  FROM schedule_runs r LEFT JOIN backup_operations o ON o.id=r.operation_id
  LEFT JOIN file_snapshots f ON f.run_id=r.id`
@@ -144,13 +146,14 @@ func (s *Scheduler) RecentSourceRuns(ctx context.Context, sourceID string, limit
 	results := make([]Run, 0)
 	for rows.Next() {
 		var run Run
-		var started string
+		var started, progressJSON string
 		var finished sql.NullString
 		var retry, requested, planned sql.NullInt64
 		if err = rows.Scan(&run.ID, &run.TaskID, &run.State, &started, &finished, &run.FailureCode, &run.SnapshotID, &run.OperationID, &run.Attempt, &run.FailureStage, &run.FailureDetail,
-			&run.OperationState, &run.OperationFailure, &retry, &run.Trigger, &requested, &planned); err != nil {
+			&progressJSON, &run.OperationState, &run.OperationFailure, &retry, &run.Trigger, &requested, &planned); err != nil {
 			return nil, err
 		}
+		run.Progress = domain.ParseProgress(progressJSON)
 		run.StartedAt, err = time.Parse(time.RFC3339Nano, started)
 		if err != nil {
 			return nil, err
