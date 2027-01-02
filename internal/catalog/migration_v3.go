@@ -2,14 +2,13 @@ package catalog
 
 import (
  "context"
- "database/sql"
  "fmt"
 )
 
 // Migration v3 introduces a durable scheduler WITHOUT replacing the existing
 // job and job_run tables. It is intentionally a separate internal execution
 // ledger until native connectors and job-scoped authorizations are integrated.
-func migrateSchedulerV3(ctx context.Context,tx *sql.Tx)error{
+func migrateSchedulerV3(ctx context.Context,tx sqlRunner)error{
  statements:=[]string{
   `CREATE TABLE schedule_entries (
    id TEXT PRIMARY KEY,

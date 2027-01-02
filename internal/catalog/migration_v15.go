@@ -2,10 +2,9 @@ package catalog
 
 import (
 	"context"
-	"database/sql"
 )
 
-func migrateBackupQueue(ctx context.Context, tx *sql.Tx) error {
+func migrateBackupQueue(ctx context.Context, tx sqlRunner) error {
 	for _, statement := range []string{
 		`ALTER TABLE schedule_entries ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 3 CHECK(retry_count BETWEEN 0 AND 10)`,
 		`ALTER TABLE schedule_entries ADD COLUMN retry_interval_minutes INTEGER NOT NULL DEFAULT 30 CHECK(retry_interval_minutes BETWEEN 1 AND 525600)`,

@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 )
 
 const SchemaVersion = 20
@@ -52,6 +52,11 @@ func Open(dataDir string) (_ *Catalog, err error) {
 		return nil, statErr
 	}
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath)}
+	q := u.Query()
+	q.Set("_busy_timeout", "5000")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "synchronous(FULL)")
+	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, err
@@ -64,10 +69,8 @@ func Open(dataDir string) (_ *Catalog, err error) {
 	db.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	for _, statement := range []string{"PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL"} {
-		if _, err = db.ExecContext(ctx, statement); err != nil {
-			return nil, fmt.Errorf("sqlite setup: %w", err)
-		}
+	if err = setupDatabase(ctx, db); err != nil {
+		return nil, err
 	}
 	if err = migrate(ctx, db); err != nil {
 		return nil, err
@@ -84,10 +87,155 @@ func Open(dataDir string) (_ *Catalog, err error) {
 
 func (c *Catalog) Close() error { return c.DB.Close() }
 
+type sqlRunner interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+const (
+	busyRetryInitial = 10 * time.Millisecond
+	busyRetryMax     = 250 * time.Millisecond
+)
+
+func isSQLiteBusy(err error) bool {
+	var sqliteErr *sqlite.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	switch sqliteErr.Code() & 0xff {
+	case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
+		return true
+	default:
+		return false
+	}
+}
+
+func waitBusyRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func nextBusyBackoff(delay time.Duration) time.Duration {
+	delay *= 2
+	if delay > busyRetryMax {
+		return busyRetryMax
+	}
+	return delay
+}
+
+func execWithBusyRetry(ctx context.Context, runner sqlRunner, statement string) error {
+	backoff := busyRetryInitial
+	for {
+		_, err := runner.ExecContext(ctx, statement)
+		if err == nil {
+			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(err, ctxErr)
+		}
+		if !isSQLiteBusy(err) {
+			return err
+		}
+		if waitErr := waitBusyRetry(ctx, backoff); waitErr != nil {
+			return errors.Join(err, waitErr)
+		}
+		backoff = nextBusyBackoff(backoff)
+	}
+}
+
+func setupDatabase(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("sqlite setup connection: %w", err)
+	}
+	defer conn.Close()
+	for _, statement := range []string{"PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL"} {
+		if err = execWithBusyRetry(ctx, conn, statement); err != nil {
+			return fmt.Errorf("sqlite setup %q: %w", statement, err)
+		}
+	}
+	return nil
+}
+
+func restoreForeignKeys(conn *sql.Conn) error {
+	if _, err := conn.ExecContext(context.Background(), "PRAGMA foreign_keys=ON"); err != nil {
+		return fmt.Errorf("restore foreign keys after catalog migration: %w", err)
+	}
+	return nil
+}
+
 func migrate(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("catalog migration connection: %w", err)
+	}
+	defer conn.Close()
+	backoff := busyRetryInitial
+	for {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("catalog migration timeout: %w", ctxErr)
+		}
+		err = attemptMigration(ctx, conn)
+		if err == nil {
+			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("catalog migration: %w", errors.Join(err, ctxErr))
+		}
+		if !isSQLiteBusy(err) {
+			return err
+		}
+		if waitErr := waitBusyRetry(ctx, backoff); waitErr != nil {
+			return fmt.Errorf("catalog migration blocked by another process: %w", errors.Join(err, waitErr))
+		}
+		backoff = nextBusyBackoff(backoff)
+	}
+}
+
+func attemptMigration(ctx context.Context, conn *sql.Conn) (err error) {
+	var observed int
+	if err = conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&observed); err != nil {
+		return fmt.Errorf("read catalog schema version: %w", err)
+	}
+	if observed > SchemaVersion {
+		return fmt.Errorf("catalog schema %d newer than supported %d", observed, SchemaVersion)
+	}
+	if observed == SchemaVersion {
+		return nil
+	}
+	rebuild := observed < 18
+	if rebuild {
+		if _, err = conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
+			return fmt.Errorf("disable foreign keys for catalog migration: %w", err)
+		}
+		defer func() {
+			if restoreErr := restoreForeignKeys(conn); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
+		}()
+	}
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("acquire catalog migration lock: %w", err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if _, rollbackErr := conn.ExecContext(context.Background(), "ROLLBACK"); rollbackErr != nil {
+			err = errors.Join(err, fmt.Errorf("rollback catalog migration: %w", rollbackErr))
+		}
+	}()
 	var version int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return err
+	if err = conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("reread catalog schema version: %w", err)
 	}
 	if version > SchemaVersion {
 		return fmt.Errorf("catalog schema %d newer than supported %d", version, SchemaVersion)
@@ -95,29 +243,29 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if version == SchemaVersion {
 		return nil
 	}
-	rebuild := version < 18
-	var restoreForeignKeys func() error
-	if rebuild {
-		if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
-			return err
-		}
-		restored := false
-		restoreForeignKeys = func() error {
-			if restored {
-				return nil
-			}
-			restored = true
-			_, err := db.ExecContext(context.Background(), "PRAGMA foreign_keys=ON")
-			return err
-		}
-		defer func() { _ = restoreForeignKeys() }()
+	if version < 18 && !rebuild {
+		return fmt.Errorf("catalog schema version changed unexpectedly from %d to %d", observed, version)
 	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
+	if err = applyMigrations(ctx, conn, version); err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	if version < 18 {
+		if err = checkMigrationForeignKeys(ctx, conn); err != nil {
+			return err
+		}
+	}
+	if _, err = conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", SchemaVersion)); err != nil {
+		return err
+	}
+	if _, err = conn.ExecContext(context.Background(), "COMMIT"); err != nil {
+		return fmt.Errorf("commit catalog migration: %w", err)
+	}
+	committed = true
+	return nil
+}
 
+func applyMigrations(ctx context.Context, tx sqlRunner, version int) error {
+	var err error
 	if version < 1 {
 		statements := []string{
 			"CREATE TABLE IF NOT EXISTS instance (singleton INTEGER PRIMARY KEY CHECK (singleton=1), instance_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)",
@@ -449,26 +597,10 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
-	if rebuild {
-		if err = checkMigrationForeignKeys(ctx, tx); err != nil {
-			return err
-		}
-	}
-	if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", SchemaVersion)); err != nil {
-		return err
-	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	if rebuild {
-		if err = restoreForeignKeys(); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
-func checkMigrationForeignKeys(ctx context.Context, tx *sql.Tx) error {
+func checkMigrationForeignKeys(ctx context.Context, tx sqlRunner) error {
 	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
 		return err
