@@ -2,7 +2,7 @@ name: Go CI
 on:
   push:
     branches: [main]
-    tags: [v0.9.3]
+    tags: [v0.9.4]
   pull_request:
 permissions:
   contents: read
@@ -117,14 +117,14 @@ jobs:
           if file dist/backuphub | grep -q 'dynamically linked'; then echo 'DEB binary must not depend on the CI runner glibc'; exit 1; fi
       - name: Create and inspect .deb
         run: |
-          sh packaging/debian/build.sh 0.9.3
-          dpkg-deb -c dist/backuphub_0.9.3_amd64.deb | grep '/usr/share/backuphub/web/index.html'
-          dpkg-deb -c dist/backuphub_0.9.3_amd64.deb | grep '/usr/share/backuphub/web/logo.svg'
-          dpkg-deb -c dist/backuphub_0.9.3_amd64.deb | grep '/lib/systemd/system/backuphub.service'
+          sh packaging/debian/build.sh 0.9.4
+          dpkg-deb -c dist/backuphub_0.9.4_amd64.deb | grep '/usr/share/backuphub/web/index.html'
+          dpkg-deb -c dist/backuphub_0.9.4_amd64.deb | grep '/usr/share/backuphub/web/logo.svg'
+          dpkg-deb -c dist/backuphub_0.9.4_amd64.deb | grep '/lib/systemd/system/backuphub.service'
       - name: Install Debian package and test HTTPS service
         run: |
           fresh_log=/tmp/backuphub-fresh-postinst.log
-          if ! sudo apt-get install -y ./dist/backuphub_0.9.3_amd64.deb >"$fresh_log" 2>&1; then
+          if ! sudo apt-get install -y ./dist/backuphub_0.9.4_amd64.deb >"$fresh_log" 2>&1; then
             cat "$fresh_log"
             exit 1
           fi
@@ -150,7 +150,7 @@ jobs:
           sleep 2
           curl -fk --retry 5 --retry-delay 2 --retry-connrefused https://127.0.0.1:8443/api/v1/health
           curl -fk https://127.0.0.1:8443/ | grep BackupHub
-          curl -fk https://127.0.0.1:8443/api/v1/health | python3 -c 'import json,os,sys; h=json.load(sys.stdin); assert h["version"]=="0.9.3",h; assert h["build_commit"]==os.environ["GITHUB_SHA"],h'
+          curl -fk https://127.0.0.1:8443/api/v1/health | python3 -c 'import json,os,sys; h=json.load(sys.stdin); assert h["version"]=="0.9.4",h; assert h["build_commit"]==os.environ["GITHUB_SHA"],h'
           curl -fk https://127.0.0.1:8443/logo.svg | grep '<svg'
       - name: End-to-end packaged HTTPS login, backup, ZIP and restore
         run: |
@@ -396,7 +396,7 @@ jobs:
           set -eu
           for attempt in 1 2; do
             log="/tmp/backuphub-reinstall-${attempt}.log"
-            if ! sudo dpkg -i dist/backuphub_0.9.3_amd64.deb >"$log" 2>&1; then
+            if ! sudo dpkg -i dist/backuphub_0.9.4_amd64.deb >"$log" 2>&1; then
               cat "$log"
               exit 1
             fi
@@ -414,7 +414,7 @@ jobs:
             sudo systemctl is-active --quiet backuphub-storage.socket
             sudo systemctl is-active --quiet backuphub-remote.socket
             curl -fksS --retry 10 --retry-delay 2 --retry-connrefused https://127.0.0.1:8443/api/v1/health |
-              python3 -c 'import json,os,sys;h=json.load(sys.stdin);assert h["service"]=="running" and h["version"]=="0.9.3" and h["build_commit"]==os.environ["GITHUB_SHA"],h'
+              python3 -c 'import json,os,sys;h=json.load(sys.stdin);assert h["service"]=="running" and h["version"]=="0.9.4" and h["build_commit"]==os.environ["GITHUB_SHA"],h'
           done
           # The existing authenticated session and backup data survive repeated package configuration.
           cookies=/tmp/backuphub-ci-cookies.txt
@@ -430,18 +430,15 @@ jobs:
           if-no-files-found: error
 
   docker:
-    name: Docker image build, smoke and publish
+    name: Docker image build and smoke test
     needs: [go, restic, web, resilience, mount-resilience]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
       - uses: actions/checkout@v5
       - name: Build production image
         run: |
           docker build \
-            --build-arg VERSION=0.9.3 \
+            --build-arg VERSION=0.9.4 \
             --build-arg BUILD_COMMIT="$GITHUB_SHA" \
             --build-arg VITE_BUILD_COMMIT="$GITHUB_SHA" \
             -t backuphub:ci -f packaging/docker/Dockerfile .
@@ -456,36 +453,19 @@ jobs:
             sleep 2
           done
           if [ "$ready" != true ]; then docker logs backuphub-docker-ci; exit 1; fi
-          python3 -c 'import json,os; h=json.load(open("/tmp/backuphub-docker-health.json")); assert h["version"]=="0.9.3",h; assert h["build_commit"]==os.environ["GITHUB_SHA"],h; assert h["backups_available"] is True,h'
+          python3 -c 'import json,os; h=json.load(open("/tmp/backuphub-docker-health.json")); assert h["version"]=="0.9.4",h; assert h["build_commit"]==os.environ["GITHUB_SHA"],h; assert h["backups_available"] is True,h'
           curl -fk https://127.0.0.1:18443/ | grep BackupHub
           curl -fk https://127.0.0.1:18443/logo.svg | grep '<svg'
-      - name: Log in to GitHub Container Registry
-        if: github.event_name == 'push' && github.ref == 'refs/tags/v0.9.3'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish release image tags
-        if: github.event_name == 'push' && github.ref == 'refs/tags/v0.9.3'
-        run: |
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/backuphub"
-          docker tag backuphub:ci "$image:0.9.3"
-          docker tag backuphub:ci "$image:v0.9.3"
-          docker tag backuphub:ci "$image:latest"
-          docker push "$image:0.9.3"
-          docker push "$image:v0.9.3"
-          docker push "$image:latest"
 
   upgrade:
     name: Upgrade from ${{ matrix.previous }} with active socket helpers
     needs: [deb]
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/tags/v0.9.3')
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/tags/v0.9.4')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        previous: ${{ github.event_name == 'pull_request' && fromJSON('["0.9.1","0.9.3"]') || fromJSON('["0.7.2","0.7.3","0.7.4","0.8.0","0.9.0","0.9.1","0.9.2","0.9.3"]') }}
+        previous: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && fromJSON('["0.9.1","0.9.3"]') || fromJSON('["0.7.2","0.7.3","0.7.4","0.8.0","0.9.0","0.9.1","0.9.2","0.9.3"]') }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -529,17 +509,18 @@ jobs:
           BACKUPHUB_TEST_POSTINST_RECOVERY: '1'
         run: |
           set -eu
-          candidate="$PWD/candidate/backuphub_0.9.3_amd64.deb"
+          candidate="$PWD/candidate/backuphub_0.9.4_amd64.deb"
           test -f "$candidate"
-          (cd candidate && sha256sum -c backuphub_0.9.3_amd64.deb.sha256)
+          (cd candidate && sha256sum -c backuphub_0.9.4_amd64.deb.sha256)
           BACKUPHUB_UPGRADE_DEB="$candidate" bash tests/resilience/package-mount-smoke.sh
 
   publish:
-    name: Publish GitHub release after acceptance checks
-    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.9.3'
+    name: Publish GitHub release and container image after acceptance checks
+    if: github.event_name == 'push' && github.ref == 'refs/tags/v0.9.4'
     needs: [deb, upgrade, docker]
     permissions:
       contents: write
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -550,15 +531,70 @@ jobs:
       - name: Verify SHA256 of built Debian artifact
         run: |
           cd release
-          sha256sum -c backuphub_0.9.3_amd64.deb.sha256
-      - name: Publish immutable release assets
+          sha256sum -c backuphub_0.9.4_amd64.deb.sha256
+      - name: Build and verify release container image
+        run: |
+          set -eu
+          docker build \
+            --build-arg VERSION=0.9.4 \
+            --build-arg BUILD_COMMIT="$GITHUB_SHA" \
+            --build-arg VITE_BUILD_COMMIT="$GITHUB_SHA" \
+            -t backuphub:release -f packaging/docker/Dockerfile .
+          test "$(docker run --rm --entrypoint /usr/bin/backuphub backuphub:release --version)" = "BackupHub 0.9.4"
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' backuphub:release)" = "0.9.4"
+          test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' backuphub:release)" = "$GITHUB_SHA"
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish immutable release assets and container image
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view v0.9.3 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "v0.9.3 already published; refusing to overwrite release artifacts"
-            exit 0
+          set -euo pipefail
+          tag=v0.9.4
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
+              echo "Removing stale draft release $tag"
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+            else
+              echo "$tag already published; refusing to overwrite release artifacts"
+              exit 0
+            fi
           fi
-          gh release create v0.9.3 release/backuphub_0.9.3_amd64.deb release/backuphub_0.9.3_amd64.deb.sha256 \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "BackupHub v0.9.3" \
-            --notes-file docs/releases/v0.9.3.md
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/backuphub"
+          draft_created=false
+          published=false
+          cleanup() {
+            if [ "$draft_created" = true ] && [ "$published" != true ]; then
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+          docker tag backuphub:release "$image:0.9.4"
+          docker tag backuphub:release "$image:v0.9.4"
+          docker tag backuphub:release "$image:latest"
+          gh release create "$tag" release/backuphub_0.9.4_amd64.deb release/backuphub_0.9.4_amd64.deb.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "BackupHub $tag" \
+            --notes-file docs/releases/v0.9.4.md
+          draft_created=true
+          digests=()
+          for ref in 0.9.4 v0.9.4 latest; do
+            out="$(docker push "$image:$ref" 2>&1)"
+            printf '%s\n' "$out"
+            digest="$(printf '%s\n' "$out" | sed -n 's/^.*digest: \(sha256:[0-9a-f]*\).*$/\1/p' | tail -n 1)"
+            test -n "$digest"
+            digests+=("$digest")
+          done
+          test "${digests[0]}" = "${digests[1]}"
+          test "${digests[0]}" = "${digests[2]}"
+          printf 'Published GHCR digest: %s\n' "${digests[0]}"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          published=true
+          for ref in 0.9.4 v0.9.4 latest; do
+            docker manifest inspect "$image:$ref" >/dev/null
+          done
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,assets \
+            --jq '.tagName=="v0.9.4" and .isDraft==false and .isPrerelease==false and ([.assets[].name]|sort)==["backuphub_0.9.4_amd64.deb","backuphub_0.9.4_amd64.deb.sha256"]'
